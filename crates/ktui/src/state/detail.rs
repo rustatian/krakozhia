@@ -211,7 +211,6 @@ mod tests {
                 revision,
                 mode: ReviewAuditMode::Full,
                 base_revision: 0,
-                reviewer_scope: krakozhia_protocol::audit::ReviewerScope::Both,
                 workflow_id: String::new(),
                 status,
                 triage_summary_md: String::new(),

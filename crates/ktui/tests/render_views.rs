@@ -72,7 +72,6 @@ fn make_audit(
         revision,
         mode: ReviewAuditMode::Full,
         base_revision: 0,
-        reviewer_scope: krakozhia_protocol::audit::ReviewerScope::Both,
         workflow_id: String::new(),
         status,
         triage_summary_md: String::new(),
@@ -259,13 +258,18 @@ fn sample_detail_with_graph(include_self_loop: bool) -> AppState {
     };
 
     let mut edges = vec![
-        make_edge("planner", "agy:security", "risk", "solid"),
-        make_edge("planner", "agy:perf", "", "dashed"),
-        make_edge("agy:security", "synthesizer", "", "solid"),
-        make_edge("agy:perf", "synthesizer", "", "solid"),
+        make_edge("planner", "correctness-security", "risk", "solid"),
+        make_edge("planner", "performance-systems", "", "dashed"),
+        make_edge("correctness-security", "synthesizer", "", "solid"),
+        make_edge("performance-systems", "synthesizer", "", "solid"),
     ];
     if include_self_loop {
-        edges.push(make_edge("agy:security", "agy:security", "retry", "dashed"));
+        edges.push(make_edge(
+            "correctness-security",
+            "correctness-security",
+            "retry",
+            "dashed",
+        ));
     }
 
     let mut review = make_review(
@@ -304,12 +308,12 @@ fn sample_detail_with_graph(include_self_loop: bool) -> AppState {
 
     let mut security = make_run(
         3,
-        "agy:security",
+        "correctness-security",
         ReviewAuditNodeKind::Specialist,
         "Security",
         ReviewAuditRunStatus::Running,
     );
-    security.model = "gemini-pro".to_string();
+    security.model = "gemini-4-neon-high".to_string();
     security.reasoning_effort = "high".to_string();
     security.assigned_skills = vec!["code-security".to_string(), "rust-c-rules".to_string()];
     security.stage_message = "Scanning auth flow".to_string();
@@ -318,7 +322,7 @@ fn sample_detail_with_graph(include_self_loop: bool) -> AppState {
 
     let mut perf = make_run(
         4,
-        "agy:perf",
+        "performance-systems",
         ReviewAuditNodeKind::Specialist,
         "Perf",
         ReviewAuditRunStatus::Skipped,
@@ -333,8 +337,8 @@ fn sample_detail_with_graph(include_self_loop: bool) -> AppState {
         ReviewAuditRunStatus::Queued,
     );
 
-    let mut f1 = make_finding(11, "agy:security", "Missing empty token guard");
-    f1.found_by_nodes = vec!["agy:security".to_string()];
+    let mut f1 = make_finding(11, "correctness-security", "Missing empty token guard");
+    f1.found_by_nodes = vec!["correctness-security".to_string()];
     f1.anchor_verified = Some(true);
     f1.severity = ReviewFindingSeverity::Critical;
     f1.likelihood = ReviewFindingLikelihood::High;
@@ -354,7 +358,7 @@ fn sample_detail_with_graph(include_self_loop: bool) -> AppState {
     }];
     f1.human_decision = ReviewFindingHumanDecision::Approved;
 
-    let mut f2 = make_finding(12, "agy:security", "Duplicate token warning");
+    let mut f2 = make_finding(12, "correctness-security", "Duplicate token warning");
     f2.duplicate_of_id = Some(11);
     f2.file_path = "crates/ktui/src/main.rs".to_string();
     f2.triage_status = ReviewFindingTriageStatus::Dismissed;
@@ -680,12 +684,12 @@ fn findings_view_renders_summary_filter_hidden_toggle_detail_and_queue_bar() {
     let mut state = sample_detail_with_graph(false);
     if let Some(detail) = state.detail.as_mut() {
         detail.select_tab(DetailTab::Findings);
-        detail.findings_node_filter = Some("agy:security".to_string());
+        detail.findings_node_filter = Some("correctness-security".to_string());
         detail.show_hidden_findings = false;
     }
     let default_text = buffer_text(&render_to_buffer(&state, 80, 24));
     assert!(
-        default_text.contains("All:1") && default_text.contains("agy:security:1"),
+        default_text.contains("All:1") && default_text.contains("correctness-security:1"),
         "missing default actionable pill counts at 80x24:\n{default_text}"
     );
     if let Some(detail) = state.detail.as_mut() {
@@ -700,11 +704,11 @@ fn findings_view_renders_summary_filter_hidden_toggle_detail_and_queue_bar() {
             "missing triage summary at {w}x{h}:\n{text}"
         );
         assert!(
-            text.contains("agy:security"),
+            text.contains("correctness-security"),
             "missing node filter pill at {w}x{h}:\n{text}"
         );
         assert!(
-            text.contains("All:2") && text.contains("agy:security:2"),
+            text.contains("All:2") && text.contains("correctness-security:2"),
             "missing per-node revealed count pills at {w}x{h}:\n{text}"
         );
         if w >= 110 {
@@ -1343,7 +1347,10 @@ fn finding_detail_renders_markdown_and_structured_sections() {
             finding.file_path = "handler/parse.go".to_string();
             finding.start_line = 82;
             finding.end_line = 89;
-            finding.found_by_nodes = vec!["agy:security".to_string(), "codex:full".to_string()];
+            finding.found_by_nodes = vec![
+                "correctness-security".to_string(),
+                "tests-verification".to_string(),
+            ];
             finding.body_md = "### Root Cause\nUses **unchecked** `token`.".to_string();
             finding.code_snippet =
                 "        if !isDataEmpty(existing) {\n            return nil\n        }"
@@ -1372,7 +1379,7 @@ fn finding_detail_renders_markdown_and_structured_sections() {
         "── ▍ Triage Note ─",
         "╭─ go",
         "return err",
-        "agy:security, codex:full",
+        "correctness-security, tests-verification",
         "[unverified]",
         "security",
         "likelihood:high",

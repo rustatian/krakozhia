@@ -166,6 +166,32 @@ async fn gitdiff_blocks_secret_in_changed_file_before_upload() {
         before_err.to_string().contains("(before)"),
         "expected before/ secret hit, got: {before_err}"
     );
+
+    // A secret inside a file exceeding MAX_SNAPSHOT_FILE_BYTES (256 KiB) is omitted from
+    // repo/ and before/, so diff.patch scanning must catch it without leaking the token (#125).
+    let base_before_big = run_git(repo.path(), &["rev-parse", "HEAD"]);
+    let mut big_content = "x\n".repeat(140_000);
+    big_content.push_str(&format!("secret = {fake_token}\n"));
+    fs::write(repo.path().join("huge.txt"), &big_content).expect("write oversized file");
+    run_git(repo.path(), &["add", "huge.txt"]);
+    run_git(repo.path(), &["commit", "-m", "feat: add oversized secret"]);
+    let head_big = run_git(repo.path(), &["rev-parse", "HEAD"]);
+    let diff_err = collect_review_snapshot(&ReviewOptions {
+        work_dir: Some(repo.path().to_path_buf()),
+        range: Some(format!("{base_before_big}..{head_big}")),
+        ..Default::default()
+    })
+    .await
+    .expect_err("oversized secret in diff.patch must be blocked");
+    let diff_msg = diff_err.to_string();
+    assert!(
+        diff_msg.contains("diff.patch"),
+        "expected diff.patch secret hit, got: {diff_msg}"
+    );
+    assert!(
+        !diff_msg.contains(fake_token),
+        "error leaked secret: {diff_msg}"
+    );
 }
 
 #[cfg(unix)]
@@ -218,14 +244,14 @@ async fn skills_upload_dry_run_packs_manifest_with_overlay() {
                 "name": "rust-rules",
                 "source": skills_root.to_str().unwrap(),
                 "languages": ["rust"],
-                "lenses": ["codex", "correctness-security"]
+                "lenses": ["correctness-security"]
             },
             {
                 "name": "swift-testing-pro",
                 "source": skills_root.to_str().unwrap(),
                 "languages": ["swift"],
                 "path_patterns": ["**/*Tests.swift"],
-                "lenses": ["codex", "tests-verification"],
+                "lenses": ["tests-verification"],
                 "overlay": overlay_path.to_str().unwrap()
             }
         ]

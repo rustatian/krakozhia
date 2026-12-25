@@ -38,6 +38,12 @@ pub(super) struct BeforeCollection {
     pub(super) omitted_by_path: HashMap<String, String>,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(super) struct BatchBudget {
+    pub(super) max_entries: usize,
+    pub(super) max_total_bytes: usize,
+}
+
 pub(super) struct UntrackedFileMeta {
     pub(super) path: String,
     pub(super) added_lines: i32,
@@ -107,7 +113,15 @@ pub(super) async fn collect_commit_repo_files(
         });
     }
 
-    let batch = run_cat_file_batch(repo_root, targets, true).await?;
+    let batch = run_cat_file_batch(
+        repo_root,
+        targets,
+        BatchBudget {
+            max_entries: MAX_SNAPSHOT_ENTRIES,
+            max_total_bytes: MAX_SNAPSHOT_TOTAL_BYTES,
+        },
+    )
+    .await?;
     omitted_by_path.extend(batch.omitted_by_path);
     Ok(RepoFilesCollection {
         files: batch.files,
@@ -141,9 +155,10 @@ pub(super) async fn collect_working_tree_repo_files(
     tokio::task::spawn_blocking(move || {
         let mut repo_files = Vec::with_capacity(all_paths.len().min(MAX_SNAPSHOT_ENTRIES));
         let mut total_bytes = 0usize;
+        let mut untracked_raw_bytes = 0usize;
         let mut skipped = 0usize;
         let mut omitted_by_path = HashMap::new();
-        let mut untracked_content: HashMap<String, Result<String, &'static str>> =
+        let mut untracked_entries: HashMap<String, Result<usize, &'static str>> =
             HashMap::with_capacity(untracked_set.len());
 
         for rel_path in all_paths {
@@ -152,7 +167,7 @@ pub(super) async fn collect_working_tree_repo_files(
                 skipped += 1;
                 omitted_by_path.insert(rel_path.clone(), "lockfile".to_string());
                 if is_untracked {
-                    untracked_content.insert(rel_path, Err("lockfile"));
+                    untracked_entries.insert(rel_path, Err("lockfile"));
                 }
                 continue;
             }
@@ -162,7 +177,7 @@ pub(super) async fn collect_working_tree_repo_files(
                     skipped += 1;
                     omitted_by_path.insert(rel_path.clone(), reason.to_string());
                     if is_untracked {
-                        untracked_content.insert(rel_path, Err(reason));
+                        untracked_entries.insert(rel_path, Err(reason));
                     }
                     continue;
                 }
@@ -178,9 +193,15 @@ pub(super) async fn collect_working_tree_repo_files(
                             "repository snapshot exceeds {MAX_SNAPSHOT_TOTAL_BYTES} bytes total limit"
                         );
                     }
+                    let idx = repo_files.len();
                     if is_untracked {
-                        let text = String::from_utf8(content.clone()).unwrap_or_default();
-                        untracked_content.insert(rel_path.clone(), Ok(text));
+                        untracked_raw_bytes = untracked_raw_bytes.saturating_add(content.len());
+                        if untracked_raw_bytes > MAX_SNAPSHOT_METADATA_BYTES {
+                            bail!(
+                                "synthesized untracked diff exceeds {MAX_SNAPSHOT_METADATA_BYTES} bytes limit"
+                            );
+                        }
+                        untracked_entries.insert(rel_path.clone(), Ok(idx));
                     }
                     repo_files.push(SnapshotFileEntry { rel_path, content });
                 }
@@ -190,15 +211,14 @@ pub(super) async fn collect_working_tree_repo_files(
         let mut untracked_meta = Vec::with_capacity(untracked_order.len());
         let mut untracked_diff_patch = String::new();
         for rel_path in untracked_order {
-            match untracked_content.remove(&rel_path) {
-                Some(Ok(text)) => {
-                    let line_count = count_lines(&text);
+            match untracked_entries.remove(&rel_path) {
+                Some(Ok(idx)) => {
+                    let text = std::str::from_utf8(&repo_files[idx].content).unwrap_or("");
+                    let line_count = count_lines(text);
                     if !untracked_diff_patch.is_empty() && !untracked_diff_patch.ends_with('\n') {
                         untracked_diff_patch.push('\n');
                     }
-                    untracked_diff_patch.push_str(&synthesize_added_unified_diff(
-                        &rel_path, &text, line_count,
-                    ));
+                    append_added_unified_diff(&mut untracked_diff_patch, &rel_path, text, line_count);
                     if untracked_diff_patch.len() > MAX_SNAPSHOT_METADATA_BYTES {
                         bail!(
                             "synthesized untracked diff exceeds {MAX_SNAPSHOT_METADATA_BYTES} bytes limit"
@@ -238,6 +258,7 @@ pub(super) async fn collect_before_files(
     base_sha: &str,
     entries: &[GitDiffEntry],
     numstats: &HashMap<String, GitNumstatEntry>,
+    budget: BatchBudget,
 ) -> Result<BeforeCollection> {
     let mut omitted_by_path = HashMap::new();
     let mut targets = Vec::new();
@@ -274,7 +295,7 @@ pub(super) async fn collect_before_files(
         });
     }
 
-    let batch = run_cat_file_batch(repo_root, targets, false).await?;
+    let batch = run_cat_file_batch(repo_root, targets, budget).await?;
     omitted_by_path.extend(batch.omitted_by_path);
     Ok(BeforeCollection {
         files: batch.files,
@@ -371,7 +392,7 @@ pub(super) fn check_snapshot_secrets(
 async fn run_cat_file_batch(
     repo_root: &Path,
     targets: Vec<CatFileTarget>,
-    enforce_repo_limits: bool,
+    budget: BatchBudget,
 ) -> Result<CatFileBatchResult> {
     if targets.is_empty() {
         return Ok(CatFileBatchResult {
@@ -469,35 +490,42 @@ async fn run_cat_file_batch(
                 omitted_by_path.insert(report_path, "binary".to_string());
                 continue;
             }
-            if enforce_repo_limits {
-                if files.len() >= MAX_SNAPSHOT_ENTRIES {
+            let has_rel = seen_paths.contains(&target.rel_path);
+            let has_alias = target
+                .alias_path
+                .as_deref()
+                .is_some_and(|alias| seen_paths.contains(alias));
+            let mut push_entry = |path: String, data: Vec<u8>| -> Result<()> {
+                if !seen_paths.insert(path.clone()) {
+                    return Ok(());
+                }
+                if files.len() >= budget.max_entries {
                     bail!("repository exceeds maximum of {MAX_SNAPSHOT_ENTRIES} snapshot entries");
                 }
-                total_bytes = total_bytes.saturating_add(content.len());
-                if total_bytes > MAX_SNAPSHOT_TOTAL_BYTES {
+                total_bytes = total_bytes.saturating_add(data.len());
+                if total_bytes > budget.max_total_bytes {
                     bail!(
                         "repository snapshot exceeds {MAX_SNAPSHOT_TOTAL_BYTES} bytes total limit"
                     );
                 }
-            }
-            if let Some(alias) = target.alias_path {
-                if seen_paths.insert(target.rel_path.clone()) {
-                    files.push(SnapshotFileEntry {
-                        rel_path: target.rel_path,
-                        content: content.clone(),
-                    });
-                }
-                if seen_paths.insert(alias.clone()) {
-                    files.push(SnapshotFileEntry {
-                        rel_path: alias,
-                        content,
-                    });
-                }
-            } else if seen_paths.insert(target.rel_path.clone()) {
                 files.push(SnapshotFileEntry {
-                    rel_path: target.rel_path,
-                    content,
+                    rel_path: path,
+                    content: data,
                 });
+                Ok(())
+            };
+            if let Some(alias) = target.alias_path {
+                match (has_rel, has_alias) {
+                    (true, true) => {}
+                    (true, false) => push_entry(alias, content)?,
+                    (false, true) => push_entry(target.rel_path, content)?,
+                    (false, false) => {
+                        push_entry(target.rel_path, content.clone())?;
+                        push_entry(alias, content)?;
+                    }
+                }
+            } else {
+                push_entry(target.rel_path, content)?;
             }
         }
         Ok(CatFileBatchResult {
@@ -689,11 +717,10 @@ async fn discard_bytes<R: AsyncReadExt + Unpin>(
     Ok(())
 }
 
-fn synthesize_added_unified_diff(rel_path: &str, content: &str, line_count: usize) -> String {
+fn append_added_unified_diff(out: &mut String, rel_path: &str, content: &str, line_count: usize) {
     if line_count == 0 {
-        return String::new();
+        return;
     }
-    let mut out = String::new();
     let _ = writeln!(
         out,
         "diff --git a/{rel_path} b/{rel_path}\nnew file mode 100644\n--- /dev/null\n+++ b/{rel_path}\n@@ -0,0 +1,{line_count} @@"
@@ -707,7 +734,6 @@ fn synthesize_added_unified_diff(rel_path: &str, content: &str, line_count: usiz
     if !content.ends_with('\n') {
         out.push_str("\\ No newline at end of file\n");
     }
-    out
 }
 
 fn is_binary_review_data(data: &[u8]) -> bool {

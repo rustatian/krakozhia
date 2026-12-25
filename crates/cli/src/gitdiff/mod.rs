@@ -4,7 +4,9 @@ use std::collections::{BTreeSet, HashSet};
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
-use krakozhia_artifacts::{RepoSnapshotInput, SnapshotFileEntry};
+use krakozhia_artifacts::{
+    MAX_SNAPSHOT_ENTRIES, MAX_SNAPSHOT_TOTAL_BYTES, RepoSnapshotInput, SnapshotFileEntry,
+};
 use krakozhia_protocol::lang::{infer_review_language, normalize_language};
 use krakozhia_protocol::review::{
     FileChangeType, RevisionChangedFile, RevisionSnapshotMeta, SnapshotOrigin,
@@ -21,8 +23,8 @@ mod parse;
 mod refs;
 
 use self::files::{
-    check_snapshot_secrets, collect_before_files, collect_commit_repo_files, collect_diff_patch,
-    collect_working_tree_repo_files,
+    BatchBudget, check_snapshot_secrets, collect_before_files, collect_commit_repo_files,
+    collect_diff_patch, collect_working_tree_repo_files,
 };
 use self::parse::{parse_git_null_list, parse_git_numstat, parse_git_raw};
 use self::refs::{resolve_git_review_refs, resolve_workspace, run_git_bytes, run_git_trimmed};
@@ -65,7 +67,7 @@ pub struct ReviewSnapshot {
     pub head_sha: String,
     /// Snapshot origin (`commit` or `working_tree`).
     pub snapshot_origin: SnapshotOrigin,
-    /// Archive payload packed into `reviews/{review_id}/rev-{n}.tar.zst`.
+    /// Archive payload packed into `reviews/{review_id}/rev-{revision}-{attempt}.tar.zst`.
     pub snapshot_input: RepoSnapshotInput,
     /// Count of changed files (including untracked non-ignored files in working-tree mode).
     pub file_count: i32,
@@ -196,8 +198,19 @@ pub async fn collect_review_snapshot(opts: &ReviewOptions) -> Result<ReviewSnaps
         collect_commit_repo_files(&repo_root, &refs.head_content_ref).await?
     };
 
-    let before_result =
-        collect_before_files(&repo_root, &refs.base_sha, &entries, &numstats).await?;
+    let repo_bytes: usize = repo_collection.files.iter().map(|f| f.content.len()).sum();
+    let before_budget = BatchBudget {
+        max_entries: MAX_SNAPSHOT_ENTRIES.saturating_sub(repo_collection.files.len()),
+        max_total_bytes: MAX_SNAPSHOT_TOTAL_BYTES.saturating_sub(repo_bytes),
+    };
+    let before_result = collect_before_files(
+        &repo_root,
+        &refs.base_sha,
+        &entries,
+        &numstats,
+        before_budget,
+    )
+    .await?;
     let diff_patch = collect_diff_patch(
         &repo_root,
         &refs.base_sha,
@@ -329,16 +342,33 @@ pub fn evaluate_diff_gate(changed_files: &[RevisionChangedFile]) -> AuditManifes
         }
     }
 
-    let touched_paths: Vec<String> = touched_paths_set.into_iter().collect();
-    let docs_only = !touched_paths.is_empty() && non_doc_files == 0;
+    let all_touched_paths: Vec<String> = touched_paths_set.into_iter().collect();
+    let total_touched_paths = all_touched_paths.len();
+    let has_infra = all_touched_paths
+        .iter()
+        .any(|p| krakozhia_protocol::temporal::is_infra_path(p));
+    let has_perf = all_touched_paths
+        .iter()
+        .any(|p| krakozhia_protocol::temporal::is_perf_systems_path(p))
+        || languages_set
+            .iter()
+            .any(|lang| matches!(lang.as_str(), "c" | "cpp" | "rust" | "sql"));
+    let docs_only = !all_touched_paths.is_empty() && non_doc_files == 0;
     let tiny_diff = non_doc_files <= TINY_DIFF_MAX_NON_DOC_FILES
         && changed_lines <= TINY_DIFF_MAX_CHANGED_LINES;
+    let touched_paths = all_touched_paths
+        .into_iter()
+        .take(krakozhia_protocol::temporal::MAX_GATE_TOUCHED_PATHS)
+        .collect();
 
     AuditManifestGate {
         non_doc_files: i32::try_from(non_doc_files).unwrap_or(i32::MAX),
         changed_lines: i32::try_from(changed_lines).unwrap_or(i32::MAX),
         docs_only,
         tiny_diff,
+        has_infra,
+        has_perf,
+        total_touched_paths,
         touched_paths,
         languages: languages_set.into_iter().collect(),
     }
@@ -393,6 +423,9 @@ mod tests {
         assert_eq!(gate.changed_lines, 14);
         assert!(gate.tiny_diff);
         assert!(!gate.docs_only);
+        assert!(!gate.has_infra);
+        assert!(gate.has_perf);
+        assert_eq!(gate.total_touched_paths, 1);
         assert_eq!(gate.touched_paths, vec!["src/lib.rs"]);
         assert_eq!(gate.languages, vec!["rust"]);
 
@@ -405,5 +438,31 @@ mod tests {
         }]);
         assert!(docs.docs_only);
         assert!(!docs.tiny_diff);
+        assert!(!docs.has_infra);
+        assert!(!docs.has_perf);
+
+        let mut wide: Vec<RevisionChangedFile> = (0..95)
+            .map(|i| RevisionChangedFile {
+                path: format!("src/mod_{i:03}.txt"),
+                change_type: FileChangeType::Modified,
+                added_lines: 1,
+                deleted_lines: 0,
+                ..Default::default()
+            })
+            .collect();
+        wide.push(RevisionChangedFile {
+            path: "k8s/zz-deploy.yaml".to_string(),
+            change_type: FileChangeType::Modified,
+            added_lines: 5,
+            deleted_lines: 0,
+            ..Default::default()
+        });
+        let wide_gate = evaluate_diff_gate(&wide);
+        assert_eq!(wide_gate.total_touched_paths, 96);
+        assert_eq!(
+            wide_gate.touched_paths.len(),
+            krakozhia_protocol::temporal::MAX_GATE_TOUCHED_PATHS
+        );
+        assert!(wide_gate.has_infra);
     }
 }

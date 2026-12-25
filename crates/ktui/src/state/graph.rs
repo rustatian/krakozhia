@@ -95,7 +95,7 @@ struct RunCounts {
 
 fn column_rank(run: &ReviewAuditRun) -> usize {
     let key = run_effective_node_key(run);
-    if run.node_kind == ReviewAuditNodeKind::Planner || key == "planner" || key == "codex:full" {
+    if run.node_kind == ReviewAuditNodeKind::Planner || key == "planner" {
         return 1;
     }
     if run.node_kind == ReviewAuditNodeKind::Specialist {
@@ -115,19 +115,16 @@ fn row_rank(run: &ReviewAuditRun) -> usize {
     if run.node_kind == ReviewAuditNodeKind::Planner || key == "planner" {
         return 1;
     }
-    if key == "codex:full" {
+    if run.node_kind == ReviewAuditNodeKind::Specialist {
         return 2;
     }
-    if run.node_kind == ReviewAuditNodeKind::Specialist {
+    if run.node_kind == ReviewAuditNodeKind::Reviewer {
         return 3;
     }
-    if run.node_kind == ReviewAuditNodeKind::Reviewer {
+    if run.node_kind == ReviewAuditNodeKind::Synthesizer || key == "synthesizer" {
         return 4;
     }
-    if run.node_kind == ReviewAuditNodeKind::Synthesizer || key == "synthesizer" {
-        return 5;
-    }
-    6
+    5
 }
 
 fn effective_raw_finding_count(run: &ReviewAuditRun, audit: &ReviewAuditDetailResponse) -> i32 {
@@ -185,15 +182,6 @@ fn column_label(col_index: usize, nodes: &[GraphNodeView]) -> String {
         .all(|n| n.node_kind == ReviewAuditNodeKind::Planner)
     {
         return "Planner".to_string();
-    }
-    if nodes.iter().all(|n| n.node_key == "codex:full") {
-        return "Full Review".to_string();
-    }
-    if nodes
-        .iter()
-        .all(|n| n.node_kind == ReviewAuditNodeKind::Planner || n.node_key == "codex:full")
-    {
-        return "Plan / Review".to_string();
     }
     if nodes
         .iter()
@@ -484,7 +472,6 @@ mod tests {
                 revision: 1,
                 mode: ReviewAuditMode::Full,
                 base_revision: 0,
-                reviewer_scope: krakozhia_protocol::audit::ReviewerScope::Both,
                 workflow_id: String::new(),
                 status,
                 triage_summary_md: String::new(),
@@ -522,15 +509,15 @@ mod tests {
     }
 
     #[test]
-    fn standard_graph_orders_gate_planner_codex_specialists_synthesizer() {
+    fn standard_graph_orders_planner_specialists_synthesizer() {
         let mut specialist = make_run(
-            "agy:security",
+            "correctness-security",
             ReviewAuditNodeKind::Specialist,
             ReviewAuditRunStatus::Completed,
         );
         specialist.raw_finding_count = 3;
         let mut running = make_run(
-            "agy:perf",
+            "performance-systems",
             ReviewAuditNodeKind::Specialist,
             ReviewAuditRunStatus::Running,
         );
@@ -539,11 +526,10 @@ mod tests {
         let audit = make_audit_detail(
             ReviewAuditStatus::Reviewing,
             vec![
-                make_edge("planner", "agy:security", "solid"),
-                make_edge("planner", "agy:perf", "solid"),
-                make_edge("agy:security", "synthesizer", "solid"),
-                make_edge("agy:perf", "synthesizer", "solid"),
-                make_edge("codex:full", "synthesizer", "dashed"),
+                make_edge("planner", "correctness-security", "solid"),
+                make_edge("planner", "performance-systems", "solid"),
+                make_edge("correctness-security", "synthesizer", "solid"),
+                make_edge("performance-systems", "synthesizer", "solid"),
             ],
             vec![
                 make_run(
@@ -552,11 +538,6 @@ mod tests {
                     ReviewAuditRunStatus::Queued,
                 ),
                 running,
-                make_run(
-                    "codex:full",
-                    ReviewAuditNodeKind::Reviewer,
-                    ReviewAuditRunStatus::Completed,
-                ),
                 specialist,
                 make_run(
                     "planner",
@@ -571,15 +552,15 @@ mod tests {
         assert_eq!(
             column_keys(&layout),
             vec![
-                vec!["planner", "codex:full"],
-                vec!["agy:perf", "agy:security"],
+                vec!["planner"],
+                vec!["performance-systems", "correctness-security"],
                 vec!["synthesizer"],
             ]
         );
         assert!(!layout.is_legacy);
         assert!(!layout.has_cycles);
-        assert_eq!(layout.total_runs, 5);
-        assert_eq!(layout.completed_runs, 3);
+        assert_eq!(layout.total_runs, 4);
+        assert_eq!(layout.completed_runs, 2);
         assert_eq!(layout.running_runs, 1);
         assert_eq!(layout.queued_runs, 1);
         assert_eq!(layout.raw_findings, 3);
@@ -589,10 +570,10 @@ mod tests {
     fn tiny_diff_graph_skips_planner_and_specialists() {
         let audit = make_audit_detail(
             ReviewAuditStatus::Completed,
-            vec![make_edge("codex:full", "synthesizer", "solid")],
+            vec![make_edge("general", "synthesizer", "solid")],
             vec![
                 make_run(
-                    "codex:full",
+                    "general",
                     ReviewAuditNodeKind::Reviewer,
                     ReviewAuditRunStatus::Completed,
                 ),
@@ -608,7 +589,7 @@ mod tests {
         let layout = build_review_graph_layout(&audit);
         assert_eq!(
             column_keys(&layout),
-            vec![vec!["codex:full"], vec!["synthesizer"]]
+            vec![vec!["general"], vec!["synthesizer"]]
         );
     }
 
@@ -624,12 +605,12 @@ mod tests {
                     ReviewAuditRunStatus::Completed,
                 ),
                 make_run(
-                    "agy:security",
+                    "correctness-security",
                     ReviewAuditNodeKind::Specialist,
                     ReviewAuditRunStatus::Completed,
                 ),
                 make_run(
-                    "codex:full",
+                    "general",
                     ReviewAuditNodeKind::Reviewer,
                     ReviewAuditRunStatus::Completed,
                 ),
@@ -640,8 +621,8 @@ mod tests {
                 ),
             ],
             vec![
-                make_finding(1, "agy:security", Vec::new(), None),
-                make_finding(2, "codex:full", Vec::new(), None),
+                make_finding(1, "correctness-security", Vec::new(), None),
+                make_finding(2, "general", Vec::new(), None),
             ],
         );
 
@@ -651,8 +632,9 @@ mod tests {
         assert_eq!(
             column_keys(&layout),
             vec![
-                vec!["planner", "codex:full"],
-                vec!["agy:security"],
+                vec!["planner"],
+                vec!["correctness-security"],
+                vec!["general"],
                 vec!["synthesizer"],
             ]
         );
@@ -664,9 +646,9 @@ mod tests {
         let audit = make_audit_detail(
             ReviewAuditStatus::Failed,
             vec![
-                make_edge("planner", "agy:security", "solid"),
-                make_edge("agy:security", "planner", "dashed"),
-                make_edge("agy:security", "agy:security", "dashed"),
+                make_edge("planner", "correctness-security", "solid"),
+                make_edge("correctness-security", "planner", "dashed"),
+                make_edge("correctness-security", "correctness-security", "dashed"),
                 make_edge("missing", "planner", "solid"),
             ],
             vec![
@@ -676,7 +658,7 @@ mod tests {
                     ReviewAuditRunStatus::Completed,
                 ),
                 make_run(
-                    "agy:security",
+                    "correctness-security",
                     ReviewAuditNodeKind::Specialist,
                     ReviewAuditRunStatus::Failed,
                 ),
@@ -688,21 +670,21 @@ mod tests {
         assert!(layout.has_cycles);
         assert_eq!(
             column_keys(&layout),
-            vec![vec!["planner"], vec!["agy:security"]]
+            vec![vec!["planner"], vec!["correctness-security"]]
         );
     }
 
     #[test]
     fn effective_finding_counts_cover_raw_fallback_and_synthesizer() {
         let mut explicit_run = make_run(
-            "agy:security",
+            "correctness-security",
             ReviewAuditNodeKind::Specialist,
             ReviewAuditRunStatus::Completed,
         );
         explicit_run.raw_finding_count = 3;
 
         let fallback_run = make_run(
-            "agy:perf",
+            "performance-systems",
             ReviewAuditNodeKind::Specialist,
             ReviewAuditRunStatus::Completed,
         );
@@ -715,19 +697,22 @@ mod tests {
         let audit = make_audit_detail(
             ReviewAuditStatus::Completed,
             vec![
-                make_edge("agy:security", "synthesizer", "solid"),
-                make_edge("agy:perf", "synthesizer", "solid"),
+                make_edge("correctness-security", "synthesizer", "solid"),
+                make_edge("performance-systems", "synthesizer", "solid"),
             ],
             vec![explicit_run, fallback_run, synth_run],
             vec![
                 make_finding(
                     1,
-                    "agy:security",
-                    vec!["agy:security".to_string(), "agy:perf".to_string()],
+                    "correctness-security",
+                    vec![
+                        "correctness-security".to_string(),
+                        "performance-systems".to_string(),
+                    ],
                     None,
                 ),
-                make_finding(2, "agy:perf", Vec::new(), None),
-                make_finding(3, "agy:perf", Vec::new(), Some(1)),
+                make_finding(2, "performance-systems", Vec::new(), None),
+                make_finding(3, "performance-systems", Vec::new(), Some(1)),
             ],
         );
 
@@ -735,12 +720,12 @@ mod tests {
         let sec = layout.columns[0]
             .nodes
             .iter()
-            .find(|n| n.node_key == "agy:security")
+            .find(|n| n.node_key == "correctness-security")
             .expect("security node");
         let perf = layout.columns[0]
             .nodes
             .iter()
-            .find(|n| n.node_key == "agy:perf")
+            .find(|n| n.node_key == "performance-systems")
             .expect("perf node");
         let synth = &layout.columns[1].nodes[0];
 
