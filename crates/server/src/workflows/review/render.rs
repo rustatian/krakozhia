@@ -6,7 +6,7 @@ use std::fmt::Write as _;
 use chrono::{DateTime, Utc};
 use krakozhia_protocol::audit::{
     ReviewAuditDetailResponse, ReviewAuditGraphEdge, ReviewAuditNodeKind, ReviewAuditRun,
-    ReviewAuditRunStatus, SynthesizerOutput, TriageDecisionInput,
+    ReviewAuditRunStatus, SynthesizerOutput, TriageDecisionInput, flatten_duplicate_clusters,
 };
 use krakozhia_protocol::finding::{ReviewFinding, ReviewFindingTriageStatus};
 
@@ -87,87 +87,25 @@ pub(crate) fn apply_synthesis_output(
     now: DateTime<Utc>,
 ) {
     let valid_ids: BTreeSet<i64> = findings.iter().map(|f| f.id).collect();
-    // Union-Find over all cluster edges guarantees flat duplicate_of_id links with zero chains or cycles.
-    let mut uf: BTreeMap<i64, i64> = BTreeMap::new();
-    let mut node_extras: BTreeMap<i64, Vec<String>> = BTreeMap::new();
-    let find_root = |uf: &mut BTreeMap<i64, i64>, mut id: i64| -> i64 {
-        let mut path = Vec::new();
-        while let Some(&parent) = uf.get(&id) {
-            if parent == id {
-                break;
-            }
-            path.push(id);
-            id = parent;
-        }
-        for node in path {
-            uf.insert(node, id);
-        }
-        id
-    };
+    let dismissed_ids: BTreeSet<i64> = output.dismissals.iter().map(|d| d.finding_id).collect();
+    let clusters = flatten_duplicate_clusters(&output.clusters, &dismissed_ids, Some(&valid_ids));
 
-    for cluster in &output.clusters {
-        let canon = cluster.canonical_finding_id;
-        if !valid_ids.contains(&canon) {
-            continue;
-        }
-        uf.entry(canon).or_insert(canon);
-        let extra_nodes = node_extras.entry(canon).or_default();
-        for node in &cluster.found_by_nodes {
-            if !extra_nodes.contains(node) {
-                extra_nodes.push(node.clone());
-            }
-        }
-        for &dup_id in &cluster.duplicate_ids {
-            if dup_id == canon || !valid_ids.contains(&dup_id) {
-                continue;
-            }
-            uf.entry(dup_id).or_insert(dup_id);
-            let r_canon = find_root(&mut uf, canon);
-            let r_dup = find_root(&mut uf, dup_id);
-            if r_canon != r_dup {
-                let (root, child) = if r_canon < r_dup {
-                    (r_canon, r_dup)
-                } else {
-                    (r_dup, r_canon)
-                };
-                uf.insert(child, root);
-            }
-        }
-    }
-
-    let members: Vec<i64> = uf.keys().copied().collect();
-    let mut components: BTreeMap<i64, BTreeSet<i64>> = BTreeMap::new();
-    for id in members {
-        let root = find_root(&mut uf, id);
-        components.entry(root).or_default().insert(id);
-    }
-
-    for (root, group) in components {
-        let mut merged_nodes: Vec<String> = Vec::new();
-        for &id in &group {
-            if let Some(nodes) = node_extras.get(&id) {
-                for node in nodes {
-                    if !merged_nodes.contains(node) {
-                        merged_nodes.push(node.clone());
-                    }
-                }
-            }
-        }
-        if let Some(canon) = findings.iter_mut().find(|f| f.id == root) {
+    for cluster in clusters {
+        if let Some(canon) = findings
+            .iter_mut()
+            .find(|f| f.id == cluster.canonical_finding_id)
+        {
             canon.duplicate_of_id = None;
-            for node in &merged_nodes {
+            for node in &cluster.found_by_nodes {
                 if !canon.found_by_nodes.contains(node) {
                     canon.found_by_nodes.push(node.clone());
                 }
             }
             canon.updated_at = now;
         }
-        for &id in &group {
-            if id == root {
-                continue;
-            }
-            if let Some(dup) = findings.iter_mut().find(|f| f.id == id) {
-                dup.duplicate_of_id = Some(root);
+        for dup_id in cluster.duplicate_ids {
+            if let Some(dup) = findings.iter_mut().find(|f| f.id == dup_id) {
+                dup.duplicate_of_id = Some(cluster.canonical_finding_id);
                 dup.updated_at = now;
             }
         }

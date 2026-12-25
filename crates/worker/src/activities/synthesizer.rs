@@ -1,8 +1,8 @@
 //! Deterministic Stage 2 `synthesize_findings` activity implementation.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashSet};
 
-use krakozhia_protocol::audit::{ReviewStep, SynthesizerCluster, SynthesizerOutput};
+use krakozhia_protocol::audit::{ReviewStep, SynthesizerOutput, flatten_duplicate_clusters};
 use krakozhia_protocol::temporal::{SynthesisOutcome, SynthesizeInput};
 use temporalio_sdk::activities::ActivityError;
 
@@ -93,7 +93,8 @@ pub async fn run_synthesize_findings<R: ActivityRuntime>(
                 };
             }
         };
-    output.clusters = flatten_duplicate_edges(&output.clusters);
+    let dismissed_ids: BTreeSet<i64> = output.dismissals.iter().map(|d| d.finding_id).collect();
+    output.clusters = flatten_duplicate_clusters(&output.clusters, &dismissed_ids, None);
 
     job.reporter.push_now("Returning synthesis").await;
     job.cleanup().await;
@@ -130,139 +131,4 @@ fn validate_ids(synth: &SynthesizerOutput, valid_ids: &HashSet<i64>) -> Result<(
         }
     }
     Ok(())
-}
-
-/// Flattens chained, overlapping, and cyclic duplicate clusters to a single canonical root via Union-Find.
-fn flatten_duplicate_edges(clusters: &[SynthesizerCluster]) -> Vec<SynthesizerCluster> {
-    let mut uf: HashMap<i64, i64> = HashMap::new();
-    let mut nodes_by_id: BTreeMap<i64, BTreeSet<String>> = BTreeMap::new();
-
-    let find_root = |uf: &mut HashMap<i64, i64>, mut id: i64| -> i64 {
-        let mut path = Vec::new();
-        while let Some(&parent) = uf.get(&id) {
-            if parent == id {
-                break;
-            }
-            path.push(id);
-            id = parent;
-        }
-        for node in path {
-            uf.insert(node, id);
-        }
-        id
-    };
-
-    for cluster in clusters {
-        let canon = cluster.canonical_finding_id;
-        let entry_nodes = nodes_by_id.entry(canon).or_default();
-        for node in &cluster.found_by_nodes {
-            let trimmed = node.trim();
-            if !trimmed.is_empty() {
-                entry_nodes.insert(trimmed.to_string());
-            }
-        }
-        for &dup_id in &cluster.duplicate_ids {
-            if dup_id == canon {
-                continue;
-            }
-            uf.entry(canon).or_insert(canon);
-            uf.entry(dup_id).or_insert(dup_id);
-            let r_canon = find_root(&mut uf, canon);
-            let r_dup = find_root(&mut uf, dup_id);
-            if r_canon != r_dup {
-                let (root, child) = if r_canon < r_dup {
-                    (r_canon, r_dup)
-                } else {
-                    (r_dup, r_canon)
-                };
-                uf.insert(child, root);
-            }
-        }
-    }
-
-    let members: Vec<i64> = uf.keys().copied().collect();
-    let mut components: BTreeMap<i64, BTreeSet<i64>> = BTreeMap::new();
-    for id in members {
-        let root = find_root(&mut uf, id);
-        components.entry(root).or_default().insert(id);
-    }
-
-    components
-        .into_iter()
-        .filter_map(|(root, group)| {
-            let dups: Vec<i64> = group.iter().copied().filter(|&id| id != root).collect();
-            if dups.is_empty() {
-                return None;
-            }
-            let mut found_by_nodes = BTreeSet::new();
-            for &id in &group {
-                if let Some(nodes) = nodes_by_id.get(&id) {
-                    found_by_nodes.extend(nodes.iter().cloned());
-                }
-            }
-            Some(SynthesizerCluster {
-                canonical_finding_id: root,
-                duplicate_ids: dups,
-                found_by_nodes: found_by_nodes.into_iter().collect(),
-            })
-        })
-        .collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn flatten_duplicate_edges_collapses_chains_cycles_overlaps_and_self_loops() {
-        let clusters = vec![
-            // Chain + overlapping multi-cluster cycle: (1->2), (2->1), (3->1), (2->4) -> one flat cluster (1 -> [2, 3, 4])
-            SynthesizerCluster {
-                canonical_finding_id: 1,
-                duplicate_ids: vec![2],
-                found_by_nodes: vec!["general".to_string()],
-            },
-            SynthesizerCluster {
-                canonical_finding_id: 2,
-                duplicate_ids: vec![1, 4],
-                found_by_nodes: vec!["correctness-security".to_string()],
-            },
-            SynthesizerCluster {
-                canonical_finding_id: 3,
-                duplicate_ids: vec![1],
-                found_by_nodes: vec!["performance-systems".to_string()],
-            },
-            // 2-node cycle: 10 <-> 11 collapses to canonical min ID 10
-            SynthesizerCluster {
-                canonical_finding_id: 10,
-                duplicate_ids: vec![11],
-                found_by_nodes: vec!["tests-verification".to_string()],
-            },
-            SynthesizerCluster {
-                canonical_finding_id: 11,
-                duplicate_ids: vec![10],
-                found_by_nodes: vec!["standards-simplification".to_string()],
-            },
-            // Self-loop: 20 -> 20 produces no empty cluster
-            SynthesizerCluster {
-                canonical_finding_id: 20,
-                duplicate_ids: vec![20],
-                found_by_nodes: vec!["general".to_string()],
-            },
-        ];
-        let flat = flatten_duplicate_edges(&clusters);
-        assert_eq!(flat.len(), 2);
-        assert_eq!(flat[0].canonical_finding_id, 1);
-        assert_eq!(flat[0].duplicate_ids, vec![2, 3, 4]);
-        assert_eq!(
-            flat[0].found_by_nodes,
-            vec!["correctness-security", "general", "performance-systems"]
-        );
-        assert_eq!(flat[1].canonical_finding_id, 10);
-        assert_eq!(flat[1].duplicate_ids, vec![11]);
-        assert_eq!(
-            flat[1].found_by_nodes,
-            vec!["standards-simplification", "tests-verification"]
-        );
-    }
 }

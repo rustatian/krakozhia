@@ -1,5 +1,7 @@
 //! Multi-agent review audit graph, run state, synthesis, and triage DTOs.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -602,6 +604,131 @@ pub struct SynthesizerOutput {
     pub dismissals: Vec<SynthesizerDismissal>,
 }
 
+/// Flattens chained, overlapping, and cyclic duplicate clusters to deterministic canonical roots.
+///
+/// Within each connected component, root selection prefers:
+/// 1. The smallest non-dismissed declared `canonical_finding_id` never listed in `duplicate_ids`.
+/// 2. The smallest non-dismissed declared `canonical_finding_id`.
+/// 3. The smallest non-dismissed component member.
+/// 4. The smallest declared `canonical_finding_id` never listed in `duplicate_ids`.
+/// 5. The smallest component member ID.
+pub fn flatten_duplicate_clusters(
+    clusters: &[SynthesizerCluster],
+    dismissed_ids: &BTreeSet<i64>,
+    valid_ids: Option<&BTreeSet<i64>>,
+) -> Vec<SynthesizerCluster> {
+    let mut uf: BTreeMap<i64, i64> = BTreeMap::new();
+    let mut declared_canonicals: BTreeSet<i64> = BTreeSet::new();
+    let mut listed_as_duplicate: BTreeSet<i64> = BTreeSet::new();
+    let mut nodes_by_id: BTreeMap<i64, BTreeSet<String>> = BTreeMap::new();
+
+    let find_root = |uf: &mut BTreeMap<i64, i64>, mut id: i64| -> i64 {
+        let mut path = Vec::new();
+        while let Some(&parent) = uf.get(&id) {
+            if parent == id {
+                break;
+            }
+            path.push(id);
+            id = parent;
+        }
+        for node in path {
+            uf.insert(node, id);
+        }
+        id
+    };
+
+    for cluster in clusters {
+        let canon = cluster.canonical_finding_id;
+        if valid_ids.is_some_and(|valid| !valid.contains(&canon)) {
+            continue;
+        }
+        let valid_dups: Vec<i64> = cluster
+            .duplicate_ids
+            .iter()
+            .copied()
+            .filter(|&dup| dup != canon && valid_ids.is_none_or(|valid| valid.contains(&dup)))
+            .collect();
+        if valid_dups.is_empty() {
+            continue;
+        }
+        declared_canonicals.insert(canon);
+        let entry_nodes = nodes_by_id.entry(canon).or_default();
+        for node in &cluster.found_by_nodes {
+            let trimmed = node.trim();
+            if !trimmed.is_empty() {
+                entry_nodes.insert(trimmed.to_string());
+            }
+        }
+        for dup_id in valid_dups {
+            listed_as_duplicate.insert(dup_id);
+            uf.entry(canon).or_insert(canon);
+            uf.entry(dup_id).or_insert(dup_id);
+            let r_canon = find_root(&mut uf, canon);
+            let r_dup = find_root(&mut uf, dup_id);
+            if r_canon != r_dup {
+                let (root, child) = if r_canon < r_dup {
+                    (r_canon, r_dup)
+                } else {
+                    (r_dup, r_canon)
+                };
+                uf.insert(child, root);
+            }
+        }
+    }
+
+    let members: Vec<i64> = uf.keys().copied().collect();
+    let mut components: BTreeMap<i64, BTreeSet<i64>> = BTreeMap::new();
+    for id in members {
+        let rep = find_root(&mut uf, id);
+        components.entry(rep).or_default().insert(id);
+    }
+
+    let mut flattened: Vec<SynthesizerCluster> = components
+        .into_values()
+        .filter_map(|group| {
+            if group.len() < 2 {
+                return None;
+            }
+            let root = group
+                .iter()
+                .copied()
+                .find(|id| {
+                    !dismissed_ids.contains(id)
+                        && declared_canonicals.contains(id)
+                        && !listed_as_duplicate.contains(id)
+                })
+                .or_else(|| {
+                    group
+                        .iter()
+                        .copied()
+                        .find(|id| !dismissed_ids.contains(id) && declared_canonicals.contains(id))
+                })
+                .or_else(|| group.iter().copied().find(|id| !dismissed_ids.contains(id)))
+                .or_else(|| {
+                    group.iter().copied().find(|id| {
+                        declared_canonicals.contains(id) && !listed_as_duplicate.contains(id)
+                    })
+                })
+                .or_else(|| group.iter().copied().next())?;
+
+            let duplicate_ids: Vec<i64> = group.iter().copied().filter(|&id| id != root).collect();
+            let mut found_by_nodes = BTreeSet::new();
+            for &id in &group {
+                if let Some(nodes) = nodes_by_id.get(&id) {
+                    found_by_nodes.extend(nodes.iter().cloned());
+                }
+            }
+            Some(SynthesizerCluster {
+                canonical_finding_id: root,
+                duplicate_ids,
+                found_by_nodes: found_by_nodes.into_iter().collect(),
+            })
+        })
+        .collect();
+    flattened.sort_by_key(|cluster| cluster.canonical_finding_id);
+    flattened
+}
+
 #[cfg(test)]
 mod tests {
     use std::str::FromStr;
@@ -639,5 +766,82 @@ mod tests {
         }
         assert!(ReviewAuditStatus::Completed.is_terminal());
         assert!(!ReviewAuditStatus::Reviewing.is_terminal());
+    }
+
+    #[test]
+    fn flatten_duplicate_clusters_honors_canonical_id_dismissals_cycles_and_valid_ids() {
+        let cluster = |canonical_finding_id: i64, duplicate_ids: Vec<i64>, nodes: &[&str]| {
+            SynthesizerCluster {
+                canonical_finding_id,
+                duplicate_ids,
+                found_by_nodes: nodes.iter().map(|s| (*s).to_string()).collect(),
+            }
+        };
+
+        // 1. Higher canonical ID wins over lower duplicate ID.
+        let higher_canon = flatten_duplicate_clusters(
+            &[cluster(5, vec![1], &[" correctness-security ", ""])],
+            &BTreeSet::new(),
+            None,
+        );
+        assert_eq!(
+            higher_canon,
+            vec![cluster(5, vec![1], &["correctness-security"])]
+        );
+
+        // 2. Higher canonical ID survives when lower duplicate ID is dismissed.
+        let dup_dismissed = flatten_duplicate_clusters(
+            &[cluster(5, vec![1], &["general"])],
+            &BTreeSet::from([1]),
+            None,
+        );
+        assert_eq!(dup_dismissed, vec![cluster(5, vec![1], &["general"])]);
+
+        // 3. Non-dismissed duplicate takes over when declared canonical ID is dismissed.
+        let canon_dismissed = flatten_duplicate_clusters(
+            &[cluster(1, vec![5], &["general"])],
+            &BTreeSet::from([1]),
+            None,
+        );
+        assert_eq!(canon_dismissed, vec![cluster(5, vec![1], &["general"])]);
+
+        // 4. All-dismissed cluster still honors declared canonical ID.
+        let all_dismissed = flatten_duplicate_clusters(
+            &[cluster(5, vec![1], &["general"])],
+            &BTreeSet::from([1, 5]),
+            None,
+        );
+        assert_eq!(all_dismissed, vec![cluster(5, vec![1], &["general"])]);
+
+        // 5. Overlapping cycle + undeclared-as-duplicate canonical (3) + pure 2-cycle (10 <-> 11) + self-loop (20) + unknown (999).
+        let valid_ids = BTreeSet::from([1, 2, 3, 4, 10, 11, 20]);
+        let complex = flatten_duplicate_clusters(
+            &[
+                cluster(1, vec![2], &["general"]),
+                cluster(2, vec![1, 4], &["correctness-security"]),
+                cluster(3, vec![1], &["performance-systems"]),
+                cluster(10, vec![11], &["tests-verification"]),
+                cluster(11, vec![10], &["standards-simplification"]),
+                cluster(20, vec![20], &["general"]),
+                cluster(999, vec![1], &["bogus"]),
+            ],
+            &BTreeSet::new(),
+            Some(&valid_ids),
+        );
+        assert_eq!(
+            complex,
+            vec![
+                cluster(
+                    3,
+                    vec![1, 2, 4],
+                    &["correctness-security", "general", "performance-systems"],
+                ),
+                cluster(
+                    10,
+                    vec![11],
+                    &["standards-simplification", "tests-verification"],
+                ),
+            ]
+        );
     }
 }
