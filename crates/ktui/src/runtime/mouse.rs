@@ -2,18 +2,15 @@ use std::time::{Duration, Instant};
 
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ktui::state::{
-    AppState, DetailTab, FindingsPane, FocusPane, ModalState, PromptsPane, Route,
-    build_review_graph_layout,
+    AppState, DetailTab, FindingsPane, ModalState, Route, build_review_graph_layout,
 };
 use ktui::ui::UiLayout;
-use ktui::ui::findings::visible_findings;
 use ktui::ui::graph::flattened_nodes;
 use ktui::ui::layout::{FindingsPillAction, rect_contains};
 
 use super::RuntimeEffect;
 use super::keys::{
-    activate_selected_graph_node, confirm_revision_picker, open_selected_inbox_review,
-    switch_inbox_tab,
+    activate_selected_graph_node, open_selected_inbox_review, return_to_inbox, switch_inbox_tab,
 };
 
 pub(super) const MOUSE_SCROLL_LINES: usize = 3;
@@ -23,7 +20,6 @@ pub(super) const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(400);
 enum ClickTarget {
     InboxReview(String),
     GraphNode(String),
-    Revision(i32),
 }
 
 struct PendingClick {
@@ -97,16 +93,7 @@ pub(super) fn handle_mouse_event(
     };
 
     if state.modal.is_some() {
-        handle_modal_mouse(
-            state,
-            layout,
-            clicks,
-            mouse.column,
-            mouse.row,
-            dir,
-            now,
-            &mut effects,
-        );
+        handle_modal_mouse(state, layout, clicks, mouse.column, mouse.row, dir);
         return effects;
     }
 
@@ -135,10 +122,6 @@ pub(super) fn handle_mouse_event(
     effects
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "modal mouse routing passes event coordinates, hit map, and double-click tracker"
-)]
 fn handle_modal_mouse(
     state: &mut AppState,
     layout: &UiLayout,
@@ -146,140 +129,23 @@ fn handle_modal_mouse(
     col: u16,
     row: u16,
     scroll_dir: Option<ScrollDirection>,
-    now: Instant,
-    effects: &mut Vec<RuntimeEffect>,
 ) {
-    let Some(modal) = state.modal.take() else {
-        return;
-    };
-
-    match modal {
-        ModalState::Prompts {
-            loading,
-            error,
-            mut pane,
-            mut selected_index,
-            mut scroll,
-            prompts,
-        } => {
-            if let Some(dir) = scroll_dir {
-                if let Some(body) = layout.modal.prompts_body
-                    && rect_contains(body.area, col, row)
-                {
-                    scroll = scroll_offset(scroll, dir, body.max_scroll);
-                } else if let Some(list) = layout.modal.prompts_list
-                    && rect_contains(list.area, col, row)
-                {
-                    let next = step_index(selected_index, dir, prompts.len());
-                    if next != selected_index {
-                        selected_index = next;
-                        scroll = 0;
-                    }
-                }
-            } else {
-                clicks.clear();
-                if let Some(list) = layout.modal.prompts_list
-                    && rect_contains(list.area, col, row)
-                {
-                    pane = PromptsPane::List;
-                    if let Some(idx) = list.item_at(col, row)
-                        && idx != selected_index
-                    {
-                        selected_index = idx;
-                        scroll = 0;
-                    }
-                } else if let Some(body) = layout.modal.prompts_body
-                    && rect_contains(body.area, col, row)
-                {
-                    pane = PromptsPane::Body;
-                }
-            }
-            state.modal = Some(ModalState::Prompts {
-                loading,
-                error,
-                pane,
-                selected_index,
-                scroll,
-                prompts,
-            });
-        }
-        ModalState::DesignDoc { mut scroll } => {
+    match state.modal.as_mut() {
+        Some(ModalState::DesignDoc { scroll }) => {
             if let Some(dir) = scroll_dir {
                 if let Some(region) = layout.modal.design_doc
                     && rect_contains(region.area, col, row)
                 {
-                    scroll = scroll_offset(scroll, dir, region.max_scroll);
+                    *scroll = scroll_offset(*scroll, dir, region.max_scroll);
                 }
             } else {
                 clicks.clear();
             }
-            state.modal = Some(ModalState::DesignDoc { scroll });
         }
-        ModalState::RevisionPicker { mut selected_index } => {
-            let max_entries = state
-                .detail
-                .as_ref()
-                .and_then(|d| d.detail.as_ref())
-                .map_or(0, |d| d.revisions.len());
-            if let Some(dir) = scroll_dir {
-                if let Some(picker) = layout.modal.revision_picker
-                    && rect_contains(picker.area, col, row)
-                {
-                    selected_index = step_index(selected_index, dir, max_entries);
-                }
-                state.modal = Some(ModalState::RevisionPicker { selected_index });
-                return;
-            }
-            if let Some(picker) = layout.modal.revision_picker
-                && let Some(idx) = picker.item_at(col, row)
-            {
-                selected_index = idx;
-                let rev_num = state
-                    .detail
-                    .as_ref()
-                    .and_then(|d| d.detail.as_ref())
-                    .and_then(|d| d.revisions.get(idx))
-                    .map(|rev| rev.revision);
-                if let Some(revision) = rev_num
-                    && clicks.register(ClickTarget::Revision(revision), now)
-                {
-                    state.focus = FocusPane::Main;
-                    confirm_revision_picker(state, selected_index, effects);
-                    return;
-                }
-                state.modal = Some(ModalState::RevisionPicker { selected_index });
-                return;
-            }
+        Some(_) if scroll_dir.is_none() => {
             clicks.clear();
-            state.modal = Some(ModalState::RevisionPicker { selected_index });
         }
-        ModalState::SubmitFixPlan {
-            queued_count,
-            mut use_queued,
-        } => {
-            if scroll_dir.is_none() {
-                clicks.clear();
-                if let Some(rect) = layout.modal.submit_use_queued
-                    && rect_contains(rect, col, row)
-                {
-                    use_queued = true;
-                } else if let Some(rect) = layout.modal.submit_no_fixes
-                    && rect_contains(rect, col, row)
-                {
-                    use_queued = false;
-                }
-            }
-            state.modal = Some(ModalState::SubmitFixPlan {
-                queued_count,
-                use_queued,
-            });
-        }
-        other => {
-            if scroll_dir.is_none() {
-                clicks.clear();
-            }
-            state.modal = Some(other);
-        }
+        Some(_) | None => {}
     }
 }
 
@@ -362,10 +228,7 @@ fn handle_detail_mouse(
             && rect_contains(back_rect, col, row)
         {
             clicks.clear();
-            state.route = Route::Inbox;
-            state.detail = None;
-            state.focus = FocusPane::Main;
-            effects.push(RuntimeEffect::BackToInbox);
+            return_to_inbox(state, effects);
             return;
         }
         if let Some(hit) = layout
@@ -390,7 +253,15 @@ fn handle_detail_mouse(
         DetailTab::Findings => handle_findings_mouse(state, layout, clicks, col, row, scroll_dir),
         DetailTab::Graph => handle_graph_mouse(state, layout, clicks, col, row, scroll_dir, now),
         DetailTab::Overview => {
-            if scroll_dir.is_none() {
+            if let Some(dir) = scroll_dir {
+                if let Some(region) = layout.overview
+                    && rect_contains(region.area, col, row)
+                    && let Some(detail_state) = state.detail.as_mut()
+                {
+                    detail_state.overview_scroll =
+                        scroll_offset(detail_state.overview_scroll, dir, region.max_scroll);
+                }
+            } else {
                 clicks.clear();
             }
         }
@@ -406,10 +277,6 @@ fn handle_findings_mouse(
     scroll_dir: Option<ScrollDirection>,
 ) {
     if let Some(dir) = scroll_dir {
-        let Some(detail_state) = state.detail.as_ref() else {
-            return;
-        };
-        let list_len = visible_findings(detail_state).len();
         let Some(detail_state) = state.detail.as_mut() else {
             return;
         };
@@ -421,6 +288,7 @@ fn handle_findings_mouse(
         } else if let Some(list) = layout.findings.list
             && rect_contains(list.area, col, row)
         {
+            let list_len = detail_state.visible_findings_iter().count();
             let next = step_index(detail_state.selected_finding_index, dir, list_len);
             if next != detail_state.selected_finding_index {
                 detail_state.selected_finding_index = next;
@@ -533,10 +401,9 @@ mod tests {
     use chrono::{DateTime, Utc};
     use crossterm::event::KeyModifiers;
     use ktui::api::{
-        AuditPromptRecord, Review, ReviewAudit, ReviewAuditDetailResponse, ReviewAuditGraphEdge,
-        ReviewAuditMode, ReviewAuditNodeKind, ReviewAuditPromptPhase, ReviewAuditRun,
-        ReviewAuditRunStatus, ReviewAuditStatus, ReviewDetail, ReviewFinding,
-        ReviewFindingCategory, ReviewFindingHumanDecision, ReviewFindingLikelihood,
+        Review, ReviewAudit, ReviewAuditDetailResponse, ReviewAuditGraphEdge, ReviewAuditMode,
+        ReviewAuditNodeKind, ReviewAuditRun, ReviewAuditRunStatus, ReviewAuditStatus, ReviewDetail,
+        ReviewFinding, ReviewFindingCategory, ReviewFindingHumanDecision, ReviewFindingLikelihood,
         ReviewFindingSeverity, ReviewFindingSide, ReviewFindingTriageStatus, ReviewRevision,
         ReviewRevisionInfo, ReviewStatus, ReviewSummary, RevisionStatus, SnapshotOrigin,
         WorkspaceActivityItem,
@@ -759,7 +626,7 @@ mod tests {
                     base_revision: 0,
                     workflow_id: String::new(),
                     workflow_run_id: String::new(),
-                    status: ReviewAuditStatus::Completed,
+                    status: ReviewAuditStatus::AwaitingHuman,
                     triage_summary_md: String::new(),
                     error_message: String::new(),
                     graph_edges: vec![ReviewAuditGraphEdge {
@@ -996,6 +863,14 @@ mod tests {
     #[test]
     fn detail_header_clicks_switch_tabs_and_return_to_inbox() {
         let mut state = sample_detail_state(DetailTab::Graph);
+        state.inbox.has_snapshot = true;
+        state.inbox.reviews = (0..3)
+            .map(|i| make_summary(&format!("rev_{i}"), &format!("Review {i}"), 100 - i as i64))
+            .collect();
+        assert_eq!(
+            state.inbox.selected_review().map(|r| r.review.id.as_str()),
+            Some("rev_0")
+        );
         let mut clicks = ClickTracker::default();
         let now = Instant::now();
         let layout = render_layout(&state, 100, 30);
@@ -1028,6 +903,10 @@ mod tests {
         assert_eq!(state.route, Route::Inbox);
         assert!(state.detail.is_none());
         assert_eq!(effects, vec![RuntimeEffect::BackToInbox]);
+        assert_eq!(
+            state.inbox.selected_review().map(|r| r.review.id.as_str()),
+            Some("rev_1")
+        );
     }
 
     #[test]
@@ -1287,92 +1166,6 @@ mod tests {
             Some(DetailTab::Findings)
         );
 
-        // Prompts modal focuses List/Body, selects reviewer, and scrolls body.
-        let mut prompts_state = sample_detail_state(DetailTab::Findings);
-        prompts_state.modal = Some(ModalState::Prompts {
-            loading: false,
-            error: None,
-            pane: PromptsPane::List,
-            selected_index: 0,
-            scroll: 0,
-            prompts: vec![
-                AuditPromptRecord {
-                    id: 1,
-                    audit_id: "aud_1".to_string(),
-                    node_key: "a".to_string(),
-                    attempt: 1,
-                    phase: ReviewAuditPromptPhase::Pass1,
-                    prompt_md: (0..35)
-                        .map(|i| format!("Prompt line {i}"))
-                        .collect::<Vec<_>>()
-                        .join("\n"),
-                    injected_context: Vec::new(),
-                    created_at: ts(100),
-                },
-                AuditPromptRecord {
-                    id: 2,
-                    audit_id: "aud_1".to_string(),
-                    node_key: "b".to_string(),
-                    attempt: 1,
-                    phase: ReviewAuditPromptPhase::Pass1,
-                    prompt_md: "Second".to_string(),
-                    injected_context: Vec::new(),
-                    created_at: ts(100),
-                },
-            ],
-        });
-        let p_layout = render_layout(&prompts_state, 100, 30);
-        let p_body = p_layout.modal.prompts_body.expect("prompts body");
-        let p_list = p_layout.modal.prompts_list.expect("prompts list");
-        let _ = handle_mouse_event(
-            &mut prompts_state,
-            &p_layout,
-            &mut clicks,
-            left_click(p_body.area.x + 1, p_body.area.y + 1),
-            now,
-        );
-        assert!(matches!(
-            prompts_state.modal,
-            Some(ModalState::Prompts {
-                pane: PromptsPane::Body,
-                ..
-            })
-        ));
-        let _ = handle_mouse_event(
-            &mut prompts_state,
-            &p_layout,
-            &mut clicks,
-            wheel(
-                MouseEventKind::ScrollDown,
-                p_body.area.x + 1,
-                p_body.area.y + 1,
-            ),
-            now,
-        );
-        assert!(matches!(
-            prompts_state.modal,
-            Some(ModalState::Prompts {
-                scroll: MOUSE_SCROLL_LINES,
-                ..
-            })
-        ));
-        let _ = handle_mouse_event(
-            &mut prompts_state,
-            &p_layout,
-            &mut clicks,
-            left_click(p_list.rows_area.x, p_list.rows_area.y + 1),
-            now,
-        );
-        assert!(matches!(
-            prompts_state.modal,
-            Some(ModalState::Prompts {
-                pane: PromptsPane::List,
-                selected_index: 1,
-                scroll: 0,
-                ..
-            })
-        ));
-
         // DesignDoc wheel scrolls.
         let mut doc_state = sample_detail_state(DetailTab::Overview);
         doc_state.modal = Some(ModalState::DesignDoc { scroll: 0 });
@@ -1391,76 +1184,59 @@ mod tests {
                 scroll: MOUSE_SCROLL_LINES
             })
         ));
+    }
 
-        // SubmitFixPlan clicks toggle radio option.
-        let mut plan_state = sample_detail_state(DetailTab::Findings);
-        plan_state.modal = Some(ModalState::SubmitFixPlan {
-            queued_count: 2,
-            use_queued: true,
-        });
-        let s_layout = render_layout(&plan_state, 80, 24);
-        let no_fixes = s_layout.modal.submit_no_fixes.expect("no fixes rect");
-        let use_queued = s_layout.modal.submit_use_queued.expect("use queued rect");
+    #[test]
+    fn overview_mouse_wheel_scrolls_inside_region_and_ignores_outside() {
+        let mut state = sample_detail_state(DetailTab::Overview);
+        if let Some(detail) = state.detail.as_mut().and_then(|d| d.detail.as_mut()) {
+            detail.revision.summary_md = (0..40)
+                .map(|i| format!("OVERVIEW_LINE_{i}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+        }
+        let layout = render_layout(&state, 100, 24);
+        let region = layout.overview.expect("overview scroll region");
+        assert!(region.max_scroll > 0);
+        let mut clicks = ClickTracker::default();
+        let now = Instant::now();
+
         let _ = handle_mouse_event(
-            &mut plan_state,
-            &s_layout,
+            &mut state,
+            &layout,
             &mut clicks,
-            left_click(no_fixes.x, no_fixes.y),
+            wheel(
+                MouseEventKind::ScrollDown,
+                region.area.x + 1,
+                region.area.y + 1,
+            ),
             now,
         );
         assert_eq!(
-            plan_state.modal,
-            Some(ModalState::SubmitFixPlan {
-                queued_count: 2,
-                use_queued: false,
-            })
-        );
-        let _ = handle_mouse_event(
-            &mut plan_state,
-            &s_layout,
-            &mut clicks,
-            left_click(use_queued.x, use_queued.y),
-            now,
-        );
-        assert_eq!(
-            plan_state.modal,
-            Some(ModalState::SubmitFixPlan {
-                queued_count: 2,
-                use_queued: true,
-            })
+            state.detail.as_ref().map(|d| d.overview_scroll),
+            Some(MOUSE_SCROLL_LINES)
         );
 
-        // RevisionPicker click selects and double-click fetches.
-        let mut rev_state = sample_detail_state(DetailTab::Overview);
-        rev_state.modal = Some(ModalState::RevisionPicker { selected_index: 1 });
-        let r_layout = render_layout(&rev_state, 80, 24);
-        let picker = r_layout.modal.revision_picker.expect("picker");
-        let fx1 = handle_mouse_event(
-            &mut rev_state,
-            &r_layout,
+        let _ = handle_mouse_event(
+            &mut state,
+            &layout,
             &mut clicks,
-            left_click(picker.rows_area.x, picker.rows_area.y),
+            wheel(
+                MouseEventKind::ScrollUp,
+                region.area.x + 1,
+                region.area.y + 1,
+            ),
             now,
         );
-        assert!(fx1.is_empty());
-        assert_eq!(
-            rev_state.modal,
-            Some(ModalState::RevisionPicker { selected_index: 0 })
-        );
-        let fx2 = handle_mouse_event(
-            &mut rev_state,
-            &r_layout,
+        assert_eq!(state.detail.as_ref().map(|d| d.overview_scroll), Some(0));
+
+        let _ = handle_mouse_event(
+            &mut state,
+            &layout,
             &mut clicks,
-            left_click(picker.rows_area.x, picker.rows_area.y),
-            now + Duration::from_millis(100),
+            wheel(MouseEventKind::ScrollDown, 0, 0),
+            now,
         );
-        assert_eq!(
-            fx2,
-            vec![RuntimeEffect::FetchReview {
-                review_id: "rev_1".to_string(),
-                revision: 1,
-            }]
-        );
-        assert!(rev_state.modal.is_none());
+        assert_eq!(state.detail.as_ref().map(|d| d.overview_scroll), Some(0));
     }
 }

@@ -1,21 +1,18 @@
-use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Padding, Paragraph};
 
 use crate::api::{ReviewAuditNodeKind, ReviewAuditRunStatus, ReviewAuditStatus};
-use crate::state::{
-    AppState, GraphEdgeView, GraphLayout, GraphNodeView, build_review_graph_layout,
-};
+use crate::state::{AppState, GraphLayout, GraphNodeView, build_review_graph_layout};
 
 use super::layout::{GraphLayoutHits, GraphNodeHit};
 use super::theme::{
-    FG_ACCENT, FG_BORDER, FG_ERROR, FG_MUTED, FG_SUCCESS, FG_TEXT, FG_WARNING, audit_status_badge,
+    FG_ACCENT, FG_ERROR, FG_MUTED, FG_SUCCESS, FG_TEXT, FG_WARNING, audit_status_badge,
     border_style, focused_border_style, muted_style, run_status_color, sanitize_terminal_text,
     single_line_excerpt, truncate_chars,
 };
@@ -64,13 +61,6 @@ struct GraphGeometry {
 struct CanvasPoint {
     x: i32,
     y: i32,
-}
-
-#[derive(Clone, Copy)]
-struct EdgeCell {
-    x: i32,
-    y: i32,
-    ch: char,
 }
 
 #[derive(Clone, Copy)]
@@ -126,7 +116,7 @@ pub fn flattened_nodes(layout: &GraphLayout) -> Vec<&GraphNodeView> {
     out
 }
 
-/// Renders the `1:Graph` tab with animated active spinners and static directed edges.
+/// Renders the `1:Graph` tab with columned node cards and animated active spinners.
 pub fn render_graph(
     frame: &mut Frame<'_>,
     area: Rect,
@@ -168,13 +158,11 @@ pub fn render_graph(
         .and_then(|d| d.latest_audit.as_ref())
     else {
         frame.render_widget(
-            Paragraph::new("No audit yet. Press u to start an audit.")
-                .style(muted_style())
-                .block(
-                    Block::default()
-                        .borders(Borders::ALL)
-                        .title(" Review Graph "),
-                ),
+            Paragraph::new("No audit yet.").style(muted_style()).block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title(" Review Graph "),
+            ),
             chunks[1],
         );
         return;
@@ -206,18 +194,6 @@ pub fn render_graph(
     let scroll = compute_scroll(&layout, selected_node, geom, inner);
     let vp = ViewportTransform { inner, scroll };
 
-    let status_map: HashMap<&str, ReviewAuditRunStatus> = nodes
-        .iter()
-        .map(|node| (node.node_key.as_str(), node.status))
-        .collect();
-    let max_rows = layout
-        .columns
-        .iter()
-        .map(|col| col.nodes.len())
-        .max()
-        .unwrap_or(1) as i32;
-    let bottom_lane_y = geom.origin_y + max_rows * i32::from(geom.node_height + geom.row_gap);
-
     let buf = frame.buffer_mut();
     for col in &layout.columns {
         let col_x = geom.origin_x + (col.index as i32) * i32::from(geom.node_width + geom.col_gap);
@@ -229,14 +205,6 @@ pub fn render_graph(
             &label,
             Style::new().fg(FG_MUTED).add_modifier(Modifier::BOLD),
         );
-    }
-
-    for edge in &layout.edges {
-        let from_status = status_map.get(edge.from_node.as_str()).copied();
-        let to_status = status_map.get(edge.to_node.as_str()).copied();
-        let active = from_status == Some(ReviewAuditRunStatus::Running)
-            || to_status == Some(ReviewAuditRunStatus::Running);
-        draw_edge(buf, vp, geom, edge, bottom_lane_y, active);
     }
 
     for (idx, node) in nodes.iter().enumerate() {
@@ -326,13 +294,13 @@ fn render_summary_line(
 
 fn compute_geometry(viewport_width: u16, viewport_height: u16) -> GraphGeometry {
     let (node_width, col_gap) = if viewport_width >= 140 {
-        (30, 8)
+        (30, 3)
     } else if viewport_width >= 110 {
-        (26, 7)
+        (26, 3)
     } else if viewport_width >= 88 {
-        (24, 6)
+        (24, 3)
     } else {
-        (20, 4)
+        (20, 2)
     };
     let row_gap = if viewport_height >= 14 { 2 } else { 1 };
     let origin_x = if viewport_width >= 90 { 3 } else { 2 };
@@ -388,135 +356,6 @@ fn compute_scroll(
     ScrollOffset {
         x: scroll_x,
         y: scroll_y,
-    }
-}
-
-fn draw_edge(
-    buf: &mut Buffer,
-    vp: ViewportTransform,
-    geom: GraphGeometry,
-    edge: &GraphEdgeView,
-    bottom_lane_y: i32,
-    active: bool,
-) {
-    let line_color: Color = if active {
-        FG_ACCENT
-    } else if edge.is_back_edge {
-        FG_WARNING
-    } else {
-        FG_BORDER
-    };
-    let line_style = Style::new().fg(line_color);
-    let horiz = if edge.dashed { '╌' } else { '─' };
-
-    // Self-loops render safely on the node's right edge without routing off-grid.
-    if edge.from_col == edge.to_col && edge.from_row == edge.to_row {
-        let top_left = node_top_left(geom, edge.from_col, edge.from_row);
-        vp.put_char(
-            buf,
-            top_left.x + i32::from(geom.node_width),
-            top_left.y + 1,
-            '↻',
-            Style::new().fg(FG_WARNING).add_modifier(Modifier::BOLD),
-        );
-        return;
-    }
-
-    let from = node_top_left(geom, edge.from_col, edge.from_row);
-    let to = node_top_left(geom, edge.to_col, edge.to_row);
-    let start = CanvasPoint {
-        x: from.x + i32::from(geom.node_width),
-        y: from.y + i32::from(geom.node_height / 2),
-    };
-    let end = CanvasPoint {
-        x: to.x - 1,
-        y: to.y + i32::from(geom.node_height / 2),
-    };
-
-    let mut path = Vec::new();
-    if edge.is_back_edge || edge.to_col <= edge.from_col {
-        let start_x = from.x + i32::from(geom.node_width / 2);
-        let start_y = from.y + i32::from(geom.node_height);
-        let end_x = to.x + i32::from(geom.node_width / 2);
-        let end_y = to.y + i32::from(geom.node_height);
-        for y in start_y..=bottom_lane_y {
-            path.push(EdgeCell {
-                x: start_x,
-                y,
-                ch: '│',
-            });
-        }
-        if end_x <= start_x {
-            for x in (end_x..start_x).rev() {
-                path.push(EdgeCell {
-                    x,
-                    y: bottom_lane_y,
-                    ch: horiz,
-                });
-            }
-        } else {
-            for x in (start_x + 1)..=end_x {
-                path.push(EdgeCell {
-                    x,
-                    y: bottom_lane_y,
-                    ch: horiz,
-                });
-            }
-        }
-        for y in (end_y..bottom_lane_y).rev() {
-            path.push(EdgeCell {
-                x: end_x,
-                y,
-                ch: '│',
-            });
-        }
-        vp.put_char(buf, end_x, end_y, '↩', line_style);
-    } else {
-        let mid_x = start.x + (end.x - start.x) / 2;
-        for x in start.x..mid_x {
-            path.push(EdgeCell {
-                x,
-                y: start.y,
-                ch: horiz,
-            });
-        }
-        if start.y == end.y {
-            for x in mid_x..=end.x {
-                let ch = if x == end.x { '→' } else { horiz };
-                path.push(EdgeCell { x, y: start.y, ch });
-            }
-        } else {
-            let step: i32 = if end.y > start.y { 1 } else { -1 };
-            let turn_start = if end.y > start.y { '┐' } else { '┘' };
-            let turn_end = if end.y > start.y { '└' } else { '┌' };
-            path.push(EdgeCell {
-                x: mid_x,
-                y: start.y,
-                ch: turn_start,
-            });
-            let mut y = start.y + step;
-            while y != end.y {
-                path.push(EdgeCell {
-                    x: mid_x,
-                    y,
-                    ch: '│',
-                });
-                y += step;
-            }
-            path.push(EdgeCell {
-                x: mid_x,
-                y: end.y,
-                ch: turn_end,
-            });
-            for x in (mid_x + 1)..=end.x {
-                let ch = if x == end.x { '→' } else { horiz };
-                path.push(EdgeCell { x, y: end.y, ch });
-            }
-        }
-    }
-
-    for cell in &path {
-        vp.put_char(buf, cell.x, cell.y, cell.ch, line_style);
     }
 }
 
@@ -778,10 +617,7 @@ fn render_selected_bar(
     if node.can_filter_findings {
         line2_parts.push("Enter:Filter".to_string());
     }
-    if node.can_retry {
-        line2_parts.push("r:Retry".to_string());
-    }
-    line2_parts.push("hjkl/arrows:Move  p:Prompts".to_string());
+    line2_parts.push("hjkl/arrows:Move".to_string());
 
     let lines = if inner.height >= 2 {
         vec![

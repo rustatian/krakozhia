@@ -5,8 +5,6 @@ use crate::api::{
     finding_matches_node_filter, run_display_label, run_effective_node_key,
 };
 
-use super::guards::can_retry_in_audit;
-
 /// Single vertical column inside a `GraphLayout`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GraphColumn {
@@ -28,7 +26,6 @@ pub struct GraphNodeView {
     pub status: ReviewAuditRunStatus,
     pub raw_finding_count: i32,
     pub note: Option<String>,
-    pub can_retry: bool,
     pub can_filter_findings: bool,
     pub column: usize,
     pub row: usize,
@@ -36,25 +33,10 @@ pub struct GraphNodeView {
     pub finished_at: Option<i64>,
 }
 
-/// Routed edge between two placed nodes in a `GraphLayout`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GraphEdgeView {
-    pub from_node: String,
-    pub to_node: String,
-    pub from_col: usize,
-    pub from_row: usize,
-    pub to_col: usize,
-    pub to_row: usize,
-    pub label: String,
-    pub dashed: bool,
-    pub is_back_edge: bool,
-}
-
 /// Deterministic layered layout and summary counts for a Review Graph audit.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GraphLayout {
     pub columns: Vec<GraphColumn>,
-    pub edges: Vec<GraphEdgeView>,
     pub is_legacy: bool,
     pub has_cycles: bool,
     pub total_runs: usize,
@@ -77,12 +59,6 @@ enum VisitState {
 struct EdgePair {
     from: usize,
     to: usize,
-}
-
-#[derive(Clone, Copy)]
-struct NodeSlot {
-    column: usize,
-    row: usize,
 }
 
 struct DfsBackEdges<'a> {
@@ -354,7 +330,6 @@ pub fn build_review_graph_layout(audit: &ReviewAuditDetailResponse) -> GraphLayo
     }
 
     let mut counts = RunCounts::default();
-    let mut slots = vec![NodeSlot { column: 0, row: 0 }; ordered_runs.len()];
     let mut columns = Vec::new();
     for bucket in buckets {
         if bucket.is_empty() {
@@ -379,10 +354,6 @@ pub fn build_review_graph_layout(audit: &ReviewAuditDetailResponse) -> GraphLayo
             ) {
                 counts.raw_findings += raw_count;
             }
-            slots[run_idx] = NodeSlot {
-                column: col_index,
-                row: row_index,
-            };
             nodes.push(GraphNodeView {
                 node_key: run_effective_node_key(run).to_string(),
                 label: run_display_label(run).to_string(),
@@ -394,7 +365,6 @@ pub fn build_review_graph_layout(audit: &ReviewAuditDetailResponse) -> GraphLayo
                 status: run.status,
                 raw_finding_count: raw_count,
                 note: node_status_note(run),
-                can_retry: can_retry_in_audit(run, audit.audit.status),
                 can_filter_findings: can_filter_findings(run),
                 column: col_index,
                 row: row_index,
@@ -410,35 +380,8 @@ pub fn build_review_graph_layout(audit: &ReviewAuditDetailResponse) -> GraphLayo
         });
     }
 
-    let mut edges = Vec::with_capacity(audit.audit.graph_edges.len());
-    for edge in &audit.audit.graph_edges {
-        let (Some(&fi), Some(&ti)) = (
-            node_index.get(edge.from_node.as_str()),
-            node_index.get(edge.to_node.as_str()),
-        ) else {
-            continue;
-        };
-        let from_slot = slots[fi];
-        let to_slot = slots[ti];
-        let is_back_edge = assignment
-            .back_edges
-            .contains(&EdgePair { from: fi, to: ti });
-        edges.push(GraphEdgeView {
-            from_node: edge.from_node.clone(),
-            to_node: edge.to_node.clone(),
-            from_col: from_slot.column,
-            from_row: from_slot.row,
-            to_col: to_slot.column,
-            to_row: to_slot.row,
-            label: edge.label.clone(),
-            dashed: edge.style.eq_ignore_ascii_case("dashed"),
-            is_back_edge,
-        });
-    }
-
     GraphLayout {
         columns,
-        edges,
         is_legacy,
         has_cycles: !assignment.back_edges.is_empty(),
         total_runs: ordered_runs.len(),
@@ -590,7 +533,6 @@ mod tests {
         );
         let layout = build_review_graph_layout(&audit);
         assert!(layout.columns.is_empty());
-        assert!(layout.edges.is_empty());
         assert!(layout.is_legacy);
         assert!(!layout.has_cycles);
         assert_eq!(layout.total_runs, 0);
@@ -666,12 +608,6 @@ mod tests {
         assert_eq!(layout.running_runs, 1);
         assert_eq!(layout.queued_runs, 1);
         assert_eq!(layout.raw_findings, 3);
-        assert!(
-            layout
-                .edges
-                .iter()
-                .any(|edge| edge.from_node == "codex:full" && edge.dashed && !edge.is_back_edge)
-        );
     }
 
     #[test]
@@ -799,20 +735,6 @@ mod tests {
             column_keys(&layout),
             vec![vec!["gate"], vec!["planner"], vec!["agy:security"]]
         );
-        let back_edges: Vec<(&str, &str)> = layout
-            .edges
-            .iter()
-            .filter(|e| e.is_back_edge)
-            .map(|e| (e.from_node.as_str(), e.to_node.as_str()))
-            .collect();
-        assert_eq!(
-            back_edges,
-            vec![
-                ("agy:security", "planner"),
-                ("agy:security", "agy:security")
-            ]
-        );
-        assert!(layout.columns[2].nodes[0].can_retry);
     }
 
     #[test]

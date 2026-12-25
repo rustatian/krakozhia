@@ -110,20 +110,20 @@ Both clients accept `https://` and `http://` base URLs and ignore legacy `token`
 
 ## Terminal UI (`ktui` for Rex)
 
-`ktui` connects to HTTP/JSON and SSE endpoints at `https://kb.lab.rustatian.me`. It renders the review inbox and the review detail view with 3 tabs (`Graph`, `Findings`, and `Overview`) plus modal overlays. The Review Graph uses static edges without animated pulse arrows.
+`ktui` connects to HTTP/JSON and SSE endpoints at `https://kb.lab.rustatian.me`. The inbox groups active reviews (`Open`, `ChangesRequested`, `Draft`) above `Approved` and `Archived` reviews and holds all lifecycle controls (`a:Approve`, `A:Archive`, `x:Cancel`, `D:Del`). The detail view opens the latest ready revision with 3 tabs (`Graph`, `Findings`, and `Overview`) plus modal overlays.
 
 Key controls and live refresh behavior:
 
-- Press `v` in the detail view to open the Revision Picker and inspect or jump to any revision.
-- Press `r` on a failed retryable node in `Graph` to retry that node through `RetryAuditNodeWorkflow`.
+- `1:Graph` is read-only and displays node cards in columns without connector lines or arrows; press `Enter` or double-click an eligible node to filter `2:Findings`.
+- `2:Findings` provides `S:Send Confirmed` to submit all confirmed primary unfixed findings in one call (`use_queued: false`), then hides sent and completed findings by default until you press `h`.
+- `Finding Detail` displays syntax-highlighted framed code cards, section dividers, line numbers, scrollbars, and a reusable render cache for smooth scrolling and spinner ticks.
+- `3:Overview` displays the scrollable revision summary without a `Tests` table, supports vertical keyboard (`j`/`k`, arrows, `PgUp`/`PgDn`, `Home`/`End`, `g`/`G`) and mouse-wheel scrolling with `[N%]` progress indicators, and opens the Design Doc modal with `d`.
 - Live SSE streams refresh the inbox and detail views automatically when a review or revision arrives.
-- When you pin the detail view to an older revision and a newer revision becomes ready, the header shows a `[new rN]` notice.
 
 `ktui` integrates directly with Rex:
 
 - Emits `OSC 7501` status sequences bounded to 4096 bytes for `idle`, `working`, `blocked`, `done`, `error`, and `clear` states.
 - Captures and removes `OSC7577_TOKEN` from the process environment at single-threaded startup before creating threads or child processes, and emits signed `OSC 7577` resume records with `mac=<sha256>` appended last.
-- Opens external URLs with `rex open` when `REX_BLOCK` is set, and falls back to `open` outside Rex.
 
 ```sh
 cargo install --path crates/ktui

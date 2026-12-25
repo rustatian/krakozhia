@@ -1,5 +1,5 @@
-use std::cmp::Reverse;
-use std::collections::HashSet;
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::time::Duration;
 
 use eventsource_stream::{Event as SseEvent, Eventsource as _};
@@ -8,10 +8,8 @@ use krakozhia_api::error::ErrorEnvelope;
 use krakozhia_api::events::{ReviewEvent, ReviewInitialState, WorkspaceDelta, WorkspaceSnapshot};
 use krakozhia_api::secrets::redact_error;
 use krakozhia_api::types::{
-    AuditPromptRecord, MAX_HTTP_BODY_BYTES, RetryAuditNodeRequest, Review,
-    ReviewAuditDetailResponse, ReviewDetail, ReviewFindingHumanDecision, ReviewStatus,
-    ReviewSummary, SetFindingDecisionRequest, StageConfirmedRequest, StartAuditRequest,
-    SubmitFixPlanRequest, UpdateReviewStatusRequest,
+    MAX_HTTP_BODY_BYTES, Review, ReviewAuditDetailResponse, ReviewDetail, ReviewStatus,
+    ReviewSummary, SubmitFixPlanRequest, UpdateReviewStatusRequest,
 };
 use krakozhia_api::url::encode_path_segment;
 use reqwest::{Client, Response, StatusCode};
@@ -21,8 +19,8 @@ use tokio::sync::mpsc::{self, Receiver, Sender};
 
 use super::error::ApiError;
 use super::types::{
-    GetReviewParams, ListReviewsFilter, ReviewStreamItem, ServerMeta, StartReviewAuditParams,
-    SubmitFixPlanParams, WorkspaceRequest, WorkspaceStreamItem,
+    GetReviewParams, ListReviewsFilter, ReviewStreamItem, SubmitFixPlanParams, WorkspaceRequest,
+    WorkspaceStreamItem,
 };
 use super::url::normalize_server_url;
 
@@ -111,12 +109,6 @@ impl ApiClient {
         })
     }
 
-    pub async fn get_meta(&self) -> Result<ServerMeta, ApiError> {
-        let url = format!("{}/api/v1/meta", self.base_url);
-        let resp = self.http.get(url).send().await?;
-        decode_bounded_json(resp).await
-    }
-
     pub fn watch_workspace(
         &self,
         req: WorkspaceRequest,
@@ -165,28 +157,58 @@ impl ApiClient {
         &self,
         filter: ListReviewsFilter,
     ) -> Result<Vec<ReviewSummary>, ApiError> {
-        if filter.all_statuses {
-            let mut active = self
-                .fetch_reviews(&filter.project, None, filter.limit)
-                .await?;
-            let archived = self
-                .fetch_reviews(&filter.project, Some(ReviewStatus::Archived), filter.limit)
-                .await?;
-            let mut seen: HashSet<String> = active.iter().map(|r| r.review.id.clone()).collect();
-            for row in archived {
-                if seen.insert(row.review.id.clone()) {
-                    active.push(row);
+        if filter.status.is_none() {
+            let (open, changes, draft, approved, archived) = tokio::try_join!(
+                self.fetch_reviews(&filter.project, Some(ReviewStatus::Open), filter.limit),
+                self.fetch_reviews(
+                    &filter.project,
+                    Some(ReviewStatus::ChangesRequested),
+                    filter.limit,
+                ),
+                self.fetch_reviews(&filter.project, Some(ReviewStatus::Draft), filter.limit),
+                self.fetch_reviews(&filter.project, Some(ReviewStatus::Approved), filter.limit),
+                async {
+                    if filter.all_statuses {
+                        self.fetch_reviews(
+                            &filter.project,
+                            Some(ReviewStatus::Archived),
+                            filter.limit,
+                        )
+                        .await
+                    } else {
+                        Ok(Vec::new())
+                    }
+                },
+            )?;
+            let cap = open.len() + changes.len() + draft.len() + approved.len() + archived.len();
+            let mut by_id: HashMap<String, ReviewSummary> = HashMap::with_capacity(cap);
+            for row in open
+                .into_iter()
+                .chain(changes)
+                .chain(draft)
+                .chain(approved)
+                .chain(archived)
+            {
+                match by_id.entry(row.review.id.clone()) {
+                    Entry::Vacant(slot) => {
+                        slot.insert(row);
+                    }
+                    Entry::Occupied(mut slot) => {
+                        let cur = slot.get();
+                        if (row.review.updated_at, row.review.current_revision)
+                            > (cur.review.updated_at, cur.review.current_revision)
+                        {
+                            slot.insert(row);
+                        }
+                    }
                 }
             }
-            active.sort_by(|a, b| {
-                Reverse(a.review.updated_at)
-                    .cmp(&Reverse(b.review.updated_at))
-                    .then_with(|| a.review.id.cmp(&b.review.id))
-            });
+            let mut combined: Vec<ReviewSummary> = by_id.into_values().collect();
+            combined.sort_by(crate::api::cmp_review_summary_desc);
             if filter.limit > 0 {
-                active.truncate(filter.limit as usize);
+                combined.truncate(filter.limit as usize);
             }
-            return Ok(active);
+            return Ok(combined);
         }
         self.fetch_reviews(&filter.project, filter.status, filter.limit)
             .await
@@ -269,25 +291,6 @@ impl ApiClient {
         Ok(review_id.to_string())
     }
 
-    pub async fn start_review_audit(
-        &self,
-        params: StartReviewAuditParams,
-    ) -> Result<ReviewAuditDetailResponse, ApiError> {
-        let url = format!(
-            "{}/api/v1/reviews/{}/audits",
-            self.base_url,
-            encode_path_segment(&params.review_id)
-        );
-        let body = StartAuditRequest {
-            revision: params.revision,
-            mode: params.mode,
-            base_revision: params.base_revision,
-            reviewers: params.reviewers,
-        };
-        let resp = self.http.post(url).json(&body).send().await?;
-        decode_bounded_json(resp).await
-    }
-
     pub async fn cancel_review_audit(
         &self,
         audit_id: &str,
@@ -302,75 +305,6 @@ impl ApiClient {
             .http
             .post(url)
             .json(&CancelAuditBody { reason })
-            .send()
-            .await?;
-        decode_bounded_json(resp).await
-    }
-
-    pub async fn retry_review_audit_run(
-        &self,
-        audit_id: &str,
-        node_key: &str,
-        reviewer: &str,
-    ) -> Result<ReviewAuditDetailResponse, ApiError> {
-        let url = format!(
-            "{}/api/v1/audits/{}/runs/{}/retry",
-            self.base_url,
-            encode_path_segment(audit_id),
-            encode_path_segment(node_key)
-        );
-        let body = RetryAuditNodeRequest {
-            reviewer: reviewer.to_string(),
-            node_key: node_key.to_string(),
-        };
-        let resp = self.http.post(url).json(&body).send().await?;
-        decode_bounded_json(resp).await
-    }
-
-    pub async fn get_review_audit_prompts(
-        &self,
-        audit_id: &str,
-    ) -> Result<Vec<AuditPromptRecord>, ApiError> {
-        let url = format!(
-            "{}/api/v1/audits/{}/prompts",
-            self.base_url,
-            encode_path_segment(audit_id)
-        );
-        let resp = self.http.get(url).send().await?;
-        decode_bounded_json(resp).await
-    }
-
-    pub async fn set_review_finding_decision(
-        &self,
-        finding_id: i64,
-        decision: ReviewFindingHumanDecision,
-    ) -> Result<ReviewAuditDetailResponse, ApiError> {
-        let url = format!("{}/api/v1/findings/{finding_id}/decision", self.base_url);
-        let resp = self
-            .http
-            .patch(url)
-            .json(&SetFindingDecisionRequest { decision })
-            .send()
-            .await?;
-        decode_bounded_json(resp).await
-    }
-
-    pub async fn stage_confirmed_findings(
-        &self,
-        review_id: &str,
-        audit_id: &str,
-    ) -> Result<ReviewAuditDetailResponse, ApiError> {
-        let url = format!(
-            "{}/api/v1/reviews/{}/findings/stage",
-            self.base_url,
-            encode_path_segment(review_id)
-        );
-        let resp = self
-            .http
-            .post(url)
-            .json(&StageConfirmedRequest {
-                audit_id: audit_id.to_string(),
-            })
             .send()
             .await?;
         decode_bounded_json(resp).await
@@ -721,9 +655,6 @@ mod tests {
             frames: Vec<String>,
             close: Option<tokio::sync::oneshot::Receiver<()>>,
         },
-        Json {
-            body: String,
-        },
     }
 
     struct ScriptedHttpServer {
@@ -788,14 +719,6 @@ mod tests {
                             if let Some(wait_close) = close {
                                 let _ = wait_close.await;
                             }
-                            let _ = stream.shutdown().await;
-                        }
-                        Some(ScriptedResponse::Json { body }) => {
-                            let raw = format!(
-                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                                body.len()
-                            );
-                            let _ = stream.write_all(raw.as_bytes()).await;
                             let _ = stream.shutdown().await;
                         }
                         None => {
@@ -1058,9 +981,8 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
-    async fn list_reviews_all_statuses_merges_active_and_archived() {
-        let make_row = |id: &str, status: ReviewStatus, updated: i64| ReviewSummary {
+    fn make_test_summary(id: &str, status: ReviewStatus, updated: i64) -> ReviewSummary {
+        ReviewSummary {
             url: String::new(),
             review: Review {
                 id: id.to_string(),
@@ -1081,34 +1003,245 @@ mod tests {
             deleted_lines: 0,
             latest_revision_status: RevisionStatus::Ready,
             audit_summary: None,
-        };
-        let active_json = serde_json::to_string(&vec![make_row("r_open", ReviewStatus::Open, 200)])
-            .expect("active json");
-        let archived_json =
-            serde_json::to_string(&vec![make_row("r_arch", ReviewStatus::Archived, 300)])
-                .expect("archived json");
-        let server = ScriptedHttpServer::start(vec![
-            ScriptedResponse::Json { body: active_json },
-            ScriptedResponse::Json {
-                body: archived_json,
-            },
-        ])
-        .await;
-        let client = ApiClient::connect(&server.url).expect("connect client");
+        }
+    }
+
+    async fn read_request_line_with_timeout(stream: &mut tokio::net::TcpStream) -> String {
+        let mut bytes = Vec::new();
+        let mut chunk = [0u8; 1024];
+        loop {
+            let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut chunk))
+                .await
+                .expect("header read timeout")
+                .expect("header read");
+            assert!(n > 0, "unexpected EOF before HTTP headers");
+            bytes.extend_from_slice(&chunk[..n]);
+            if bytes.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+        }
+        String::from_utf8_lossy(&bytes)
+            .lines()
+            .next()
+            .unwrap_or("")
+            .to_string()
+    }
+
+    async fn serve_status_responses(
+        responses: HashMap<&'static str, String>,
+    ) -> (String, tokio::task::JoinHandle<Vec<String>>) {
+        let expected_count = responses.len();
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind status listener");
+        let addr = listener.local_addr().expect("status listener addr");
+        let handle = tokio::spawn(async move {
+            let mut seen_statuses = Vec::with_capacity(expected_count);
+            for _ in 0..expected_count {
+                let (mut stream, _) =
+                    tokio::time::timeout(Duration::from_secs(5), listener.accept())
+                        .await
+                        .expect("accept status timeout")
+                        .expect("accept status conn");
+                let first_line = read_request_line_with_timeout(&mut stream).await;
+                let path = first_line
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or_else(|| panic!("malformed request line: {first_line}"));
+                let query = path.split_once('?').map_or("", |(_, q)| q);
+                let status = query
+                    .split('&')
+                    .find_map(|pair| pair.strip_prefix("status="))
+                    .unwrap_or_else(|| panic!("missing status query in path: {path}"));
+                let body = responses
+                    .get(status)
+                    .unwrap_or_else(|| panic!("unexpected status query: {status}"));
+                seen_statuses.push(status.to_string());
+                let raw = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(raw.as_bytes()).await.expect("write resp");
+                let _ = stream.shutdown().await;
+            }
+            seen_statuses
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    #[tokio::test]
+    async fn list_reviews_all_statuses_merges_active_and_archived() {
+        let all_responses = HashMap::from([
+            (
+                "open",
+                serde_json::to_string(&vec![make_test_summary("r_open", ReviewStatus::Open, 200)])
+                    .expect("open json"),
+            ),
+            (
+                "changes_requested",
+                serde_json::to_string(&vec![make_test_summary(
+                    "r_changes",
+                    ReviewStatus::ChangesRequested,
+                    250,
+                )])
+                .expect("changes json"),
+            ),
+            (
+                "draft",
+                serde_json::to_string(&vec![make_test_summary(
+                    "r_draft",
+                    ReviewStatus::Draft,
+                    150,
+                )])
+                .expect("draft json"),
+            ),
+            (
+                "approved",
+                serde_json::to_string(&vec![
+                    make_test_summary("r_appr_1", ReviewStatus::Approved, 500),
+                    make_test_summary("r_appr_2", ReviewStatus::Approved, 400),
+                ])
+                .expect("approved json"),
+            ),
+            (
+                "archived",
+                serde_json::to_string(&vec![make_test_summary(
+                    "r_arch",
+                    ReviewStatus::Archived,
+                    300,
+                )])
+                .expect("archived json"),
+            ),
+        ]);
+        let (url, server_task) = serve_status_responses(all_responses).await;
+        let client = ApiClient::connect(&url).expect("connect client");
         let rows = client
             .list_reviews(ListReviewsFilter {
                 project: "krakozhia".to_string(),
                 status: None,
                 all_statuses: true,
-                limit: 10,
+                limit: 4,
             })
             .await
             .expect("list all");
+        let mut seen = tokio::time::timeout(Duration::from_secs(5), server_task)
+            .await
+            .expect("server join timeout")
+            .expect("join status server");
+        seen.sort();
+        assert_eq!(
+            seen,
+            vec!["approved", "archived", "changes_requested", "draft", "open"]
+        );
         assert_eq!(
             rows.iter()
                 .map(|r| r.review.id.as_str())
                 .collect::<Vec<_>>(),
-            vec!["r_arch", "r_open"]
+            vec!["r_changes", "r_open", "r_draft", "r_appr_1"]
+        );
+
+        let active_responses = HashMap::from([
+            ("open", "[]".to_string()),
+            ("changes_requested", "[]".to_string()),
+            ("draft", "[]".to_string()),
+            ("approved", "[]".to_string()),
+        ]);
+        let (active_url, active_task) = serve_status_responses(active_responses).await;
+        let active_client = ApiClient::connect(&active_url).expect("connect client");
+        let active_rows = active_client
+            .list_reviews(ListReviewsFilter {
+                project: "krakozhia".to_string(),
+                status: None,
+                all_statuses: false,
+                limit: 10,
+            })
+            .await
+            .expect("list active");
+        assert!(active_rows.is_empty());
+        let mut active_seen = tokio::time::timeout(Duration::from_secs(5), active_task)
+            .await
+            .expect("active server timeout")
+            .expect("join active server");
+        active_seen.sort();
+        assert_eq!(
+            active_seen,
+            vec!["approved", "changes_requested", "draft", "open"]
+        );
+    }
+
+    #[tokio::test]
+    async fn list_reviews_dedup_keeps_newest_status_snapshot() {
+        let with_rev = |id: &str, status: ReviewStatus, updated: i64, rev: i32| {
+            let mut row = make_test_summary(id, status, updated);
+            row.review.current_revision = rev;
+            row
+        };
+        let responses = HashMap::from([
+            (
+                "open",
+                serde_json::to_string(&vec![
+                    with_rev("r_forward", ReviewStatus::Open, 200, 1),
+                    with_rev("r_reverse", ReviewStatus::Open, 500, 1),
+                    with_rev("r_rev_tie_reverse", ReviewStatus::Open, 300, 2),
+                    with_rev("r_rev_tie_forward", ReviewStatus::Open, 300, 1),
+                ])
+                .expect("open json"),
+            ),
+            ("changes_requested", "[]".to_string()),
+            ("draft", "[]".to_string()),
+            (
+                "approved",
+                serde_json::to_string(&vec![
+                    with_rev("r_forward", ReviewStatus::Approved, 500, 1),
+                    with_rev("r_reverse", ReviewStatus::Approved, 200, 1),
+                    with_rev("r_rev_tie_reverse", ReviewStatus::Approved, 300, 1),
+                    with_rev("r_rev_tie_forward", ReviewStatus::Approved, 300, 2),
+                ])
+                .expect("approved json"),
+            ),
+        ]);
+        let (url, server_task) = serve_status_responses(responses).await;
+        let client = ApiClient::connect(&url).expect("connect client");
+        let rows = client
+            .list_reviews(ListReviewsFilter {
+                project: "krakozhia".to_string(),
+                status: None,
+                all_statuses: false,
+                limit: 10,
+            })
+            .await
+            .expect("list dedup");
+        let _ = tokio::time::timeout(Duration::from_secs(5), server_task)
+            .await
+            .expect("server join timeout")
+            .expect("join dedup server");
+        assert_eq!(rows.len(), 4);
+        let by_id: HashMap<&str, (ReviewStatus, i64, i32)> = rows
+            .iter()
+            .map(|r| {
+                (
+                    r.review.id.as_str(),
+                    (
+                        r.review.status,
+                        r.review.updated_at.timestamp(),
+                        r.review.current_revision,
+                    ),
+                )
+            })
+            .collect();
+        assert_eq!(by_id.len(), 4);
+        assert_eq!(
+            by_id.get("r_forward"),
+            Some(&(ReviewStatus::Approved, 500, 1))
+        );
+        assert_eq!(by_id.get("r_reverse"), Some(&(ReviewStatus::Open, 500, 1)));
+        assert_eq!(
+            by_id.get("r_rev_tie_reverse"),
+            Some(&(ReviewStatus::Open, 300, 2))
+        );
+        assert_eq!(
+            by_id.get("r_rev_tie_forward"),
+            Some(&(ReviewStatus::Approved, 300, 2))
         );
     }
 

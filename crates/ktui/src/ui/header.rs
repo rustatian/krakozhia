@@ -5,7 +5,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
 use crate::api::AgentStatus;
-use crate::state::{AppState, DetailState, DetailTab, Route, ToastLevel, approve_disabled_reason};
+use crate::state::{AppState, DetailState, DetailTab, Route, ToastLevel};
 
 use super::layout::{DetailHeaderLayout, DetailTabHit, clipped_row_rect};
 use super::theme::{
@@ -71,12 +71,6 @@ pub fn render_detail_header(
             badge_span(status_label, status_color),
             Span::styled(format!("  r{}", detail.revision.revision), muted_style()),
         ];
-        if let Some(notice) = detail_state.pending_revision_notice.as_ref() {
-            spans.push(Span::styled(
-                format!("  [new r{}]", notice.revision),
-                Style::new().fg(FG_WARNING).add_modifier(Modifier::BOLD),
-            ));
-        }
         spans.push(Span::raw("  "));
         spans.push(Span::styled(agent_label, Style::new().fg(agent_color)));
         spans
@@ -132,20 +126,6 @@ pub fn render_detail_header(
         tab_spans.push(Span::raw(" "));
     }
 
-    if area.width >= 100 {
-        let approve_hint = detail_state
-            .detail
-            .as_ref()
-            .and_then(approve_disabled_reason)
-            .map_or("a:Approve", |_| "a:Approve(blocked)");
-        tab_spans.push(Span::styled(
-            format!("  {approve_hint} v:Rev R:Reopen A:Archive D:Del u:Audit x:Cancel o:Temporal p:Prompts ?:Help"),
-            muted_style(),
-        ));
-    } else {
-        tab_spans.push(Span::styled("  v:Rev ?:Help q:Quit", muted_style()));
-    }
-
     frame.render_widget(
         Paragraph::new(Line::from(tab_spans)).style(header_bg),
         rows[1],
@@ -181,11 +161,9 @@ pub fn render_footer(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     } else {
         let hints = match &state.route {
             Route::Inbox => {
-                "Tab/hl:Status  j/k:Select  /:Filter  Enter:Open  a:Approve  A:Archive  R:Reopen  u:Audit  ?:Help  q:Quit"
+                "Tab/hl:Status  j/k:Select  /:Filter  Enter:Open  a:Approve  A:Archive  x:Cancel  D:Del  ?:Help  q:Quit"
             }
-            Route::Detail { .. } => {
-                "1-3:Tabs  Esc:Inbox  v:Rev  a:Approve  u:Audit  x:Cancel  o:Temporal  p:Prompts  ?:Help  q:Quit"
-            }
+            Route::Detail { .. } => "1-3:Tabs  Esc:Inbox  ?:Help  q:Quit",
         };
         Span::styled(truncate_chars(hints, msg_max), muted_style())
     };

@@ -1,10 +1,9 @@
-use std::cmp::{Ordering, Reverse};
-
 use chrono::{DateTime, Utc};
 
 use crate::api::{
     ListReviewsFilter, ReviewStatus, ReviewSummary, StoreStats, WorkspaceActivityItem,
     WorkspaceDelta, WorkspaceDeltaChange, WorkspaceProjectSummary, WorkspaceSnapshot,
+    cmp_review_summary_desc,
 };
 
 const DEFAULT_WATCH_LIMIT: usize = 50;
@@ -127,13 +126,6 @@ pub fn is_positive_timestamp(ts: DateTime<Utc>) -> bool {
     ts.timestamp() > 0 || (ts.timestamp() == 0 && ts.timestamp_subsec_nanos() > 0)
 }
 
-/// Orders reviews by `updated_at DESC, id ASC`.
-pub fn cmp_review_summary_desc(a: &ReviewSummary, b: &ReviewSummary) -> Ordering {
-    Reverse(a.review.updated_at)
-        .cmp(&Reverse(b.review.updated_at))
-        .then_with(|| a.review.id.cmp(&b.review.id))
-}
-
 fn matches_search(summary: &ReviewSummary, query_lower: &str) -> bool {
     if query_lower.is_empty() {
         return true;
@@ -177,8 +169,45 @@ impl InboxState {
         }
     }
 
+    fn selected_review_id(&self) -> Option<String> {
+        self.filtered_reviews_iter()
+            .nth(self.selected_index)
+            .map(|summary| summary.review.id.clone())
+    }
+
+    fn restore_selection_by_id(&mut self, previous_id: Option<&str>) {
+        let mut found = None;
+        let mut len = 0usize;
+        for (idx, summary) in self.filtered_reviews_iter().enumerate() {
+            if found.is_none() && previous_id == Some(summary.review.id.as_str()) {
+                found = Some(idx);
+            }
+            len += 1;
+        }
+        if let Some(pos) = found {
+            self.selected_index = pos;
+        } else if len == 0 {
+            self.selected_index = 0;
+        } else if self.selected_index >= len {
+            self.selected_index = len - 1;
+        }
+    }
+
+    /// Selects `review_id` when it is visible in the current inbox view.
+    pub fn select_review_by_id(&mut self, review_id: &str) -> bool {
+        let pos = self
+            .filtered_reviews_iter()
+            .position(|summary| summary.review.id == review_id);
+        if let Some(pos) = pos {
+            self.selected_index = pos;
+            return true;
+        }
+        false
+    }
+
     /// Replaces workspace reviews and metadata from a `WorkspaceSnapshot`.
     pub fn apply_snapshot(&mut self, snap: WorkspaceSnapshot) {
+        let prev_id = self.selected_review_id();
         self.has_snapshot = true;
         self.reviews_snapshot_capped = snap.reviews.len() >= DEFAULT_WATCH_LIMIT;
         self.last_seq = snap.seq;
@@ -198,7 +227,7 @@ impl InboxState {
             .into_iter()
             .take(MAX_RECENT_ACTIVITY)
             .collect();
-        self.clamp_selection();
+        self.restore_selection_by_id(prev_id.as_deref());
     }
 
     /// Applies one incremental `WorkspaceDelta`, ignoring strictly older sequences.
@@ -210,6 +239,7 @@ impl InboxState {
 
         match delta.change {
             WorkspaceDeltaChange::ReviewUpserted(rev) => {
+                let prev_id = self.selected_review_id();
                 let rev = *rev;
                 self.record_created_at(&rev);
                 self.reviews.retain(|r| r.review.id != rev.review.id);
@@ -224,6 +254,8 @@ impl InboxState {
                         listed.sort_by(cmp_review_summary_desc);
                     }
                 }
+                self.restore_selection_by_id(prev_id.as_deref());
+                return;
             }
             WorkspaceDeltaChange::ReviewRemovedId(id) => {
                 self.remove_review(&id);
@@ -254,12 +286,13 @@ impl InboxState {
 
     /// Replaces explicit `ListReviews` results for `All`, `Archived`, or capped views.
     pub fn set_listed_reviews(&mut self, mut reviews: Vec<ReviewSummary>) {
+        let prev_id = self.selected_review_id();
         for summary in &reviews {
             self.record_created_at(summary);
         }
         reviews.sort_by(cmp_review_summary_desc);
         self.listed_reviews = Some(reviews);
-        self.clamp_selection();
+        self.restore_selection_by_id(prev_id.as_deref());
     }
 
     /// Removes a deleted review ID from both live and explicit listed collections.
@@ -271,8 +304,7 @@ impl InboxState {
         self.clamp_selection();
     }
 
-    /// Returns visible reviews matching the active tab, project, and search query.
-    pub fn filtered_reviews(&self) -> Vec<&ReviewSummary> {
+    fn filtered_reviews_iter(&self) -> impl Iterator<Item = &ReviewSummary> + '_ {
         let source = self.listed_reviews.as_deref().unwrap_or(&self.reviews);
         let query_lower = self.search_query.trim().to_ascii_lowercase();
         source
@@ -283,18 +315,22 @@ impl InboxState {
                     .as_deref()
                     .is_none_or(|project| summary.review.project == project)
             })
-            .filter(|summary| matches_search(summary, &query_lower))
-            .collect()
+            .filter(move |summary| matches_search(summary, &query_lower))
+    }
+
+    /// Returns visible reviews matching the active tab, project, and search query.
+    pub fn filtered_reviews(&self) -> Vec<&ReviewSummary> {
+        self.filtered_reviews_iter().collect()
     }
 
     /// Returns the currently highlighted review row, if any.
     pub fn selected_review(&self) -> Option<&ReviewSummary> {
-        self.filtered_reviews().get(self.selected_index).copied()
+        self.filtered_reviews_iter().nth(self.selected_index)
     }
 
     /// Keeps `selected_index` within bounds of `filtered_reviews`.
     pub fn clamp_selection(&mut self) {
-        let len = self.filtered_reviews().len();
+        let len = self.filtered_reviews_iter().count();
         if len == 0 {
             self.selected_index = 0;
         } else if self.selected_index >= len {
@@ -520,5 +556,55 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["r3"]
         );
+    }
+
+    #[test]
+    fn approval_update_keeps_selected_review_id_across_resort() {
+        let mut inbox = InboxState {
+            reviews: vec![
+                make_summary("r1", "p", ReviewStatus::Open, 200),
+                make_summary("r2", "p", ReviewStatus::Open, 100),
+            ],
+            selected_index: 0,
+            ..Default::default()
+        };
+        inbox.apply_delta(WorkspaceDelta {
+            seq: 1,
+            change: WorkspaceDeltaChange::ReviewUpserted(Box::new(make_summary(
+                "r1",
+                "p",
+                ReviewStatus::Approved,
+                300,
+            ))),
+        });
+        assert_eq!(
+            inbox
+                .filtered_reviews()
+                .iter()
+                .map(|r| r.review.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["r2", "r1"]
+        );
+        assert_eq!(inbox.selected_index, 1);
+        assert_eq!(
+            inbox.selected_review().map(|r| r.review.id.as_str()),
+            Some("r1")
+        );
+    }
+
+    #[test]
+    fn remove_review_clamps_selected_index_after_deleting_last_row() {
+        let mut inbox = InboxState {
+            reviews: vec![
+                make_summary("r1", "p", ReviewStatus::Open, 200),
+                make_summary("r2", "p", ReviewStatus::Open, 100),
+            ],
+            selected_index: 1,
+            ..Default::default()
+        };
+        inbox.remove_review("r2");
+        assert_eq!(inbox.selected_index, 0);
+        inbox.remove_review("r1");
+        assert_eq!(inbox.selected_index, 0);
     }
 }

@@ -1,7 +1,6 @@
 use crate::api::{
-    ReviewAuditNodeKind, ReviewAuditRun, ReviewAuditRunStatus, ReviewAuditStatus, ReviewDetail,
-    ReviewFinding, ReviewFindingHumanDecision, ReviewFindingTriageStatus, ReviewStatus,
-    ReviewSummary, RevisionStatus, run_effective_node_key,
+    ReviewAuditStatus, ReviewDetail, ReviewFinding, ReviewFindingHumanDecision,
+    ReviewFindingTriageStatus, ReviewStatus, ReviewSummary, RevisionStatus,
 };
 
 /// Returns true when an audit status blocks approving the review.
@@ -30,56 +29,98 @@ pub fn is_actionable_finding(finding: &ReviewFinding) -> bool {
             || finding.human_decision == ReviewFindingHumanDecision::Approved)
 }
 
-/// Returns true when a run can be retried in the given audit lifecycle status.
-pub fn can_retry_in_audit(run: &ReviewAuditRun, audit_status: ReviewAuditStatus) -> bool {
-    let retryable_node = !matches!(
-        run.node_kind,
-        ReviewAuditNodeKind::Gate | ReviewAuditNodeKind::Planner
-    ) && !matches!(run_effective_node_key(run), "gate" | "planner");
-    matches!(
-        audit_status,
-        ReviewAuditStatus::AwaitingTriage
-            | ReviewAuditStatus::AwaitingHuman
-            | ReviewAuditStatus::Failed
-    ) && run.status == ReviewAuditRunStatus::Failed
-        && retryable_node
+/// Returns sorted IDs of actionable confirmed findings.
+pub fn sorted_confirmed_finding_ids(findings: &[ReviewFinding]) -> Vec<i64> {
+    let mut ids: Vec<i64> = findings
+        .iter()
+        .filter(|f| {
+            is_actionable_finding(f) && f.triage_status == ReviewFindingTriageStatus::Confirmed
+        })
+        .map(|f| f.id)
+        .collect();
+    ids.sort_unstable();
+    ids
 }
 
-/// Returns true when the human reviewer can interact with the fix queue bar.
-pub fn can_interact_with_fix_queue(
+/// Returns true when an audit's findings are cleared from the default list.
+pub fn is_audit_findings_cleared(status: ReviewAuditStatus) -> bool {
+    matches!(
+        status,
+        ReviewAuditStatus::FixesApproved | ReviewAuditStatus::Completed
+    )
+}
+
+/// Returns true when a finding is visible in the default `2:Findings` view.
+pub fn is_finding_visible_by_default(
+    audit_status: ReviewAuditStatus,
+    finding: &ReviewFinding,
+) -> bool {
+    !is_audit_findings_cleared(audit_status) && is_actionable_finding(finding)
+}
+
+/// Blocking reason and severity returned when `S:Send Confirmed` cannot run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SendConfirmedBlock {
+    Info(&'static str),
+    Warning(&'static str),
+}
+
+/// Returns the blocking reason when `S:Send Confirmed` cannot send findings for the audit.
+pub fn send_confirmed_block_reason(
     review_status: ReviewStatus,
     audit_status: ReviewAuditStatus,
-    eligible_count: usize,
+    confirmed_count: usize,
+    agent_online: bool,
+) -> Option<SendConfirmedBlock> {
+    if is_audit_findings_cleared(audit_status) {
+        return Some(SendConfirmedBlock::Info("Fix plan already sent."));
+    }
+    if is_blocking_audit_status(audit_status)
+        && (audit_status != ReviewAuditStatus::AwaitingTriage || agent_online)
+    {
+        return Some(SendConfirmedBlock::Warning(
+            "Wait for audit triage before sending.",
+        ));
+    }
+    if matches!(
+        review_status,
+        ReviewStatus::Approved | ReviewStatus::Archived
+    ) {
+        return Some(SendConfirmedBlock::Warning(
+            "Cannot send findings for a closed review.",
+        ));
+    }
+    let ready = audit_status == ReviewAuditStatus::AwaitingHuman
+        || (audit_status == ReviewAuditStatus::AwaitingTriage && !agent_online);
+    if !ready {
+        return Some(SendConfirmedBlock::Info(
+            "Audit is not ready to send findings.",
+        ));
+    }
+    if confirmed_count == 0 {
+        return Some(SendConfirmedBlock::Info("No confirmed findings to send."));
+    }
+    None
+}
+
+/// Returns true when `S:Send Confirmed` can send confirmed findings for the audit.
+pub fn can_send_confirmed_findings(
+    review_status: ReviewStatus,
+    audit_status: ReviewAuditStatus,
+    confirmed_count: usize,
     agent_online: bool,
 ) -> bool {
-    if eligible_count == 0
-        || matches!(
-            review_status,
-            ReviewStatus::Approved | ReviewStatus::Archived
-        )
-    {
-        return false;
-    }
-    audit_status == ReviewAuditStatus::AwaitingHuman
-        || (audit_status == ReviewAuditStatus::AwaitingTriage && !agent_online)
+    send_confirmed_block_reason(review_status, audit_status, confirmed_count, agent_online)
+        .is_none()
 }
 
 /// Returns the blocking reason when review approval must stay disabled.
 pub fn approve_disabled_reason(detail: &ReviewDetail) -> Option<&'static str> {
-    let max_revision = detail
-        .revisions
-        .iter()
-        .map(|rev| rev.revision)
-        .max()
-        .unwrap_or(detail.review.current_revision);
-    if detail.revision.revision > 0 && max_revision > detail.revision.revision {
-        return Some("Switch to the latest revision before approving.");
-    }
     if detail.revision.status == RevisionStatus::Draft {
         return Some("Cannot approve a draft revision before it is ready.");
     }
     if detail.review.status == ReviewStatus::Archived {
-        return Some("Reopen this archived review before approving.");
+        return Some("Cannot approve an archived review.");
     }
     if detail
         .latest_audit
@@ -118,6 +159,45 @@ mod tests {
         DateTime::from_timestamp(1_000, 0).expect("ts")
     }
 
+    fn make_finding(
+        id: i64,
+        triage_status: ReviewFindingTriageStatus,
+        human_decision: ReviewFindingHumanDecision,
+        duplicate_of_id: Option<i64>,
+        fixed_in_revision: i32,
+    ) -> ReviewFinding {
+        ReviewFinding {
+            id,
+            audit_id: "aud_1".to_string(),
+            review_id: "rev_1".to_string(),
+            revision: 1,
+            reviewer: "agy".to_string(),
+            node_key: "agy".to_string(),
+            found_by_nodes: Vec::new(),
+            anchor_verified: None,
+            duplicate_of_id,
+            severity: ReviewFindingSeverity::Medium,
+            likelihood: ReviewFindingLikelihood::Medium,
+            category: ReviewFindingCategory::Other,
+            file_path: "src/lib.rs".to_string(),
+            side: ReviewFindingSide::After,
+            start_line: 1,
+            end_line: 1,
+            code_snippet: String::new(),
+            title: format!("f{id}"),
+            body_md: String::new(),
+            trigger_md: String::new(),
+            suggested_fix_md: String::new(),
+            references: Vec::new(),
+            triage_status,
+            main_agent_note: String::new(),
+            human_decision,
+            fixed_in_revision,
+            created_at: ts(),
+            updated_at: ts(),
+        }
+    }
+
     #[test]
     fn is_blocking_audit_status_covers_all_variants() {
         let cases = [
@@ -150,6 +230,55 @@ mod tests {
         for (status, expected) in cases {
             assert_eq!(is_terminal_audit_status(status), expected, "{status:?}");
         }
+    }
+
+    #[test]
+    fn sorted_confirmed_finding_ids_filters_and_sorts_unsorted_findings() {
+        let findings = [
+            make_finding(
+                15,
+                ReviewFindingTriageStatus::Confirmed,
+                ReviewFindingHumanDecision::Pending,
+                None,
+                0,
+            ),
+            make_finding(
+                3,
+                ReviewFindingTriageStatus::Pending,
+                ReviewFindingHumanDecision::Pending,
+                None,
+                0,
+            ),
+            make_finding(
+                4,
+                ReviewFindingTriageStatus::Dismissed,
+                ReviewFindingHumanDecision::Pending,
+                None,
+                0,
+            ),
+            make_finding(
+                5,
+                ReviewFindingTriageStatus::Confirmed,
+                ReviewFindingHumanDecision::Pending,
+                Some(15),
+                0,
+            ),
+            make_finding(
+                6,
+                ReviewFindingTriageStatus::Confirmed,
+                ReviewFindingHumanDecision::Pending,
+                None,
+                2,
+            ),
+            make_finding(
+                10,
+                ReviewFindingTriageStatus::Confirmed,
+                ReviewFindingHumanDecision::Pending,
+                None,
+                0,
+            ),
+        ];
+        assert_eq!(sorted_confirmed_finding_ids(&findings), vec![10, 15]);
     }
 
     #[test]
@@ -207,210 +336,253 @@ mod tests {
         for (name, duplicate_of_id, fixed_in_revision, triage_status, human_decision, expected) in
             cases
         {
-            let finding = ReviewFinding {
-                id: 1,
-                audit_id: "aud_1".to_string(),
-                review_id: "rev_1".to_string(),
-                revision: 1,
-                reviewer: "agy".to_string(),
-                node_key: "agy:security".to_string(),
-                found_by_nodes: Vec::new(),
-                anchor_verified: None,
-                duplicate_of_id,
-                severity: ReviewFindingSeverity::Medium,
-                likelihood: ReviewFindingLikelihood::Medium,
-                category: ReviewFindingCategory::Other,
-                file_path: String::new(),
-                side: ReviewFindingSide::After,
-                start_line: 0,
-                end_line: 0,
-                code_snippet: String::new(),
-                title: String::new(),
-                body_md: String::new(),
-                trigger_md: String::new(),
-                suggested_fix_md: String::new(),
-                references: Vec::new(),
+            let finding = make_finding(
+                1,
                 triage_status,
-                main_agent_note: String::new(),
                 human_decision,
+                duplicate_of_id,
                 fixed_in_revision,
-                created_at: ts(),
-                updated_at: ts(),
-            };
+            );
             assert_eq!(is_actionable_finding(&finding), expected, "{name}");
         }
     }
 
     #[test]
-    fn can_retry_in_audit_table() {
+    fn is_finding_visible_by_default_hides_sent_and_completed_audits() {
+        let confirmed = make_finding(
+            1,
+            ReviewFindingTriageStatus::Confirmed,
+            ReviewFindingHumanDecision::Pending,
+            None,
+            0,
+        );
+        let dismissed = make_finding(
+            1,
+            ReviewFindingTriageStatus::Dismissed,
+            ReviewFindingHumanDecision::Pending,
+            None,
+            0,
+        );
+        let dup = make_finding(
+            1,
+            ReviewFindingTriageStatus::Confirmed,
+            ReviewFindingHumanDecision::Pending,
+            Some(1),
+            0,
+        );
+        let fixed = make_finding(
+            1,
+            ReviewFindingTriageStatus::Confirmed,
+            ReviewFindingHumanDecision::Pending,
+            None,
+            2,
+        );
+
         let cases = [
             (
-                "failed specialist in awaiting_human",
+                "awaiting human confirmed",
                 ReviewAuditStatus::AwaitingHuman,
-                ReviewAuditRunStatus::Failed,
-                ReviewAuditNodeKind::Specialist,
-                "agy:security",
-                "agy",
+                &confirmed,
                 true,
             ),
             (
-                "failed reviewer in awaiting_triage",
+                "awaiting triage confirmed",
                 ReviewAuditStatus::AwaitingTriage,
-                ReviewAuditRunStatus::Failed,
-                ReviewAuditNodeKind::Reviewer,
-                "codex:full",
-                "codex",
+                &confirmed,
                 true,
             ),
             (
-                "failed synthesizer in failed audit",
-                ReviewAuditStatus::Failed,
-                ReviewAuditRunStatus::Failed,
-                ReviewAuditNodeKind::Synthesizer,
-                "synthesizer",
-                "agy",
-                true,
-            ),
-            (
-                "failed gate node blocked",
-                ReviewAuditStatus::Failed,
-                ReviewAuditRunStatus::Failed,
-                ReviewAuditNodeKind::Gate,
-                "check",
-                "gate",
+                "fixes approved clears confirmed",
+                ReviewAuditStatus::FixesApproved,
+                &confirmed,
                 false,
             ),
             (
-                "failed planner fallback key blocked",
-                ReviewAuditStatus::AwaitingHuman,
-                ReviewAuditRunStatus::Failed,
-                ReviewAuditNodeKind::Reviewer,
-                "",
-                "planner",
-                false,
-            ),
-            (
-                "completed run cannot retry",
-                ReviewAuditStatus::AwaitingHuman,
-                ReviewAuditRunStatus::Completed,
-                ReviewAuditNodeKind::Specialist,
-                "agy:security",
-                "agy",
-                false,
-            ),
-            (
-                "reviewing audit blocks retry",
-                ReviewAuditStatus::Reviewing,
-                ReviewAuditRunStatus::Failed,
-                ReviewAuditNodeKind::Specialist,
-                "agy:security",
-                "agy",
-                false,
-            ),
-            (
-                "completed audit blocks retry",
+                "completed clears confirmed",
                 ReviewAuditStatus::Completed,
-                ReviewAuditRunStatus::Failed,
-                ReviewAuditNodeKind::Specialist,
-                "agy:security",
-                "agy",
+                &confirmed,
+                false,
+            ),
+            (
+                "awaiting human hides dismissed",
+                ReviewAuditStatus::AwaitingHuman,
+                &dismissed,
+                false,
+            ),
+            (
+                "awaiting human hides dup",
+                ReviewAuditStatus::AwaitingHuman,
+                &dup,
+                false,
+            ),
+            (
+                "awaiting human hides fixed",
+                ReviewAuditStatus::AwaitingHuman,
+                &fixed,
                 false,
             ),
         ];
-        for (name, audit_status, status, node_kind, node_key, reviewer, expected) in cases {
-            let run = ReviewAuditRun {
-                id: 1,
-                audit_id: "aud_1".to_string(),
-                reviewer: reviewer.to_string(),
-                node_key: node_key.to_string(),
-                node_kind,
-                label: String::new(),
-                model: String::new(),
-                reasoning_effort: String::new(),
-                focus_md: String::new(),
-                target_bundles: Vec::new(),
-                assigned_skills: Vec::new(),
-                raw_finding_count: 0,
-                skip_reason: String::new(),
-                status,
-                stage_message: String::new(),
-                session_id: String::new(),
-                summary_md: String::new(),
-                error_message: String::new(),
-                has_prompt: false,
-                started_at: None,
-                finished_at: None,
-                updated_at: ts(),
-            };
-            assert_eq!(can_retry_in_audit(&run, audit_status), expected, "{name}");
+        for (name, status, finding, expected) in cases {
+            assert_eq!(
+                is_finding_visible_by_default(status, finding),
+                expected,
+                "{name}"
+            );
         }
     }
 
     #[test]
-    fn can_interact_with_fix_queue_table() {
+    fn send_confirmed_block_reason_covers_all_statuses_and_precedence() {
         let cases = [
             (
-                "awaiting human with eligible findings",
+                "queued",
                 ReviewStatus::Open,
-                ReviewAuditStatus::AwaitingHuman,
-                2,
-                true,
-                true,
+                ReviewAuditStatus::Queued,
+                1,
+                false,
+                Some(SendConfirmedBlock::Warning(
+                    "Wait for audit triage before sending.",
+                )),
             ),
             (
-                "awaiting triage while agent offline allows interaction",
+                "reviewing",
+                ReviewStatus::Open,
+                ReviewAuditStatus::Reviewing,
+                1,
+                false,
+                Some(SendConfirmedBlock::Warning(
+                    "Wait for audit triage before sending.",
+                )),
+            ),
+            (
+                "awaiting triage online",
+                ReviewStatus::Open,
+                ReviewAuditStatus::AwaitingTriage,
+                1,
+                true,
+                Some(SendConfirmedBlock::Warning(
+                    "Wait for audit triage before sending.",
+                )),
+            ),
+            (
+                "awaiting triage offline ready",
                 ReviewStatus::ChangesRequested,
                 ReviewAuditStatus::AwaitingTriage,
                 1,
                 false,
-                true,
+                None,
             ),
             (
-                "awaiting triage while agent online blocks interaction",
+                "awaiting human ready",
                 ReviewStatus::Open,
-                ReviewAuditStatus::AwaitingTriage,
+                ReviewAuditStatus::AwaitingHuman,
                 1,
                 true,
-                false,
+                None,
             ),
             (
-                "zero eligible findings blocks interaction",
+                "awaiting human zero confirmed",
                 ReviewStatus::Open,
                 ReviewAuditStatus::AwaitingHuman,
                 0,
-                false,
-                false,
+                true,
+                Some(SendConfirmedBlock::Info("No confirmed findings to send.")),
             ),
             (
-                "approved review blocks interaction",
+                "fixes approved",
+                ReviewStatus::Open,
+                ReviewAuditStatus::FixesApproved,
+                1,
+                true,
+                Some(SendConfirmedBlock::Info("Fix plan already sent.")),
+            ),
+            (
+                "completed",
+                ReviewStatus::Open,
+                ReviewAuditStatus::Completed,
+                1,
+                true,
+                Some(SendConfirmedBlock::Info("Fix plan already sent.")),
+            ),
+            (
+                "failed",
+                ReviewStatus::Open,
+                ReviewAuditStatus::Failed,
+                1,
+                false,
+                Some(SendConfirmedBlock::Info(
+                    "Audit is not ready to send findings.",
+                )),
+            ),
+            (
+                "cancelled",
+                ReviewStatus::Open,
+                ReviewAuditStatus::Cancelled,
+                1,
+                false,
+                Some(SendConfirmedBlock::Info(
+                    "Audit is not ready to send findings.",
+                )),
+            ),
+            (
+                "approved review",
                 ReviewStatus::Approved,
                 ReviewAuditStatus::AwaitingHuman,
-                2,
+                1,
                 false,
-                false,
+                Some(SendConfirmedBlock::Warning(
+                    "Cannot send findings for a closed review.",
+                )),
             ),
             (
-                "archived review blocks interaction",
+                "archived review",
                 ReviewStatus::Archived,
                 ReviewAuditStatus::AwaitingHuman,
-                2,
+                1,
                 false,
-                false,
+                Some(SendConfirmedBlock::Warning(
+                    "Cannot send findings for a closed review.",
+                )),
             ),
             (
-                "reviewing audit blocks interaction",
-                ReviewStatus::Open,
-                ReviewAuditStatus::Reviewing,
-                2,
+                "fixes approved beats approved review",
+                ReviewStatus::Approved,
+                ReviewAuditStatus::FixesApproved,
+                1,
                 false,
+                Some(SendConfirmedBlock::Info("Fix plan already sent.")),
+            ),
+            (
+                "online awaiting triage beats approved review",
+                ReviewStatus::Approved,
+                ReviewAuditStatus::AwaitingTriage,
+                1,
+                true,
+                Some(SendConfirmedBlock::Warning(
+                    "Wait for audit triage before sending.",
+                )),
+            ),
+            (
+                "approved review beats failed audit",
+                ReviewStatus::Approved,
+                ReviewAuditStatus::Failed,
+                1,
                 false,
+                Some(SendConfirmedBlock::Warning(
+                    "Cannot send findings for a closed review.",
+                )),
             ),
         ];
-        for (name, review_status, audit_status, eligible, online, expected) in cases {
+        for (name, review_status, audit_status, confirmed, online, expected) in cases {
             assert_eq!(
-                can_interact_with_fix_queue(review_status, audit_status, eligible, online),
+                send_confirmed_block_reason(review_status, audit_status, confirmed, online),
                 expected,
                 "{name}"
+            );
+            assert_eq!(
+                can_send_confirmed_findings(review_status, audit_status, confirmed, online),
+                expected.is_none(),
+                "{name} bool"
             );
         }
     }
@@ -427,15 +599,7 @@ mod tests {
                 None,
             ),
             (
-                "older revision beats draft, archived, and audit",
-                ReviewStatus::Archived,
-                1,
-                RevisionStatus::Draft,
-                Some(ReviewAuditStatus::Reviewing),
-                Some("Switch to the latest revision before approving."),
-            ),
-            (
-                "draft revision beats archived and audit",
+                "draft revision blocks approve",
                 ReviewStatus::Archived,
                 2,
                 RevisionStatus::Draft,
@@ -448,7 +612,7 @@ mod tests {
                 2,
                 RevisionStatus::Ready,
                 Some(ReviewAuditStatus::Reviewing),
-                Some("Reopen this archived review before approving."),
+                Some("Cannot approve an archived review."),
             ),
             (
                 "blocking audit disables approve",

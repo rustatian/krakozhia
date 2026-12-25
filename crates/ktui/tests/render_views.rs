@@ -1,16 +1,16 @@
 use chrono::{DateTime, Utc};
 use ktui::api::{
-    AuditPromptRecord, InjectedContextItem, Review, ReviewAudit, ReviewAuditDetailResponse,
-    ReviewAuditGraphEdge, ReviewAuditMode, ReviewAuditNodeKind, ReviewAuditPromptPhase,
-    ReviewAuditRun, ReviewAuditRunStatus, ReviewAuditStatus, ReviewAuditSummary, ReviewDetail,
-    ReviewFinding, ReviewFindingCategory, ReviewFindingHumanDecision, ReviewFindingLikelihood,
-    ReviewFindingReference, ReviewFindingSeverity, ReviewFindingSide, ReviewFindingTriageStatus,
-    ReviewRevision, ReviewRevisionInfo, ReviewStatus, ReviewSummary, ReviewTestEntry,
-    RevisionStatus, SnapshotOrigin, WorkspaceActivityItem, WorkspaceActivityKind,
+    Review, ReviewAudit, ReviewAuditDetailResponse, ReviewAuditGraphEdge, ReviewAuditMode,
+    ReviewAuditNodeKind, ReviewAuditRun, ReviewAuditRunStatus, ReviewAuditStatus,
+    ReviewAuditSummary, ReviewDetail, ReviewFinding, ReviewFindingCategory,
+    ReviewFindingHumanDecision, ReviewFindingLikelihood, ReviewFindingReference,
+    ReviewFindingSeverity, ReviewFindingSide, ReviewFindingTriageStatus, ReviewRevision,
+    ReviewRevisionInfo, ReviewStatus, ReviewSummary, ReviewTestEntry, RevisionStatus,
+    SnapshotOrigin, WorkspaceActivityItem, WorkspaceActivityKind,
 };
 use ktui::state::{
-    AppState, DetailState, DetailTab, FindingsPane, InboxStatusFilter, ModalState, PromptsPane,
-    RevisionNotice, Route, SPINNER_FRAMES,
+    AppState, ConfirmSendConfirmedModal, DetailState, DetailTab, FindingsPane, InboxStatusFilter,
+    ModalState, Route, SPINNER_FRAMES,
 };
 use ktui::ui::theme::{FG_ACCENT, FG_BORDER};
 use ktui::ui::{UiLayout, render};
@@ -450,37 +450,36 @@ fn inbox_renders_tabs_spinner_findings_badge_and_filter_at_both_sizes() {
 }
 
 #[test]
-fn detail_header_renders_three_tabs_rev_hint_and_pending_revision_notice() {
-    let mut state = sample_detail_with_graph(false);
-    if let Some(detail) = state.detail.as_mut() {
-        detail.follow_latest = false;
-        detail.pending_revision_notice = Some(RevisionNotice {
-            revision: 4,
-            message: "New revision r4 is ready.".to_string(),
-        });
-    }
+fn detail_header_renders_only_three_tabs_without_action_hints() {
+    let state = sample_detail_with_graph(false);
     for (w, h) in [(80, 24), (160, 45)] {
         let text = buffer_text(&render_to_buffer(&state, w, h));
         assert!(text.contains("1:Graph"), "missing 1:Graph at {w}x{h}");
         assert!(text.contains("2:Findings"), "missing 2:Findings at {w}x{h}");
         assert!(text.contains("3:Overview"), "missing 3:Overview at {w}x{h}");
-        assert!(
-            !text.contains("Changes"),
-            "unexpected Changes tab at {w}x{h}"
-        );
-        assert!(
-            text.contains("v:Rev"),
-            "missing v:Rev hint at {w}x{h}:\n{text}"
-        );
-        assert!(
-            text.contains("[new r4]"),
-            "missing [new r4] badge at {w}x{h}:\n{text}"
-        );
+        for forbidden in [
+            "Changes",
+            "a:Approve",
+            "v:Rev",
+            "R:Reopen",
+            "A:Archive",
+            "D:Del",
+            "u:Audit",
+            "x:Cancel",
+            "o:Temporal",
+            "p:Prompts",
+            "[new r",
+        ] {
+            assert!(
+                !text.contains(forbidden),
+                "unexpected '{forbidden}' at {w}x{h}:\n{text}"
+            );
+        }
     }
 }
 
 #[test]
-fn graph_renders_static_directed_edges_without_pulse_arrows_and_keeps_spinners() {
+fn graph_renders_cards_without_edges_or_arrows_and_keeps_spinners() {
     let narrow_state = sample_detail_with_graph(true);
     let narrow_buf = render_to_buffer(&narrow_state, 80, 24);
     let narrow_text = buffer_text(&narrow_buf);
@@ -500,11 +499,28 @@ fn graph_renders_static_directed_edges_without_pulse_arrows_and_keeps_spinners()
         narrow_text.contains("Security") || narrow_text.contains("Graph"),
         "narrow graph missing active content:\n{narrow_text}"
     );
-    assert!(
-        find_char_positions(&narrow_buf, '▸').is_empty()
-            && find_char_positions(&narrow_buf, '▶').is_empty(),
-        "narrow graph must not render edge pulse arrow glyphs:\n{narrow_text}"
-    );
+    for forbidden in ['▸', '▶', '→', '↻', '↩', '╌'] {
+        assert!(
+            find_char_positions(&narrow_buf, forbidden).is_empty(),
+            "narrow graph must not render edge glyph '{forbidden}':\n{narrow_text}"
+        );
+    }
+
+    let gap_state = sample_detail_with_graph(false);
+    for (w, h, expected_gap) in [(160, 45, 3), (120, 30, 3), (96, 30, 3), (80, 24, 2)] {
+        let (_, gap_layout) = render_to_buffer_and_layout(&gap_state, w, h);
+        let col0 = gap_layout.graph.nodes[0].area;
+        let col1 = gap_layout.graph.nodes[1].area;
+        assert!(
+            col1.x >= col0.x + col0.width,
+            "columns overlap at {w}x{h}: col0={col0:?} col1={col1:?}"
+        );
+        assert_eq!(
+            col1.x - (col0.x + col0.width),
+            expected_gap,
+            "unexpected column gap at {w}x{h}: col0={col0:?} col1={col1:?}"
+        );
+    }
 
     let mut wide_state = sample_detail_with_graph(true);
     if let Some(detail) = wide_state.detail.as_mut() {
@@ -543,12 +559,20 @@ fn graph_renders_static_directed_edges_without_pulse_arrows_and_keeps_spinners()
         "tick 0 must not render pulse arrow glyphs on running edges:\n{text_t0}"
     );
     assert!(
-        !arrows_t0.is_empty(),
-        "tick 0 missing static directed edge arrow '→':\n{text_t0}"
+        arrows_t0.is_empty(),
+        "tick 0 must not render arrow '→':\n{text_t0}"
     );
     assert!(
-        !self_loops_t0.is_empty(),
-        "tick 0 missing static self-loop glyph '↻':\n{text_t0}"
+        self_loops_t0.is_empty(),
+        "tick 0 must not render self-loop glyph '↻':\n{text_t0}"
+    );
+    assert!(
+        find_char_positions(&buf_t0, '↩').is_empty(),
+        "tick 0 must not render back-edge glyph '↩':\n{text_t0}"
+    );
+    assert!(
+        find_char_positions(&buf_t0, '╌').is_empty(),
+        "tick 0 must not render dashed connector '╌':\n{text_t0}"
     );
     assert!(
         !checks_t0.is_empty(),
@@ -580,10 +604,10 @@ fn graph_renders_static_directed_edges_without_pulse_arrows_and_keeps_spinners()
             && find_char_positions(&buf_t1, '▶').is_empty(),
         "tick 1 must not render pulse arrow glyphs on running edges:\n{text_t1}"
     );
-    assert_eq!(arrows_t0, arrows_t1, "static directed edges must not move");
-    assert_eq!(
-        self_loops_t0, self_loops_t1,
-        "self-loop glyph must stay static"
+    assert!(arrows_t1.is_empty(), "tick 1 must not render arrows");
+    assert!(
+        self_loops_t1.is_empty(),
+        "tick 1 must not render self-loop glyphs"
     );
     assert!(
         running_border_t0.is_some(),
@@ -688,6 +712,14 @@ fn findings_view_renders_summary_filter_hidden_toggle_detail_and_queue_bar() {
     if let Some(detail) = state.detail.as_mut() {
         detail.select_tab(DetailTab::Findings);
         detail.findings_node_filter = Some("agy:security".to_string());
+        detail.show_hidden_findings = false;
+    }
+    let default_text = buffer_text(&render_to_buffer(&state, 80, 24));
+    assert!(
+        default_text.contains("All:1") && default_text.contains("agy:security:1"),
+        "missing default actionable pill counts at 80x24:\n{default_text}"
+    );
+    if let Some(detail) = state.detail.as_mut() {
         detail.show_hidden_findings = true;
     }
 
@@ -703,8 +735,8 @@ fn findings_view_renders_summary_filter_hidden_toggle_detail_and_queue_bar() {
             "missing node filter pill at {w}x{h}:\n{text}"
         );
         assert!(
-            text.contains("All:1") && text.contains("agy:security:1"),
-            "missing per-node actionable count pills at {w}x{h}:\n{text}"
+            text.contains("All:2") && text.contains("agy:security:2"),
+            "missing per-node revealed count pills at {w}x{h}:\n{text}"
         );
         if w >= 110 {
             assert!(
@@ -721,8 +753,16 @@ fn findings_view_renders_summary_filter_hidden_toggle_detail_and_queue_bar() {
             "missing finding detail title at {w}x{h}:\n{text}"
         );
         assert!(
-            text.contains("Queue"),
-            "missing sticky fix-queue bar at {w}x{h}:\n{text}"
+            text.contains("Confirmed:"),
+            "missing sticky confirmed bar at {w}x{h}:\n{text}"
+        );
+        assert!(
+            text.contains("S:Send Confirmed"),
+            "missing S:Send Confirmed hint at {w}x{h}:\n{text}"
+        );
+        assert!(
+            !text.contains("f:Queue") && !text.contains("s:Skip") && !text.contains("F:Submit"),
+            "removed fix-queue shortcuts leaked into findings bar at {w}x{h}:\n{text}"
         );
         assert!(
             !text.contains("m:Ask") && !text.contains("g:Jump"),
@@ -732,26 +772,110 @@ fn findings_view_renders_summary_filter_hidden_toggle_detail_and_queue_bar() {
 }
 
 #[test]
-fn overview_view_renders_full_width_summary_tests_and_design_doc_hint() {
+fn findings_clear_on_send_and_reveal_with_matching_pills_on_hidden_toggle() {
+    for (audit_status, expected_msg) in [
+        (
+            ReviewAuditStatus::FixesApproved,
+            "Fix plan sent to agent. Press h to view sent findings.",
+        ),
+        (
+            ReviewAuditStatus::Completed,
+            "Audit complete. Press h to view findings.",
+        ),
+    ] {
+        let mut state = sample_detail_with_graph(false);
+        if let Some(detail) = state.detail.as_mut() {
+            detail.select_tab(DetailTab::Findings);
+            detail.show_hidden_findings = false;
+            detail.findings_node_filter = None;
+            detail.selected_finding_index = 1;
+            detail.detail_scroll = 9;
+            if let Some(audit) = detail.detail.as_mut().and_then(|d| d.latest_audit.as_mut()) {
+                audit.audit.status = audit_status;
+                audit.findings[0].human_decision = ReviewFindingHumanDecision::Approved;
+            }
+        }
+        let (hidden_buf, hidden_layout) = render_to_buffer_and_layout(&state, 120, 30);
+        let hidden_text = buffer_text(&hidden_buf);
+        let list_area = hidden_layout.findings.list.expect("list area").area;
+        let list_text: String = (list_area.y + 1..list_area.y + list_area.height - 1)
+            .map(|y| {
+                (list_area.x + 1..list_area.x + list_area.width - 1)
+                    .map(|x| hidden_buf.cell((x, y)).expect("cell").symbol())
+                    .collect::<String>()
+            })
+            .map(|row| row.trim().to_string())
+            .filter(|row| !row.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            hidden_text.contains("Findings (0)") && hidden_text.contains("All:0"),
+            "expected cleared counts for {audit_status:?}:\n{hidden_text}"
+        );
+        assert!(
+            list_text.contains(expected_msg),
+            "missing empty message for {audit_status:?}: got '{list_text}'"
+        );
+        assert!(
+            hidden_text.contains("(sent)"),
+            "missing sent indicator for {audit_status:?}:\n{hidden_text}"
+        );
+        let expected_pill = match audit_status {
+            ReviewAuditStatus::FixesApproved => "[h: show sent]",
+            ReviewAuditStatus::Completed => "[h: show hidden]",
+            _ => "[h: show dismissed/dup]",
+        };
+        assert!(
+            hidden_text.contains(expected_pill),
+            "missing hidden toggle pill '{expected_pill}' for {audit_status:?}:\n{hidden_text}"
+        );
+
+        if let Some(detail) = state.detail.as_mut() {
+            detail.show_hidden_findings = true;
+        }
+        let shown_text = buffer_text(&render_to_buffer(&state, 120, 30));
+        assert!(
+            shown_text.contains("Findings (2)") && shown_text.contains("All:2"),
+            "expected revealed counts and pills for {audit_status:?}:\n{shown_text}"
+        );
+        assert!(
+            shown_text.contains("[FIX]"),
+            "expected [FIX] badge for approved finding:\n{shown_text}"
+        );
+        assert!(
+            !shown_text.contains("[PEND]"),
+            "unexpected [PEND] badge in list:\n{shown_text}"
+        );
+    }
+}
+
+#[test]
+fn overview_view_renders_full_width_summary_and_design_doc_hint() {
     let mut state = sample_detail_with_graph(false);
     if let Some(detail) = state.detail.as_mut() {
         detail.select_tab(DetailTab::Overview);
     }
 
-    for (w, h) in [(80, 24), (160, 45)] {
+    for (w, h) in [(80, 12), (80, 24), (160, 45)] {
         let buf = render_to_buffer(&state, w, h);
         let text = buffer_text(&buf);
-        assert!(
-            text.contains("Implements safe token checks"),
-            "missing summary at {w}x{h}:\n{text}"
-        );
+        if h >= 24 {
+            assert!(
+                text.contains("Implements safe token checks"),
+                "missing summary at {w}x{h}:\n{text}"
+            );
+        }
         assert!(
             text.contains("Added unit tests"),
             "missing step summary at {w}x{h}:\n{text}"
         );
         assert!(
-            text.contains("cargo test"),
-            "missing tests table entry at {w}x{h}:\n{text}"
+            !text.contains("Overview / Tests") && !text.contains("Tests"),
+            "Tests pane should be removed at {w}x{h}:\n{text}"
+        );
+        assert!(
+            !text.contains("cargo test"),
+            "test entries should not appear in overview at {w}x{h}:\n{text}"
         );
         assert!(
             text.contains("d:Design Doc"),
@@ -762,41 +886,84 @@ fn overview_view_renders_full_width_summary_tests_and_design_doc_hint() {
             "removed overview section leaked at {w}x{h}:\n{text}"
         );
     }
+
+    let with_doc_text = buffer_text(&render_to_buffer(&state, 160, 45));
+    assert!(
+        with_doc_text.contains("Design Doc: available (press d to open)"),
+        "missing available design doc body hint:\n{with_doc_text}"
+    );
+    if let Some(detail) = state.detail.as_mut().and_then(|d| d.detail.as_mut()) {
+        detail.review.design_doc_md.clear();
+    }
+    let no_doc_text = buffer_text(&render_to_buffer(&state, 160, 45));
+    assert!(
+        no_doc_text.contains("Design Doc: none (press d to view)"),
+        "missing empty design doc body hint:\n{no_doc_text}"
+    );
+}
+
+#[test]
+fn overview_scrolls_and_renders_percent_and_scrollbar_at_narrow_and_standard_heights() {
+    let mut state = sample_detail_with_graph(false);
+    let long_summary = (0..35)
+        .map(|i| format!("OVERVIEW_ROW_{i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    if let Some(detail_state) = state.detail.as_mut() {
+        detail_state.select_tab(DetailTab::Overview);
+        if let Some(detail) = detail_state.detail.as_mut() {
+            detail.revision.summary_md = long_summary;
+        }
+    }
+
+    for (w, h) in [(80, 12), (100, 24)] {
+        if let Some(d) = state.detail.as_mut() {
+            d.overview_scroll = 0;
+        }
+        let (top_buf, top_layout) = render_to_buffer_and_layout(&state, w, h);
+        let top_text = buffer_text(&top_buf);
+        let region = top_layout.overview.expect("overview scroll region");
+        assert!(region.max_scroll > 0, "expected overflow at {w}x{h}");
+        assert!(
+            top_text.contains("[0%]"),
+            "missing [0%] title indicator at {w}x{h}:\n{top_text}"
+        );
+        assert!(
+            top_text.contains("j/k/Wheel:Scroll"),
+            "missing scroll hint at {w}x{h}:\n{top_text}"
+        );
+        let right_x = region.area.x + region.area.width - 1;
+        let has_thumb = (region.area.y + 1..region.area.y + region.area.height - 1).any(|y| {
+            let sym = top_buf.cell((right_x, y)).expect("border cell").symbol();
+            sym != "│"
+        });
+        assert!(
+            has_thumb,
+            "missing scrollbar glyph on right border at {w}x{h}"
+        );
+
+        if let Some(d) = state.detail.as_mut() {
+            d.overview_scroll = usize::MAX;
+        }
+        let bottom_text = buffer_text(&render_to_buffer(&state, w, h));
+        assert!(
+            bottom_text.contains("[100%]"),
+            "missing [100%] indicator at {w}x{h}:\n{bottom_text}"
+        );
+        assert!(
+            bottom_text.contains("OVERVIEW_ROW_34"),
+            "scroll did not reveal last overview line at {w}x{h}:\n{bottom_text}"
+        );
+    }
 }
 
 #[test]
 fn modals_render_cleanly_at_80x24_and_160x45() {
-    let cases: [(&str, ModalState, &str); 6] = [
+    let cases: [(&str, ModalState, &str); 5] = [
         (
             "design doc",
             ModalState::DesignDoc { scroll: 0 },
             "Explain the graph architecture",
-        ),
-        (
-            "prompts",
-            ModalState::Prompts {
-                loading: false,
-                error: None,
-                pane: PromptsPane::List,
-                selected_index: 0,
-                scroll: 0,
-                prompts: vec![AuditPromptRecord {
-                    id: 1,
-                    audit_id: "aud_1".to_string(),
-                    node_key: "agy:security".to_string(),
-                    attempt: 1,
-                    phase: ReviewAuditPromptPhase::Pass1,
-                    prompt_md: "Audit auth checks carefully.".to_string(),
-                    injected_context: vec![InjectedContextItem {
-                        name: "security-skill".to_string(),
-                        kind: "skill".to_string(),
-                        description: "Security rules".to_string(),
-                        content_md: "Validate all inputs.".to_string(),
-                    }],
-                    created_at: ts(1_760_000_000),
-                }],
-            },
-            "Audit auth checks carefully",
         ),
         (
             "delete confirm",
@@ -808,17 +975,24 @@ fn modals_render_cleanly_at_80x24_and_160x45() {
         ),
         ("help overlay", ModalState::Help, "Keybindings"),
         (
-            "submit fix plan",
-            ModalState::SubmitFixPlan {
-                queued_count: 1,
-                use_queued: true,
-            },
-            "Fix Plan",
+            "confirm send confirmed without pending",
+            ModalState::ConfirmSendConfirmed(Box::new(ConfirmSendConfirmedModal {
+                review_id: "rev_1".to_string(),
+                audit_id: "aud_1".to_string(),
+                finding_ids: vec![1, 2],
+                pending_count: 0,
+            })),
+            "Send 2 confirmed finding(s) to the agent?",
         ),
         (
-            "revision picker",
-            ModalState::RevisionPicker { selected_index: 0 },
-            "Select Revision",
+            "confirm send confirmed with pending warning",
+            ModalState::ConfirmSendConfirmed(Box::new(ConfirmSendConfirmedModal {
+                review_id: "rev_1".to_string(),
+                audit_id: "aud_1".to_string(),
+                finding_ids: vec![1],
+                pending_count: 3,
+            })),
+            "Note: 3 untriaged finding(s) will be skipped.",
         ),
     ];
 
@@ -832,11 +1006,25 @@ fn modals_render_cleanly_at_80x24_and_160x45() {
                 text.contains(expected),
                 "modal '{name}' missing '{expected}' at {w}x{h}:\n{text}"
             );
+            if name == "confirm send confirmed without pending" {
+                assert!(
+                    !text.contains("untriaged finding(s) will be skipped"),
+                    "unexpected pending warning at {w}x{h}:\n{text}"
+                );
+            }
             if name == "help overlay" {
                 assert!(
                     text.contains("1-3: Tab")
-                        && text.contains("v: Rev")
+                        && text.contains("a: Approve")
+                        && text.contains("x: Cancel")
+                        && text.contains("D: Del")
                         && text.contains("3:Overview")
+                        && !text.contains("v: Rev")
+                        && !text.contains("R: Reopen")
+                        && !text.contains("u: Audit")
+                        && !text.contains("o: Temporal")
+                        && !text.contains("p: Prompts")
+                        && !text.contains("r: Retry")
                         && !text.contains("3:Changes")
                         && !text.contains("Reading order"),
                     "help modal content mismatch at {w}x{h}:\n{text}"
@@ -855,7 +1043,6 @@ fn untrusted_terminal_escape_sequences_are_stripped_before_rendering() {
             detail.review.title = "Title\x1b]7501;state=error\x1b\\Safe\x07".to_string();
             detail.revision.summary_md =
                 "Body\x1b]7501;state=error\x1b\\\u{9b}31mClean\x07".to_string();
-            detail.revision.tests[0].scope = "ktui\x1b]7501;state=error\x1b\\unit\x07".to_string();
         }
     }
 
@@ -879,15 +1066,11 @@ fn untrusted_terminal_escape_sequences_are_stripped_before_rendering() {
             text.contains("BodyClean"),
             "clean summary missing at {w}x{h}:\n{text}"
         );
-        assert!(
-            text.contains("ktuiunit"),
-            "sanitized test scope missing at {w}x{h}:\n{text}"
-        );
     }
 }
 
 #[test]
-fn finding_detail_and_prompts_modal_scroll_lower_content_into_view_at_80x24() {
+fn finding_detail_scrolls_lower_content_into_view_at_80x24() {
     let mut findings_state = sample_detail_with_graph(false);
     let long_body = (0..30)
         .map(|i| format!("DETAIL_LINE_{i}"))
@@ -922,62 +1105,19 @@ fn finding_detail_and_prompts_modal_scroll_lower_content_into_view_at_80x24() {
     }
     let after = buffer_text(&render_to_buffer(&findings_state, 80, 24));
     assert!(
-        after.contains("References:")
+        after.contains("References")
+            && !after.contains("References:")
             && after.contains("crates/ktui/src/auth/token.rs:2-3 (check)"),
         "finding detail max scroll did not clamp to References:\n{after}"
     );
-
-    let long_prompt = (0..30)
-        .map(|i| format!("PROMPT_LINE_{i}"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let mut prompts_state = sample_detail_with_graph(false);
-    prompts_state.modal = Some(ModalState::Prompts {
-        loading: false,
-        error: None,
-        pane: PromptsPane::List,
-        selected_index: 0,
-        scroll: 0,
-        prompts: vec![AuditPromptRecord {
-            id: 1,
-            audit_id: "aud_1".to_string(),
-            node_key: "agy:security".to_string(),
-            attempt: 1,
-            phase: ReviewAuditPromptPhase::Pass1,
-            prompt_md: long_prompt.clone(),
-            injected_context: Vec::new(),
-            created_at: ts(1_760_000_000),
-        }],
-    });
-    let p_before = buffer_text(&render_to_buffer(&prompts_state, 80, 24));
-    assert!(!p_before.contains("PROMPT_LINE_29"));
-
-    prompts_state.modal = Some(ModalState::Prompts {
-        loading: false,
-        error: None,
-        pane: PromptsPane::Body,
-        selected_index: 0,
-        scroll: 40,
-        prompts: vec![AuditPromptRecord {
-            id: 1,
-            audit_id: "aud_1".to_string(),
-            node_key: "agy:security".to_string(),
-            attempt: 1,
-            phase: ReviewAuditPromptPhase::Pass1,
-            prompt_md: long_prompt,
-            injected_context: Vec::new(),
-            created_at: ts(1_760_000_000),
-        }],
-    });
-    let p_after = buffer_text(&render_to_buffer(&prompts_state, 80, 24));
     assert!(
-        p_after.contains("PROMPT_LINE_29"),
-        "prompts modal scroll did not reveal bottom line:\n{p_after}"
+        after.contains("[100%]"),
+        "finding detail missing [100%] indicator:\n{after}"
     );
 }
 
 #[test]
-fn findings_and_prompts_swap_focus_borders_and_show_tab_hints() {
+fn findings_swap_focus_borders_on_pane_toggle() {
     let mut state = sample_detail_with_graph(false);
     if let Some(detail_state) = state.detail.as_mut() {
         detail_state.select_tab(DetailTab::Findings);
@@ -1016,54 +1156,6 @@ fn findings_and_prompts_swap_focus_borders_and_show_tab_hints() {
             .cell((f_detail.x, f_detail.y))
             .expect("detail tl")
             .fg,
-        FG_ACCENT
-    );
-
-    let prompt_sample = vec![AuditPromptRecord {
-        id: 1,
-        audit_id: "aud_1".to_string(),
-        node_key: "agy:security".to_string(),
-        attempt: 1,
-        phase: ReviewAuditPromptPhase::Pass1,
-        prompt_md: "Audit auth checks.".to_string(),
-        injected_context: Vec::new(),
-        created_at: ts(1_760_000_000),
-    }];
-    state.modal = Some(ModalState::Prompts {
-        loading: false,
-        error: None,
-        pane: PromptsPane::List,
-        selected_index: 0,
-        scroll: 0,
-        prompts: prompt_sample.clone(),
-    });
-    let (p_list_buf, p_layout) = render_to_buffer_and_layout(&state, 100, 30);
-    let p_list = p_layout.modal.prompts_list.expect("prompts list").area;
-    let p_body = p_layout.modal.prompts_body.expect("prompts body").area;
-    assert_eq!(
-        p_list_buf.cell((p_list.x, p_list.y)).expect("p list tl").fg,
-        FG_ACCENT
-    );
-    assert_eq!(
-        p_list_buf.cell((p_body.x, p_body.y)).expect("p body tl").fg,
-        FG_BORDER
-    );
-
-    state.modal = Some(ModalState::Prompts {
-        loading: false,
-        error: None,
-        pane: PromptsPane::Body,
-        selected_index: 0,
-        scroll: 0,
-        prompts: prompt_sample,
-    });
-    let (p_body_buf, _) = render_to_buffer_and_layout(&state, 100, 30);
-    assert_eq!(
-        p_body_buf.cell((p_list.x, p_list.y)).expect("p list tl").fg,
-        FG_BORDER
-    );
-    assert_eq!(
-        p_body_buf.cell((p_body.x, p_body.y)).expect("p body tl").fg,
         FG_ACCENT
     );
 
@@ -1279,6 +1371,8 @@ fn graph_step_cards_show_per_step_finding_counts_and_keep_padding() {
 
 #[test]
 fn finding_detail_renders_markdown_and_structured_sections() {
+    use ratatui::style::Color;
+
     let mut state = sample_detail_with_graph(false);
     let long_note = format!(
         "Verified across call sites. {} END_NOTE_MARKER",
@@ -1294,24 +1388,41 @@ fn finding_detail_renders_markdown_and_structured_sections() {
             let finding = &mut audit.findings[0];
             finding.category = ReviewFindingCategory::Security;
             finding.likelihood = ReviewFindingLikelihood::High;
+            finding.triage_status = ReviewFindingTriageStatus::Pending;
+            finding.human_decision = ReviewFindingHumanDecision::Pending;
             finding.anchor_verified = Some(false);
+            finding.file_path = "handler/parse.go".to_string();
+            finding.start_line = 82;
+            finding.end_line = 89;
             finding.found_by_nodes = vec!["agy:security".to_string(), "codex:full".to_string()];
-            finding.body_md =
-                "### Root Cause\nUses **unchecked** `token`.\n```rust\nlet x = 1;\n```".to_string();
-            finding.code_snippet = "if token.is_empty() { return Ok(()); }".to_string();
+            finding.body_md = "### Root Cause\nUses **unchecked** `token`.".to_string();
+            finding.code_snippet =
+                "        if !isDataEmpty(existing) {\n            return nil\n        }"
+                    .to_string();
             finding.trigger_md = "Pass an **empty** header.".to_string();
-            finding.suggested_fix_md = "Reject via `validate_token()`.".to_string();
+            finding.suggested_fix_md =
+                "Return directly:\n```go\nif !isDataEmpty(existing) {\n    return err\n}\n```"
+                    .to_string();
             finding.main_agent_note = long_note;
         }
     }
 
-    let text = buffer_text(&render_to_buffer(&state, 140, 45));
+    let (buf, layout) = render_to_buffer_and_layout(&state, 140, 50);
+    let text = buffer_text(&buf);
     for expected in [
+        "triage:PENDING",
         "Root Cause",
         "unchecked",
         "token",
-        "let x = 1;",
-        "if token.is_empty() { return Ok(()); }",
+        "╭─ Code · handler/parse.go:82-89",
+        "82 │ if !isDataEmpty(existing) {",
+        "83 │     return nil",
+        "── ▍ Trigger ─",
+        "── ▍ Suggested Fix ─",
+        "── ▍ References ─",
+        "── ▍ Triage Note ─",
+        "╭─ go",
+        "return err",
         "agy:security, codex:full",
         "[unverified]",
         "security",
@@ -1323,10 +1434,289 @@ fn finding_detail_renders_markdown_and_structured_sections() {
             "Finding Detail missing '{expected}':\n{text}"
         );
     }
-    for forbidden in ["###", "**", "`token`", "```rust"] {
+    for forbidden in [
+        "PENDING  PENDING",
+        "FIX SENT",
+        "SKIPPED",
+        "References:",
+        "###",
+        "**",
+        "`token`",
+        "```go",
+    ] {
         assert!(
             !text.contains(forbidden),
-            "Finding Detail leaked raw markdown '{forbidden}':\n{text}"
+            "Finding Detail leaked forbidden '{forbidden}':\n{text}"
         );
     }
+
+    let detail_area = layout.findings.detail.expect("detail area").area;
+    let buf_ref = &buf;
+    let rgb_code_colors: std::collections::BTreeSet<(u8, u8, u8)> = (detail_area.y + 1
+        ..detail_area.y + detail_area.height - 1)
+        .flat_map(|y| {
+            (detail_area.x + 1..detail_area.x + detail_area.width - 1).filter_map(move |x| {
+                let cell = buf_ref.cell((x, y)).expect("cell");
+                match (cell.fg, cell.bg) {
+                    (Color::Rgb(r, g, b), bg)
+                        if bg == ktui::ui::theme::BG_PANEL
+                            && !cell.symbol().trim().is_empty()
+                            && cell.symbol() != "│"
+                            && cell.symbol() != "─"
+                            && cell.symbol() != "╭"
+                            && cell.symbol() != "╮"
+                            && cell.symbol() != "╰"
+                            && cell.symbol() != "╯" =>
+                    {
+                        Some((r, g, b))
+                    }
+                    _ => None,
+                }
+            })
+        })
+        .collect();
+    assert!(
+        rgb_code_colors.len() >= 3,
+        "expected distinct RGB syntax colors on BG_PANEL, got {rgb_code_colors:?}"
+    );
+
+    if let Some(detail_state) = state.detail.as_mut()
+        && let Some(audit) = detail_state
+            .detail
+            .as_mut()
+            .and_then(|d| d.latest_audit.as_mut())
+    {
+        audit.audit.status = ReviewAuditStatus::AwaitingHuman;
+        audit.findings[0].human_decision = ReviewFindingHumanDecision::Approved;
+    }
+    let queued_text = buffer_text(&render_to_buffer(&state, 140, 50));
+    assert!(
+        queued_text.contains("FIX QUEUED"),
+        "expected FIX QUEUED badge before plan is sent:\n{queued_text}"
+    );
+    if let Some(detail_state) = state.detail.as_mut()
+        && let Some(audit) = detail_state
+            .detail
+            .as_mut()
+            .and_then(|d| d.latest_audit.as_mut())
+    {
+        audit.audit.status = ReviewAuditStatus::FixesApproved;
+        detail_state.show_hidden_findings = true;
+    }
+    let sent_text = buffer_text(&render_to_buffer(&state, 140, 50));
+    assert!(
+        sent_text.contains("FIX SENT"),
+        "expected FIX SENT badge after fix plan is sent:\n{sent_text}"
+    );
+
+    // Narrow height triggers overflow, [N%], and scrollbar glyph on right border.
+    let (short_buf, short_layout) = render_to_buffer_and_layout(&state, 120, 18);
+    let short_region = short_layout.findings.detail.expect("short detail region");
+    assert!(short_region.max_scroll > 0);
+    let short_text = buffer_text(&short_buf);
+    assert!(
+        short_text.contains("[0%]"),
+        "missing [0%] title indicator:\n{short_text}"
+    );
+    let right_x = short_region.area.x + short_region.area.width - 1;
+    let has_thumb = (short_region.area.y + 1..short_region.area.y + short_region.area.height - 1)
+        .any(|y| short_buf.cell((right_x, y)).expect("border cell").symbol() != "│");
+    assert!(
+        has_thumb,
+        "missing scrollbar glyph on Finding Detail border"
+    );
+}
+
+#[test]
+fn findings_list_truncates_long_title_to_exact_row_width() {
+    let long_ascii = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    let long_cjk = "日本語タイトル".repeat(20);
+    let cases = [
+        (
+            "approved ascii",
+            ReviewFindingHumanDecision::Approved,
+            None,
+            long_ascii.to_string(),
+            false,
+            "...".to_string(),
+        ),
+        (
+            "duplicate suffix",
+            ReviewFindingHumanDecision::Pending,
+            Some(99),
+            long_ascii.to_string(),
+            true,
+            "... [DUP]".to_string(),
+        ),
+        (
+            "pending ascii",
+            ReviewFindingHumanDecision::Pending,
+            None,
+            long_ascii.to_string(),
+            false,
+            "...".to_string(),
+        ),
+        (
+            "rejected ascii",
+            ReviewFindingHumanDecision::Rejected,
+            None,
+            long_ascii.to_string(),
+            false,
+            "...".to_string(),
+        ),
+        (
+            "wide cjk",
+            ReviewFindingHumanDecision::Pending,
+            None,
+            long_cjk,
+            false,
+            "...".to_string(),
+        ),
+    ];
+
+    for (name, decision, dup_of, title, show_hidden, expected_suffix) in cases {
+        let mut state = sample_detail_with_graph(false);
+        if let Some(detail) = state.detail.as_mut() {
+            detail.select_tab(DetailTab::Findings);
+            detail.show_hidden_findings = show_hidden;
+            detail.findings_node_filter = None;
+            if let Some(audit) = detail.detail.as_mut().and_then(|d| d.latest_audit.as_mut()) {
+                audit.audit.status = ReviewAuditStatus::AwaitingHuman;
+                audit.findings[0].human_decision = decision;
+                audit.findings[0].duplicate_of_id = dup_of;
+                audit.findings[0].title = title;
+            }
+        }
+        let (buf, layout) = render_to_buffer_and_layout(&state, 120, 30);
+        let list_region = layout.findings.list.expect("list region");
+        let rows = list_region.rows_area;
+        let first_row: String = (rows.x..rows.x + rows.width)
+            .map(|x| buf.cell((x, rows.y)).expect("cell").symbol())
+            .collect();
+        if name == "wide cjk" {
+            let trimmed = first_row.trim_end_matches(' ');
+            let trailing_spaces = first_row.len() - trimmed.len();
+            assert!(
+                trimmed.ends_with(&expected_suffix),
+                "{name}: expected truncated row to end with '{expected_suffix}' (rows_w={}): '{first_row}'",
+                rows.width
+            );
+            assert!(
+                trailing_spaces <= 1,
+                "{name}: expected at most 1 trailing pad cell (got {trailing_spaces}): '{first_row}'"
+            );
+        } else {
+            assert!(
+                first_row.ends_with(&expected_suffix),
+                "{name}: expected truncated row to end with '{expected_suffix}' (rows_w={}): '{first_row}'",
+                rows.width
+            );
+        }
+    }
+}
+
+#[test]
+fn findings_list_keeps_title_visible_for_narrow_duplicate_rows() {
+    let mut state = sample_detail_with_graph(false);
+    if let Some(detail) = state.detail.as_mut() {
+        detail.select_tab(DetailTab::Findings);
+        detail.show_hidden_findings = true;
+        detail.findings_node_filter = None;
+        if let Some(audit) = detail.detail.as_mut().and_then(|d| d.latest_audit.as_mut()) {
+            audit.audit.status = ReviewAuditStatus::AwaitingHuman;
+            audit.findings[0].severity = ReviewFindingSeverity::High;
+            audit.findings[0].triage_status = ReviewFindingTriageStatus::Dismissed;
+            audit.findings[0].human_decision = ReviewFindingHumanDecision::Pending;
+            audit.findings[0].duplicate_of_id = Some(99);
+            audit.findings[0].title = "Distinctive duplicate title".to_string();
+        }
+    }
+    let (buf, layout) = render_to_buffer_and_layout(&state, 20, 24);
+    let list_region = layout.findings.list.expect("list region");
+    let rows = list_region.rows_area;
+    let first_row: String = (rows.x..rows.x + rows.width)
+        .map(|x| buf.cell((x, rows.y)).expect("cell").symbol())
+        .collect();
+    assert!(
+        first_row.contains("Dis"),
+        "expected visible title prefix instead of full [DUP] takeover: '{first_row}'"
+    );
+    assert!(
+        !first_row.contains("[DUP]"),
+        "expected [DUP] omitted when row is too narrow: '{first_row}'"
+    );
+}
+
+#[test]
+fn overview_long_word_wrap_reveals_final_line_at_100_percent() {
+    let mut state = sample_detail_with_graph(false);
+    let w1 = "a".repeat(40);
+    let w2 = "b".repeat(40);
+    let w3 = "c".repeat(40);
+    let mut paragraphs: Vec<String> = (0..12).map(|_| format!("{w1} {w2} {w3}")).collect();
+    paragraphs.push("FINAL_VISIBLE_MARKER".to_string());
+    if let Some(detail_state) = state.detail.as_mut() {
+        detail_state.select_tab(DetailTab::Overview);
+        detail_state.overview_scroll = usize::MAX;
+        if let Some(detail) = detail_state.detail.as_mut() {
+            detail.revision.summary_md = paragraphs.join("\n\n");
+        }
+    }
+    let text = buffer_text(&render_to_buffer(&state, 80, 24));
+    assert!(
+        text.contains("[100%]"),
+        "expected [100%] indicator:\n{text}"
+    );
+    assert!(
+        text.contains("FINAL_VISIBLE_MARKER"),
+        "expected final wrapped line visible at 100%:\n{text}"
+    );
+}
+
+#[test]
+fn confirm_send_modal_keeps_warning_and_controls_visible_at_80x12() {
+    let mut state = sample_detail_with_graph(false);
+    state.modal = Some(ModalState::ConfirmSendConfirmed(Box::new(
+        ConfirmSendConfirmedModal {
+            review_id: "rev_1".to_string(),
+            audit_id: "aud_1".to_string(),
+            finding_ids: vec![1],
+            pending_count: 2,
+        },
+    )));
+    let text = buffer_text(&render_to_buffer(&state, 80, 12));
+    assert!(
+        text.contains("Note: 2 untriaged finding(s) will be skipped."),
+        "pending warning hidden at 80x12:\n{text}"
+    );
+    assert!(
+        text.contains("[y / Enter: Send]"),
+        "confirmation controls hidden at 80x12:\n{text}"
+    );
+}
+
+#[test]
+fn confirm_send_modal_compacts_blank_lines_at_44x7() {
+    let mut state = sample_detail_with_graph(false);
+    state.modal = Some(ModalState::ConfirmSendConfirmed(Box::new(
+        ConfirmSendConfirmedModal {
+            review_id: "rev_1".to_string(),
+            audit_id: "aud_1".to_string(),
+            finding_ids: vec![1],
+            pending_count: 2,
+        },
+    )));
+    let text = buffer_text(&render_to_buffer(&state, 44, 7));
+    assert!(
+        text.contains("Send 1 confirmed finding(s) to the agent?"),
+        "prompt hidden at 44x7:\n{text}"
+    );
+    assert!(
+        text.contains("Note: 2 untriaged finding(s) will be") && text.contains("skipped."),
+        "pending warning hidden at 44x7:\n{text}"
+    );
+    assert!(
+        text.contains("[y / Enter: Send]"),
+        "confirmation controls hidden at 44x7:\n{text}"
+    );
 }

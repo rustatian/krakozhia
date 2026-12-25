@@ -1,22 +1,21 @@
 use std::time::Instant;
 
 use ktui::api::{
-    GetReviewParams, ReviewFindingHumanDecision, ReviewStatus, ReviewStreamItem,
-    StartReviewAuditParams, StreamEvent, StreamSubscription, SubmitFixPlanParams, WorkspaceDelta,
-    WorkspaceDeltaChange,
+    GetReviewParams, ReviewStatus, ReviewStreamItem, StreamEvent, StreamSubscription,
+    SubmitFixPlanParams, WorkspaceDelta, WorkspaceDeltaChange,
 };
-use ktui::rex::{format_osc_7501, open_external_url};
+use ktui::rex::format_osc_7501;
 use ktui::state::{
-    AppState, DetailState, DetailTab, FocusPane, ModalState, PromptsPane, Route, ToastLevel,
-    is_actionable_finding, is_positive_timestamp,
+    AppState, DetailState, DetailTab, FocusPane, Route, SendConfirmedBlock, ToastLevel,
+    is_positive_timestamp, send_confirmed_block_reason, sorted_confirmed_finding_ids,
 };
 use ktui::ui::theme::sanitize_terminal_text;
 
 use super::terminal::{current_unix_secs, emit_raw_sequences, emit_route_resume_record};
-use super::{
-    ActionResult, DEFAULT_LIST_LIMIT, ExternalUrlKind, RuntimeContext, RuntimeEffect,
-    TOAST_DURATION,
-};
+use super::{ActionResult, DEFAULT_LIST_LIMIT, RuntimeContext, RuntimeEffect, TOAST_DURATION};
+
+const FINDINGS_CHANGED_MSG: &str =
+    "Findings changed while dialog was open. Review and press S again.";
 
 pub(in crate::runtime) struct ReviewStreamHandle {
     pub(super) review_id: String,
@@ -56,24 +55,18 @@ pub(super) fn start_review_stream(ctx: &mut RuntimeContext, review_id: String) {
     ctx.review_stream = Some(ReviewStreamHandle { review_id, sub });
 }
 
-pub(super) fn spawn_get_review(ctx: &mut RuntimeContext, review_id: String, revision: i32) {
+pub(super) fn spawn_get_review(ctx: &mut RuntimeContext, review_id: String) {
     ctx.review_fetch_seq = ctx.review_fetch_seq.wrapping_add(1);
     let seq = ctx.review_fetch_seq;
     let client = ctx.client.clone();
     let tx = ctx.action_tx.clone();
     tokio::spawn(async move {
         let result = client
-            .get_review(GetReviewParams::metadata(review_id, revision))
+            .get_review(GetReviewParams::metadata(review_id, 0))
             .await
             .map(Box::new)
             .map_err(|e| e.to_string());
-        let _ = tx
-            .send(ActionResult::LoadedReview {
-                seq,
-                revision,
-                result,
-            })
-            .await;
+        let _ = tx.send(ActionResult::LoadedReview { seq, result }).await;
     });
 }
 
@@ -149,6 +142,7 @@ pub(super) fn apply_workspace_delta_and_react(
         return;
     };
     if should_auto_switch {
+        state.inbox.select_review_by_id(&notice.id);
         state.route = Route::Detail {
             review_id: notice.id.clone(),
         };
@@ -156,7 +150,7 @@ pub(super) fn apply_workspace_delta_and_react(
         state.modal = None;
         state.focus = FocusPane::Main;
         start_review_stream(ctx, notice.id.clone());
-        spawn_get_review(ctx, notice.id, 0);
+        spawn_get_review(ctx, notice.id);
         push_timed_toast(
             state,
             ctx,
@@ -192,7 +186,7 @@ pub(super) fn dispatch_effects(
             RuntimeEffect::Quit => should_quit = true,
             RuntimeEffect::OpenDetail { review_id } => {
                 start_review_stream(ctx, review_id.clone());
-                spawn_get_review(ctx, review_id, 0);
+                spawn_get_review(ctx, review_id);
             }
             RuntimeEffect::BackToInbox => {
                 ctx.review_stream = None;
@@ -212,12 +206,6 @@ pub(super) fn dispatch_effects(
                         .send(ActionResult::ListedReviews { filter, result })
                         .await;
                 });
-            }
-            RuntimeEffect::FetchReview {
-                review_id,
-                revision,
-            } => {
-                spawn_get_review(ctx, review_id, revision);
             }
             RuntimeEffect::ApproveReview {
                 review_id,
@@ -245,33 +233,6 @@ pub(super) fn dispatch_effects(
                         .await;
                 });
             }
-            RuntimeEffect::StartAudit {
-                review_id,
-                revision,
-                mode,
-                base_revision,
-            } => {
-                let client = ctx.client.clone();
-                let tx = ctx.action_tx.clone();
-                tokio::spawn(async move {
-                    let result = client
-                        .start_review_audit(StartReviewAuditParams {
-                            review_id,
-                            revision,
-                            mode,
-                            base_revision,
-                            reviewers: Vec::new(),
-                        })
-                        .await
-                        .map_err(|e| e.to_string());
-                    let _ = tx
-                        .send(ActionResult::UpdatedAudit {
-                            message: "Audit started.",
-                            result,
-                        })
-                        .await;
-                });
-            }
             RuntimeEffect::CancelAudit { audit_id } => {
                 let client = ctx.client.clone();
                 let tx = ctx.action_tx.clone();
@@ -288,132 +249,42 @@ pub(super) fn dispatch_effects(
                         .await;
                 });
             }
-            RuntimeEffect::RetryAuditRun {
+            RuntimeEffect::SendConfirmed {
+                review_id,
                 audit_id,
-                node_key,
-                reviewer,
+                mut finding_ids,
             } => {
-                let client = ctx.client.clone();
-                let tx = ctx.action_tx.clone();
-                tokio::spawn(async move {
-                    let result = client
-                        .retry_review_audit_run(&audit_id, &node_key, &reviewer)
-                        .await
-                        .map_err(|e| e.to_string());
-                    let _ = tx
-                        .send(ActionResult::UpdatedAudit {
-                            message: "Retry requested.",
-                            result,
-                        })
-                        .await;
-                });
-            }
-            RuntimeEffect::FetchPrompts { audit_id } => {
-                let client = ctx.client.clone();
-                let tx = ctx.action_tx.clone();
-                tokio::spawn(async move {
-                    let result = client
-                        .get_review_audit_prompts(&audit_id)
-                        .await
-                        .map_err(|e| e.to_string());
-                    let _ = tx.send(ActionResult::LoadedPrompts { result }).await;
-                });
-            }
-            RuntimeEffect::OpenExternalUrl { url, kind } => {
-                let target = match kind {
-                    ExternalUrlKind::Temporal => url.or_else(|| ctx.temporal_ui_fallback.clone()),
-                    ExternalUrlKind::Review => url,
+                finding_ids.sort_unstable();
+                let Some((detail, audit)) = state
+                    .detail
+                    .as_ref()
+                    .and_then(|d| d.detail.as_ref())
+                    .and_then(|d| d.latest_audit.as_ref().map(|a| (d, a)))
+                    .filter(|(d, a)| {
+                        d.review.id == review_id
+                            && a.audit.id == audit_id
+                            && a.audit.review_id == review_id
+                    })
+                else {
+                    push_timed_toast(state, ctx, ToastLevel::Warning, FINDINGS_CHANGED_MSG);
+                    continue;
                 };
-                match target {
-                    Some(resolved) => {
-                        if let Err(err) = open_external_url(&resolved) {
-                            push_timed_toast(
-                                state,
-                                ctx,
-                                ToastLevel::Error,
-                                format!("Open URL failed: {err}"),
-                            );
-                        } else {
-                            let message = match kind {
-                                ExternalUrlKind::Temporal => "Opened Temporal UI.",
-                                ExternalUrlKind::Review => "Opened review link.",
-                            };
-                            push_timed_toast(state, ctx, ToastLevel::Info, message);
-                        }
-                    }
-                    None => {
-                        let message = match kind {
-                            ExternalUrlKind::Temporal => "No Temporal UI URL available.",
-                            ExternalUrlKind::Review => "No review link available.",
-                        };
-                        push_timed_toast(state, ctx, ToastLevel::Warning, message);
-                    }
+                let live_confirmed_ids = sorted_confirmed_finding_ids(&audit.findings);
+                if let Some(block) = send_confirmed_block_reason(
+                    detail.review.status,
+                    audit.audit.status,
+                    live_confirmed_ids.len(),
+                    detail.agent_online,
+                ) {
+                    let (SendConfirmedBlock::Info(message) | SendConfirmedBlock::Warning(message)) =
+                        block;
+                    push_timed_toast(state, ctx, ToastLevel::Warning, message);
+                    continue;
                 }
-            }
-            RuntimeEffect::SetFindingDecision {
-                finding_id,
-                decision,
-            } => {
-                let client = ctx.client.clone();
-                let tx = ctx.action_tx.clone();
-                tokio::spawn(async move {
-                    let result = client
-                        .set_review_finding_decision(finding_id, decision)
-                        .await
-                        .map_err(|e| e.to_string());
-                    let _ = tx
-                        .send(ActionResult::UpdatedAudit {
-                            message: "Finding decision updated.",
-                            result,
-                        })
-                        .await;
-                });
-            }
-            RuntimeEffect::StageConfirmed {
-                review_id,
-                audit_id,
-            } => {
-                let client = ctx.client.clone();
-                let tx = ctx.action_tx.clone();
-                tokio::spawn(async move {
-                    let result = client
-                        .stage_confirmed_findings(&review_id, &audit_id)
-                        .await
-                        .map_err(|e| e.to_string());
-                    let _ = tx
-                        .send(ActionResult::UpdatedAudit {
-                            message: "Staged confirmed findings.",
-                            result,
-                        })
-                        .await;
-                });
-            }
-            RuntimeEffect::SubmitFixPlan {
-                review_id,
-                audit_id,
-                use_queued,
-            } => {
-                let approved_finding_ids = if use_queued {
-                    state
-                        .detail
-                        .as_ref()
-                        .and_then(|d| d.detail.as_ref())
-                        .and_then(|d| d.latest_audit.as_ref())
-                        .map(|audit| {
-                            audit
-                                .findings
-                                .iter()
-                                .filter(|f| {
-                                    is_actionable_finding(f)
-                                        && f.human_decision == ReviewFindingHumanDecision::Approved
-                                })
-                                .map(|f| f.id)
-                                .collect()
-                        })
-                        .unwrap_or_default()
-                } else {
-                    Vec::new()
-                };
+                if live_confirmed_ids != finding_ids {
+                    push_timed_toast(state, ctx, ToastLevel::Warning, FINDINGS_CHANGED_MSG);
+                    continue;
+                }
                 let client = ctx.client.clone();
                 let tx = ctx.action_tx.clone();
                 tokio::spawn(async move {
@@ -421,14 +292,14 @@ pub(super) fn dispatch_effects(
                         .submit_review_fix_plan(SubmitFixPlanParams {
                             review_id,
                             audit_id,
-                            approved_finding_ids,
-                            use_queued,
+                            approved_finding_ids: live_confirmed_ids,
+                            use_queued: false,
                         })
                         .await
                         .map_err(|e| e.to_string());
                     let _ = tx
                         .send(ActionResult::UpdatedAudit {
-                            message: "Fix plan submitted.",
+                            message: "Confirmed findings sent.",
                             result,
                         })
                         .await;
@@ -455,11 +326,7 @@ pub(super) fn apply_action_result(
                 Err(err) => push_timed_toast(state, ctx, ToastLevel::Error, err),
             }
         }
-        ActionResult::LoadedReview {
-            seq,
-            revision,
-            result,
-        } => {
+        ActionResult::LoadedReview { seq, result } => {
             if seq != ctx.review_fetch_seq {
                 return;
             }
@@ -470,12 +337,6 @@ pub(super) fn apply_action_result(
                         Route::Detail { review_id } if review_id == &detail.review.id
                     );
                     if !matches_route {
-                        return;
-                    }
-                    let matches_request = state.detail.as_ref().is_none_or(|d| {
-                        (revision == 0 && d.follow_latest) || d.viewed_revision == revision
-                    });
-                    if !matches_request {
                         return;
                     }
                     state.apply_review_detail(*detail);
@@ -514,33 +375,6 @@ pub(super) fn apply_action_result(
             }
             Err(err) => push_timed_toast(state, ctx, ToastLevel::Error, err),
         },
-        ActionResult::LoadedPrompts { result } => {
-            if let Some(ModalState::Prompts { .. }) = state.modal {
-                state.modal = Some(match result {
-                    Ok(prompts) => ModalState::Prompts {
-                        loading: false,
-                        error: None,
-                        pane: PromptsPane::List,
-                        selected_index: 0,
-                        scroll: 0,
-                        prompts,
-                    },
-                    Err(err) => ModalState::Prompts {
-                        loading: false,
-                        error: Some(err),
-                        pane: PromptsPane::List,
-                        selected_index: 0,
-                        scroll: 0,
-                        prompts: Vec::new(),
-                    },
-                });
-            }
-        }
-        ActionResult::LoadedTemporalFallback { url } => {
-            if !url.is_empty() {
-                ctx.temporal_ui_fallback = Some(url);
-            }
-        }
     }
 }
 
@@ -584,7 +418,7 @@ mod tests {
         ReviewRevisionInfo, ReviewStreamItem, ReviewSummary, RevisionStatus, SnapshotOrigin,
         WorkspaceSnapshot,
     };
-    use ktui::state::{RevisionNotice, StreamEffect};
+    use ktui::state::{ModalState, StreamEffect};
     use tokio::sync::mpsc;
 
     use super::*;
@@ -601,7 +435,6 @@ mod tests {
             action_tx,
             review_stream: None,
             review_fetch_seq: 0,
-            temporal_ui_fallback: None,
             toast_expires_at: None,
             last_toast_seq: 0,
             last_rex_status: None,
@@ -780,7 +613,6 @@ mod tests {
         apply_action_result(
             ActionResult::LoadedReview {
                 seq: 0,
-                revision: 1,
                 result: Ok(Box::new(make_detail("rev_stale", "Stale", 1, None))),
             },
             &mut state,
@@ -798,71 +630,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn loaded_review_accepts_latest_zero_when_following_and_rejects_when_pinned() {
-        let mut state = detail_state_on("rev_1", 2, DetailTab::Graph, None);
-        if let Some(d) = state.detail.as_mut() {
-            d.pending_revision_notice = Some(RevisionNotice {
-                revision: 3,
-                message: "ready".to_string(),
-            });
-        }
-        let mut ctx = test_ctx();
-
-        apply_action_result(
-            ActionResult::LoadedReview {
-                seq: 0,
-                revision: 0,
-                result: Ok(Box::new(make_detail("rev_1", "Rev 3", 3, None))),
-            },
-            &mut state,
-            &mut ctx,
-        );
-        let detail = state.detail.as_ref().expect("detail");
-        assert_eq!(detail.viewed_revision, 3);
-        assert!(detail.pending_revision_notice.is_none());
-
-        if let Some(d) = state.detail.as_mut() {
-            d.viewed_revision = 1;
-            d.follow_latest = false;
-        }
-        apply_action_result(
-            ActionResult::LoadedReview {
-                seq: 0,
-                revision: 0,
-                result: Ok(Box::new(make_detail("rev_1", "Rev 4", 4, None))),
-            },
-            &mut state,
-            &mut ctx,
-        );
-        assert_eq!(state.detail.as_ref().map(|d| d.viewed_revision), Some(1));
-    }
-
-    #[tokio::test]
-    async fn stale_loaded_review_revision_is_discarded() {
-        let mut state = detail_state_on("rev_1", 2, DetailTab::Graph, None);
-        let mut ctx = test_ctx();
-
-        apply_action_result(
-            ActionResult::LoadedReview {
-                seq: 0,
-                revision: 1,
-                result: Ok(Box::new(make_detail("rev_1", "Old revision", 1, None))),
-            },
-            &mut state,
-            &mut ctx,
-        );
-        assert_eq!(state.detail.as_ref().map(|d| d.viewed_revision), Some(2));
-        assert_eq!(
-            state
-                .detail
-                .as_ref()
-                .and_then(|d| d.detail.as_ref())
-                .map(|d| d.review.title.as_str()),
-            Some("Active")
-        );
-    }
-
-    #[tokio::test]
     async fn out_of_order_loaded_review_seq_mismatch_is_ignored_for_ok_and_err() {
         let mut state = detail_state_on("rev_1", 3, DetailTab::Graph, None);
         let mut ctx = test_ctx();
@@ -871,13 +638,11 @@ mod tests {
         apply_action_result(
             ActionResult::LoadedReview {
                 seq: 4,
-                revision: 0,
                 result: Ok(Box::new(make_detail("rev_1", "Stale r2", 2, None))),
             },
             &mut state,
             &mut ctx,
         );
-        assert_eq!(state.detail.as_ref().map(|d| d.viewed_revision), Some(3));
         assert_eq!(
             state
                 .detail
@@ -890,7 +655,6 @@ mod tests {
         apply_action_result(
             ActionResult::LoadedReview {
                 seq: 4,
-                revision: 0,
                 result: Err("stale network error".to_string()),
             },
             &mut state,
@@ -963,6 +727,13 @@ mod tests {
             Route::Detail {
                 review_id: "rev_new".to_string()
             }
+        );
+        assert_eq!(
+            graph_state
+                .inbox
+                .selected_review()
+                .map(|r| r.review.id.as_str()),
+            Some("rev_new")
         );
         assert_eq!(
             graph_state.detail.as_ref().map(|d| d.active_tab),
@@ -1222,6 +993,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn returning_to_inbox_selects_auto_switched_review_after_status_change() {
+        let mut ctx = test_ctx();
+        let mut state = detail_state_on("rev_a", 1, DetailTab::Graph, None);
+        state
+            .inbox
+            .set_status_filter(ktui::state::InboxStatusFilter::Open);
+        state.apply_workspace_snapshot(snapshot_with_review(10, "rev_a", 1_000));
+        state.inbox.reviews[0].review.updated_at = ts(2_000);
+
+        apply_workspace_delta_and_react(
+            upsert_delta(
+                11,
+                "rev_b",
+                "krakozhia",
+                "Draft B",
+                ReviewStatus::Draft,
+                1_010,
+            ),
+            &mut state,
+            &mut ctx,
+        );
+        assert_eq!(
+            state.route,
+            Route::Detail {
+                review_id: "rev_b".to_string()
+            }
+        );
+        assert_eq!(
+            state.inbox.selected_review().map(|r| r.review.id.as_str()),
+            Some("rev_a")
+        );
+
+        // Before returning to Inbox, rev_b transitions to Open and appears at index 1.
+        apply_workspace_delta_and_react(
+            upsert_delta(
+                12,
+                "rev_b",
+                "krakozhia",
+                "Open B",
+                ReviewStatus::Open,
+                1_010,
+            ),
+            &mut state,
+            &mut ctx,
+        );
+        let effects = super::super::keys::handle_key_event(
+            &mut state,
+            crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Esc,
+                crossterm::event::KeyModifiers::NONE,
+            ),
+        );
+        assert_eq!(state.route, Route::Inbox);
+        assert!(state.detail.is_none());
+        assert_eq!(effects, vec![RuntimeEffect::BackToInbox]);
+        assert_eq!(
+            state.inbox.selected_review().map(|r| r.review.id.as_str()),
+            Some("rev_b")
+        );
+    }
+
+    #[tokio::test]
     async fn sync_toast_expiry_arms_for_stream_and_key_toasts_and_clears_when_none() {
         let mut state = detail_state_on("rev_1", 2, DetailTab::Graph, None);
         let mut ctx = test_ctx();
@@ -1256,5 +1089,320 @@ mod tests {
         sync_toast_expiry(&state, &mut ctx);
         assert!(state.toast.is_some());
         assert!(ctx.toast_expires_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn send_confirmed_posts_only_confirmed_ids_with_use_queued_false_and_aborts_when_empty() {
+        use ktui::api::{
+            ReviewFinding, ReviewFindingCategory, ReviewFindingHumanDecision,
+            ReviewFindingLikelihood, ReviewFindingSeverity, ReviewFindingSide,
+            ReviewFindingTriageStatus,
+        };
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::TcpListener;
+
+        let make_finding =
+            |id: i64, triage_status, duplicate_of_id, fixed_in_revision| ReviewFinding {
+                id,
+                audit_id: "aud_1".to_string(),
+                review_id: "rev_1".to_string(),
+                revision: 1,
+                reviewer: "agy".to_string(),
+                node_key: "agy".to_string(),
+                found_by_nodes: Vec::new(),
+                anchor_verified: None,
+                duplicate_of_id,
+                severity: ReviewFindingSeverity::High,
+                likelihood: ReviewFindingLikelihood::High,
+                category: ReviewFindingCategory::Bug,
+                file_path: "src/lib.rs".to_string(),
+                side: ReviewFindingSide::After,
+                start_line: 1,
+                end_line: 1,
+                code_snippet: String::new(),
+                title: format!("f{id}"),
+                body_md: String::new(),
+                trigger_md: String::new(),
+                suggested_fix_md: String::new(),
+                references: Vec::new(),
+                triage_status,
+                main_agent_note: String::new(),
+                human_decision: ReviewFindingHumanDecision::Pending,
+                fixed_in_revision,
+                created_at: ts(1_000),
+                updated_at: ts(1_000),
+            };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let resp_body = serde_json::to_string(
+            &make_detail("rev_1", "Active", 1, Some(ReviewAuditStatus::FixesApproved))
+                .latest_audit
+                .expect("audit"),
+        )
+        .expect("json");
+        use std::time::Duration;
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+                .await
+                .expect("accept timeout")
+                .expect("accept");
+            let mut bytes = Vec::new();
+            let mut chunk = [0u8; 1024];
+            let header_end = loop {
+                let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut chunk))
+                    .await
+                    .expect("header read timeout")
+                    .expect("read");
+                assert!(n > 0, "unexpected EOF before headers");
+                bytes.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let headers = String::from_utf8_lossy(&bytes[..header_end]);
+            let content_len = headers
+                .lines()
+                .find_map(|line| {
+                    let (name, val) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| val.trim().parse::<usize>().expect("content-length"))
+                })
+                .unwrap_or(0);
+            while bytes.len() < header_end + content_len {
+                let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut chunk))
+                    .await
+                    .expect("body read timeout")
+                    .expect("read body");
+                assert!(n > 0, "unexpected EOF before full body");
+                bytes.extend_from_slice(&chunk[..n]);
+            }
+            let req = String::from_utf8_lossy(&bytes[..header_end + content_len]).to_string();
+            let raw = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                resp_body.len()
+            );
+            stream.write_all(raw.as_bytes()).await.expect("write");
+            let _ = stream.shutdown().await;
+            req
+        });
+
+        let client = ApiClient::connect(&format!("http://{addr}")).expect("client");
+        let (action_tx, mut rx) = mpsc::channel(4);
+        let mut ctx = RuntimeContext {
+            client,
+            action_tx,
+            review_stream: None,
+            review_fetch_seq: 0,
+            toast_expires_at: None,
+            last_toast_seq: 0,
+            last_rex_status: None,
+            last_route: None,
+            resume_token: None,
+        };
+        let mut state = detail_state_on(
+            "rev_1",
+            1,
+            DetailTab::Findings,
+            Some(ReviewAuditStatus::AwaitingHuman),
+        );
+        if let Some(audit) = state
+            .detail
+            .as_mut()
+            .and_then(|d| d.detail.as_mut())
+            .and_then(|d| d.latest_audit.as_mut())
+        {
+            audit.findings = vec![
+                make_finding(15, ReviewFindingTriageStatus::Confirmed, None, 0),
+                make_finding(11, ReviewFindingTriageStatus::Pending, None, 0),
+                make_finding(12, ReviewFindingTriageStatus::Dismissed, None, 0),
+                make_finding(13, ReviewFindingTriageStatus::Confirmed, Some(10), 0),
+                make_finding(14, ReviewFindingTriageStatus::Confirmed, None, 1),
+                make_finding(10, ReviewFindingTriageStatus::Confirmed, None, 0),
+            ];
+        }
+
+        let _ = dispatch_effects(
+            vec![RuntimeEffect::SendConfirmed {
+                review_id: "rev_1".to_string(),
+                audit_id: "aud_1".to_string(),
+                finding_ids: vec![15, 10],
+            }],
+            &mut state,
+            &mut ctx,
+        );
+        let raw_req = tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("server timeout")
+            .expect("server join");
+        assert!(
+            raw_req.starts_with("POST /api/v1/reviews/rev_1/fix-plan "),
+            "unexpected request line: {raw_req}"
+        );
+        let body = raw_req.split("\r\n\r\n").nth(1).expect("http body");
+        let payload: serde_json::Value = serde_json::from_str(body).expect("json body");
+        assert_eq!(payload["audit_id"], "aud_1");
+        assert_eq!(payload["use_queued"], false);
+        assert_eq!(payload["approved_finding_ids"], serde_json::json!([10, 15]));
+        let msg = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("recv timeout")
+            .expect("action result");
+        assert!(matches!(
+            msg,
+            ActionResult::UpdatedAudit {
+                message: "Confirmed findings sent.",
+                result: Ok(_)
+            }
+        ));
+
+        async fn assert_send_aborted(
+            client: &ApiClient,
+            state: &mut AppState,
+            effect: RuntimeEffect,
+            expected_msg: &str,
+        ) {
+            let (abort_tx, mut abort_rx) = mpsc::channel(4);
+            let mut abort_ctx = RuntimeContext {
+                client: client.clone(),
+                action_tx: abort_tx,
+                review_stream: None,
+                review_fetch_seq: 0,
+                toast_expires_at: None,
+                last_toast_seq: 0,
+                last_rex_status: None,
+                last_route: None,
+                resume_token: None,
+            };
+            let _ = dispatch_effects(vec![effect], state, &mut abort_ctx);
+            drop(abort_ctx);
+            assert_eq!(
+                state.toast.as_ref().map(|t| (t.level, t.message.as_str())),
+                Some((ToastLevel::Warning, expected_msg))
+            );
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), abort_rx.recv())
+                    .await
+                    .expect("abort channel close timeout")
+                    .is_none(),
+                "expected no RPC spawned on aborted SendConfirmed"
+            );
+        }
+
+        let mut drifted_state = detail_state_on(
+            "rev_1",
+            1,
+            DetailTab::Findings,
+            Some(ReviewAuditStatus::AwaitingHuman),
+        );
+        if let Some(audit) = drifted_state
+            .detail
+            .as_mut()
+            .and_then(|d| d.detail.as_mut())
+            .and_then(|d| d.latest_audit.as_mut())
+        {
+            audit.findings = vec![
+                make_finding(10, ReviewFindingTriageStatus::Confirmed, None, 0),
+                make_finding(11, ReviewFindingTriageStatus::Confirmed, None, 0),
+            ];
+        }
+        assert_send_aborted(
+            &ctx.client,
+            &mut drifted_state,
+            RuntimeEffect::SendConfirmed {
+                review_id: "rev_1".to_string(),
+                audit_id: "aud_1".to_string(),
+                finding_ids: vec![10],
+            },
+            FINDINGS_CHANGED_MSG,
+        )
+        .await;
+
+        let mut wrong_audit_state = detail_state_on(
+            "rev_1",
+            1,
+            DetailTab::Findings,
+            Some(ReviewAuditStatus::AwaitingHuman),
+        );
+        assert_send_aborted(
+            &ctx.client,
+            &mut wrong_audit_state,
+            RuntimeEffect::SendConfirmed {
+                review_id: "rev_1".to_string(),
+                audit_id: "aud_other".to_string(),
+                finding_ids: vec![10],
+            },
+            FINDINGS_CHANGED_MSG,
+        )
+        .await;
+
+        let mut wrong_review_state = detail_state_on(
+            "rev_1",
+            1,
+            DetailTab::Findings,
+            Some(ReviewAuditStatus::AwaitingHuman),
+        );
+        assert_send_aborted(
+            &ctx.client,
+            &mut wrong_review_state,
+            RuntimeEffect::SendConfirmed {
+                review_id: "rev_other".to_string(),
+                audit_id: "aud_1".to_string(),
+                finding_ids: vec![10],
+            },
+            FINDINGS_CHANGED_MSG,
+        )
+        .await;
+
+        let mut approved_state = detail_state_on(
+            "rev_1",
+            1,
+            DetailTab::Findings,
+            Some(ReviewAuditStatus::AwaitingHuman),
+        );
+        if let Some(detail) = approved_state
+            .detail
+            .as_mut()
+            .and_then(|d| d.detail.as_mut())
+        {
+            detail.review.status = ReviewStatus::Approved;
+            if let Some(audit) = detail.latest_audit.as_mut() {
+                audit.findings = vec![make_finding(
+                    10,
+                    ReviewFindingTriageStatus::Confirmed,
+                    None,
+                    0,
+                )];
+            }
+        }
+        assert_send_aborted(
+            &ctx.client,
+            &mut approved_state,
+            RuntimeEffect::SendConfirmed {
+                review_id: "rev_1".to_string(),
+                audit_id: "aud_1".to_string(),
+                finding_ids: vec![10],
+            },
+            "Cannot send findings for a closed review.",
+        )
+        .await;
+
+        let mut empty_state = detail_state_on(
+            "rev_1",
+            1,
+            DetailTab::Findings,
+            Some(ReviewAuditStatus::AwaitingHuman),
+        );
+        assert_send_aborted(
+            &ctx.client,
+            &mut empty_state,
+            RuntimeEffect::SendConfirmed {
+                review_id: "rev_1".to_string(),
+                audit_id: "aud_1".to_string(),
+                finding_ids: vec![],
+            },
+            "No confirmed findings to send.",
+        )
+        .await;
     }
 }
