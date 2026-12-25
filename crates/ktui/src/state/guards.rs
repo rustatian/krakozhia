@@ -616,7 +616,6 @@ mod tests {
                     head_sha: String::new(),
                     summary_md: String::new(),
                     step_summary_md: String::new(),
-                    tests: Vec::new(),
                     snapshot_origin: SnapshotOrigin::Commit,
                     status: rev_status,
                     source_agent: String::new(),

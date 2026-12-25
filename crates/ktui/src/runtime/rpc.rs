@@ -1,6 +1,7 @@
 use std::time::Instant;
 
 use krakozhia_protocol::temporal::{CancelAuditInput, SubmitFixPlanInput, UpdateReviewStatusInput};
+use krakozhia_protocol::temporal_client::ReviewListScope;
 use ktui::rex::format_osc_7501;
 use ktui::state::{
     AppState, DetailState, DetailTab, FocusPane, Route, SendConfirmedBlock, ToastLevel,
@@ -36,6 +37,8 @@ pub(super) fn push_timed_toast(
     sync_toast_expiry(state, ctx);
 }
 
+const INBOX_LIST_SCOPE: ReviewListScope = ReviewListScope::RunningAndCompleted;
+
 pub(super) fn spawn_list_reviews(ctx: &mut RuntimeContext, limit: usize) {
     ctx.inbox_poll_seq = ctx.inbox_poll_seq.wrapping_add(1);
     ctx.inbox_poll_in_flight = true;
@@ -43,7 +46,10 @@ pub(super) fn spawn_list_reviews(ctx: &mut RuntimeContext, limit: usize) {
     let client = ctx.client.clone();
     let tx = ctx.action_tx.clone();
     tokio::spawn(async move {
-        let result = client.list_reviews(limit).await.map_err(|e| e.to_string());
+        let result = client
+            .list_reviews_with_scope(limit, INBOX_LIST_SCOPE)
+            .await
+            .map_err(|e| e.to_string());
         let _ = tx.send(ActionResult::PolledInbox { seq, result }).await;
     });
 }
@@ -365,5 +371,18 @@ pub(super) fn sync_rex_reports(state: &AppState, ctx: &mut RuntimeContext) {
             current_unix_secs(),
         );
         ctx.last_route = Some(state.route.clone());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inbox_list_scope_includes_completed_reviews_for_approved_and_archived_tabs() {
+        assert_eq!(INBOX_LIST_SCOPE, ReviewListScope::RunningAndCompleted);
+        let query = INBOX_LIST_SCOPE.visibility_query();
+        assert!(query.contains("Running"));
+        assert!(query.contains("Completed"));
     }
 }

@@ -10,7 +10,7 @@ use krakozhia_protocol::finding::{
 };
 use krakozhia_protocol::review::{
     Review, ReviewDetail, ReviewRevision, ReviewRevisionInfo, ReviewStatus, ReviewSummary,
-    ReviewTestEntry, RevisionStatus, SnapshotOrigin,
+    RevisionStatus, SnapshotOrigin,
 };
 use ktui::state::{
     AppState, ConfirmSendConfirmedModal, DetailState, DetailTab, FindingsPane, InboxActivityItem,
@@ -51,7 +51,6 @@ fn make_revision(review_id: &str, revision: i32, status: RevisionStatus) -> Revi
         head_sha: "bbbb2222".to_string(),
         summary_md: String::new(),
         step_summary_md: String::new(),
-        tests: Vec::new(),
         snapshot_origin: SnapshotOrigin::Commit,
         status,
         source_agent: String::new(),
@@ -284,12 +283,6 @@ fn sample_detail_with_graph(include_self_loop: bool) -> AppState {
     let mut revision = make_revision("rev_1", 2, RevisionStatus::Ready);
     revision.summary_md = "Implements safe token checks across handlers.".to_string();
     revision.step_summary_md = "Added unit tests and fixed edge case.".to_string();
-    revision.tests = vec![ReviewTestEntry {
-        command: "cargo test".to_string(),
-        scope: "ktui".to_string(),
-        passed: true,
-        summary: "24 passed".to_string(),
-    }];
 
     let mut audit = make_audit("aud_1", "rev_1", 2, ReviewAuditStatus::Reviewing, edges);
     audit.triage_summary_md = "One critical issue confirmed; one duplicate hidden.".to_string();

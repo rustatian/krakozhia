@@ -18,16 +18,19 @@ use krakozhia_protocol::temporal::AuditManifestGate;
 const TINY_DIFF_MAX_NON_DOC_FILES: usize = 2;
 const TINY_DIFF_MAX_CHANGED_LINES: usize = 60;
 
+mod cat_file;
 mod files;
 mod parse;
 mod refs;
+mod working_tree;
 
 use self::files::{
     BatchBudget, check_snapshot_secrets, collect_before_files, collect_commit_repo_files,
-    collect_diff_patch, collect_working_tree_repo_files,
+    collect_diff_patch,
 };
 use self::parse::{parse_git_null_list, parse_git_numstat, parse_git_raw};
 use self::refs::{resolve_git_review_refs, resolve_workspace, run_git_bytes, run_git_trimmed};
+use self::working_tree::collect_working_tree_repo_files;
 
 /// Options controlling local git snapshot collection.
 #[derive(Debug, Clone, Default)]

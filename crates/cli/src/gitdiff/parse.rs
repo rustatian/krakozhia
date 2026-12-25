@@ -8,6 +8,7 @@ use krakozhia_protocol::review::FileChangeType;
 pub(super) struct GitDiffEntry {
     pub(super) path: String,
     pub(super) old_path: String,
+    pub(super) old_mode: String,
     pub(super) change_type: FileChangeType,
     pub(super) before_sha: String,
 }
@@ -46,6 +47,7 @@ pub(super) fn parse_git_raw(raw: &[u8]) -> Result<Vec<GitDiffEntry>> {
         if fields.len() != 5 || fields[4].is_empty() {
             bail!("invalid git diff --raw metadata token {meta:?}");
         }
+        let old_mode = fields[0].to_string();
         let before_sha = normalize_git_blob_sha(fields[2]);
         let status = fields[4];
 
@@ -60,6 +62,7 @@ pub(super) fn parse_git_raw(raw: &[u8]) -> Result<Vec<GitDiffEntry>> {
                 entries.push(GitDiffEntry {
                     path: new_path,
                     old_path,
+                    old_mode,
                     change_type: if status.starts_with('C') {
                         FileChangeType::Added
                     } else {
@@ -75,6 +78,7 @@ pub(super) fn parse_git_raw(raw: &[u8]) -> Result<Vec<GitDiffEntry>> {
                 entries.push(GitDiffEntry {
                     path: tokens[idx].clone(),
                     old_path: String::new(),
+                    old_mode,
                     change_type: FileChangeType::Added,
                     before_sha,
                 });
@@ -87,6 +91,7 @@ pub(super) fn parse_git_raw(raw: &[u8]) -> Result<Vec<GitDiffEntry>> {
                 entries.push(GitDiffEntry {
                     path: tokens[idx].clone(),
                     old_path: String::new(),
+                    old_mode,
                     change_type: FileChangeType::Deleted,
                     before_sha,
                 });
@@ -99,6 +104,7 @@ pub(super) fn parse_git_raw(raw: &[u8]) -> Result<Vec<GitDiffEntry>> {
                 entries.push(GitDiffEntry {
                     path: tokens[idx].clone(),
                     old_path: String::new(),
+                    old_mode,
                     change_type: FileChangeType::Modified,
                     before_sha,
                 });
