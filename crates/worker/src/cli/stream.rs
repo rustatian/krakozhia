@@ -109,30 +109,12 @@ struct AgyStreamEvent {
     event: String,
     #[serde(default)]
     step_type: String,
-    #[serde(default)]
-    status: String,
-    #[serde(default)]
-    is_error: bool,
-    #[serde(default)]
-    error: Option<serde_json::Value>,
-    #[serde(default)]
-    conversation_id: String,
-    #[serde(rename = "conversationId", default)]
-    camel_conv_id: String,
-    #[serde(default)]
-    session_id: String,
+    #[serde(flatten)]
+    common: AgyResultObject,
     #[serde(default)]
     result: Option<serde_json::Value>,
     #[serde(default)]
-    structured_output: Option<serde_json::Value>,
-    #[serde(default)]
-    response: String,
-    #[serde(default)]
-    text: String,
-    #[serde(default)]
     content: String,
-    #[serde(default)]
-    message: Option<serde_json::Value>,
     #[serde(default)]
     tool_name: String,
     #[serde(default)]
@@ -159,9 +141,9 @@ impl AgyStreamParser {
         }
         let parsed_res = parse_agy_result(ev.result.as_ref());
         let sid = first_non_empty(&[
-            ev.conversation_id.trim(),
-            ev.camel_conv_id.trim(),
-            ev.session_id.trim(),
+            ev.common.conversation_id.trim(),
+            ev.common.camel_conv_id.trim(),
+            ev.common.session_id.trim(),
             parsed_res.session_id.as_str(),
         ]);
         if !sid.is_empty() {
@@ -169,21 +151,21 @@ impl AgyStreamParser {
         }
 
         if !matches!(kind, "step_update" | "tool_use" | "tool_call") {
-            let ev_err = extract_error_value(ev.error.as_ref());
+            let ev_err = extract_error_value(ev.common.error.as_ref());
             if !parsed_res.stream_error.is_empty()
-                || ev.is_error
+                || ev.common.is_error
                 || !ev_err.is_empty()
-                || is_error_status(&ev.status)
+                || is_error_status(&ev.common.status)
                 || kind == "error"
             {
-                let msg = extract_error_value(ev.message.as_ref());
+                let msg = extract_error_value(ev.common.message.as_ref());
                 self.stream_error = first_non_empty(&[
                     &parsed_res.stream_error,
                     &ev_err,
                     &msg,
                     &parsed_res.final_text,
-                    ev.response.trim(),
-                    ev.text.trim(),
+                    ev.common.response.trim(),
+                    ev.common.text.trim(),
                     ev.content.trim(),
                     "agy stream reported error",
                 ])
@@ -220,13 +202,21 @@ impl AgyStreamParser {
             on_progress(&self.session_id, &label);
         }
 
-        if let Some(so) = ev.structured_output.as_ref().filter(|v| v.is_object()) {
+        if let Some(so) = ev
+            .common
+            .structured_output
+            .as_ref()
+            .filter(|v| v.is_object())
+        {
             self.last_text = so.to_string();
         } else if !parsed_res.final_text.is_empty() {
             self.last_text = parsed_res.final_text;
         } else {
-            let fallback =
-                first_non_empty(&[ev.response.trim(), ev.text.trim(), ev.content.trim()]);
+            let fallback = first_non_empty(&[
+                ev.common.response.trim(),
+                ev.common.text.trim(),
+                ev.content.trim(),
+            ]);
             if !fallback.is_empty() {
                 self.last_text = fallback.to_string();
             }

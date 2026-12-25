@@ -1807,7 +1807,7 @@ dependencies = [
  "hex",
  "krakozhia-artifacts",
  "krakozhia-protocol",
- "krakozhia-review-graph",
+ "libc",
  "serde",
  "serde_json",
  "sha2 0.11.3",
@@ -1824,6 +1824,7 @@ dependencies = [
  "futures-util",
  "hex",
  "krakozhia-protocol",
+ "libc",
  "object_store",
  "serde",
  "serde_json",
@@ -1840,7 +1841,6 @@ dependencies = [
 name = "krakozhia-protocol"
 version = "0.1.0"
 dependencies = [
- "base64 0.23.1",
  "chrono",
  "futures",
  "hex",
@@ -1849,21 +1849,10 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.3",
- "tempfile",
  "temporalio-client",
  "temporalio-common",
  "thiserror 2.0.24",
-]
-
-[[package]]
-name = "krakozhia-review-graph"
-version = "0.1.0"
-dependencies = [
- "krakozhia-protocol",
- "schemars",
- "serde",
- "serde_json",
- "tempfile",
+ "tracing",
 ]
 
 [[package]]
@@ -1904,15 +1893,14 @@ name = "krakozhia-worker"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "bytes",
  "chrono",
  "clap",
  "futures",
  "krakozhia-artifacts",
  "krakozhia-protocol",
- "krakozhia-review-graph",
  "libc",
  "regex",
+ "schemars",
  "serde",
  "serde_json",
  "tempfile",
@@ -1940,12 +1928,8 @@ dependencies = [
  "krakozhia-protocol",
  "pulldown-cmark",
  "ratatui",
- "serde",
- "serde_json",
  "sha2 0.11.3",
- "tempfile",
  "tokio",
- "tracing",
  "tracing-subscriber",
  "two-face",
  "unicode-segmentation",

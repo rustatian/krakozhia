@@ -2,12 +2,12 @@
 
 use krakozhia_protocol::audit::ReviewStep;
 use krakozhia_protocol::temporal::{CodexReviewInput, StepOutcome};
-use krakozhia_review_graph::{build_audit_prompt, review_audit_output_schema_json};
 use temporalio_sdk::activities::ActivityError;
 
 use super::WorkerState;
 use crate::config::ReviewerKind;
 use crate::progress::ActivityRuntime;
+use crate::review::{build_audit_prompt, review_audit_output_schema_json};
 use crate::runner::{JobSetup, finish_step_execution, prepare_cli_job, run_codex_cli_job};
 
 const DEFAULT_CODEX_MAX_ATTEMPTS: u32 = 3;

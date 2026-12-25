@@ -3,16 +3,16 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
-use krakozhia_protocol::audit::{ReviewAuditDetailResponse, SpecialistLens};
-use krakozhia_protocol::finding::{ReviewFinding, ReviewFindingTriageStatus};
+use krakozhia_protocol::audit::SpecialistLens;
 use krakozhia_protocol::skill::SkillsBundleEntry;
 use krakozhia_protocol::temporal::AuditManifestGate;
 
-use crate::bundles::MAX_FILES_PER_BUNDLE;
-use crate::lenses::{
+use super::lenses::{
     AUDIT_REVIEW_RULES, MAX_ACTIVE_SPECIALIST_LENSES, PLANNER_RULES, SPECIALIST_LENS_CATALOG,
     SPECIALIST_REVIEW_RULES, SYNTHESIZER_RULES, spec_for_lens,
 };
+
+const MAX_PLANNER_PATHS_LISTED: usize = 80;
 
 /// Shared metadata rendered into reviewer, specialist, planner, and synthesizer prompts.
 #[derive(Debug, Clone, Default)]
@@ -41,10 +41,6 @@ pub struct AuditPromptInput {
     pub review_json_path: String,
     /// Optional base revision snapshot directory path.
     pub base_snapshot_dir: String,
-    /// Optional bundle count label.
-    pub bundle_count_label: String,
-    /// Optional `BUNDLES.md` path.
-    pub bundles_md_path: String,
     /// Optional `DESIGN_DOC.md` path.
     pub design_doc_path: String,
     /// Optional `PRIOR_TRIAGE.md` path.
@@ -86,7 +82,6 @@ pub fn build_specialist_audit_prompt(
     input: &AuditPromptInput,
     lens: SpecialistLens,
     focus_md: &str,
-    target_bundles: &[String],
     assigned_skills: &[String],
 ) -> String {
     let spec = spec_for_lens(lens);
@@ -118,11 +113,8 @@ pub fn build_specialist_audit_prompt(
         "\n## Specialist Lens Scope ({label})\n\n{}\n",
         spec.focus_rules
     );
-    if !target_bundles.is_empty() {
-        let _ = writeln!(out, "\nTarget Bundles: {}", target_bundles.join(", "));
-    }
     if !assigned_skills.is_empty() {
-        let _ = writeln!(out, "Assigned Skills: {}", assigned_skills.join(", "));
+        let _ = writeln!(out, "\nAssigned Skills: {}", assigned_skills.join(", "));
     }
     let clean_focus = focus_md.trim();
     if !clean_focus.is_empty() {
@@ -142,27 +134,25 @@ pub fn build_planner_prompt(
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "Plan the specialist Review Graph for krakozhia review {:?} ({}), Revision {}.\n",
+        "Plan the specialist review steps for krakozhia review {:?} ({}), Revision {}.\n",
         input.review_id, input.title, input.revision
     );
     write_audit_metadata(&mut out, input, &[]);
     let _ = writeln!(
         out,
-        "\n## Stage 0 Gate Summary\n\n- Non-doc changed files: {}\n- Changed lines: {}\n- Docs/config-only: {}\n- Max active lenses: {MAX_ACTIVE_SPECIALIST_LENSES}",
+        "\n## Diff Summary\n\n- Non-doc changed files: {}\n- Changed lines: {}\n- Docs/config-only: {}\n- Max active lenses: {MAX_ACTIVE_SPECIALIST_LENSES}",
         gate.non_doc_files, gate.changed_lines, gate.docs_only
     );
-    if !gate.bundles.is_empty() {
-        out.push_str("\n## Deterministic Bundles\n\n");
-        for bundle in &gate.bundles {
+    if !gate.touched_paths.is_empty() {
+        out.push_str("\n## Changed Files\n\n");
+        for path in gate.touched_paths.iter().take(MAX_PLANNER_PATHS_LISTED) {
+            let _ = writeln!(out, "- `{path}`");
+        }
+        if gate.touched_paths.len() > MAX_PLANNER_PATHS_LISTED {
+            let remaining = gate.touched_paths.len() - MAX_PLANNER_PATHS_LISTED;
             let _ = writeln!(
                 out,
-                "- {} ({}): {} file(s), +{} -{} ({})",
-                bundle.id,
-                bundle.name,
-                bundle.files.len(),
-                bundle.added_lines,
-                bundle.deleted_lines,
-                bundle.files.join(", ")
+                "- ... and {remaining} more file(s) listed in `../meta.json`"
             );
         }
     }
@@ -220,53 +210,6 @@ pub fn build_synthesizer_prompt(
     out
 }
 
-/// Renders prior revision triage decisions as `PRIOR_TRIAGE.md` for delta audits.
-pub fn render_prior_triage_md(prior: &ReviewAuditDetailResponse) -> String {
-    let mut out = String::new();
-    let _ = writeln!(
-        out,
-        "# Prior Revision {} Audit Triage ({})\n",
-        prior.audit.revision, prior.audit.id
-    );
-    let _ = writeln!(out, "- Audit status: `{}`", prior.audit.status.as_str());
-    let summary = prior.audit.triage_summary_md.trim();
-    if !summary.is_empty() {
-        let _ = writeln!(out, "- Triage summary: {summary}");
-    }
-
-    let mut confirmed = Vec::new();
-    let mut dismissed = Vec::new();
-    let mut other = Vec::new();
-    for finding in &prior.findings {
-        match finding.triage_status {
-            ReviewFindingTriageStatus::Confirmed => confirmed.push(finding),
-            ReviewFindingTriageStatus::Dismissed => dismissed.push(finding),
-            ReviewFindingTriageStatus::Pending => other.push(finding),
-        }
-    }
-
-    write_triage_section(
-        &mut out,
-        "Confirmed Prior Findings",
-        "Verify whether these findings were fixed completely in the new revision without regressions.",
-        &confirmed,
-    );
-    write_triage_section(
-        &mut out,
-        "Dismissed Prior Findings",
-        "Do not re-raise these dismissed verdicts or policy decisions unless new code in this delta directly contradicts the dismissal.",
-        &dismissed,
-    );
-    write_triage_section(
-        &mut out,
-        "Other Prior Findings",
-        "Context from prior revision findings that were pending.",
-        &other,
-    );
-
-    out
-}
-
 fn write_audit_metadata(out: &mut String, input: &AuditPromptInput, extra: &[String]) {
     let _ = writeln!(out, "Metadata:\n- Project: {}", input.project);
     if !input.repo_full_name.is_empty() {
@@ -284,18 +227,6 @@ fn write_audit_metadata(out: &mut String, input: &AuditPromptInput, extra: &[Str
     );
     if !input.review_json_path.is_empty() {
         let _ = writeln!(out, "- Review metadata JSON: {}", input.review_json_path);
-    }
-    if !input.bundle_count_label.is_empty() {
-        let bundles_path = if input.bundles_md_path.is_empty() {
-            format!("{}/BUNDLES.md", input.snapshot_dir.trim_end_matches('/'))
-        } else {
-            input.bundles_md_path.clone()
-        };
-        let _ = writeln!(
-            out,
-            "- File review bundles ({} bundle(s), max {MAX_FILES_PER_BUNDLE} files each): {bundles_path}",
-            input.bundle_count_label
-        );
     }
     if !input.design_doc_path.is_empty() {
         let _ = writeln!(out, "- Design document: {}", input.design_doc_path);
@@ -334,41 +265,6 @@ fn write_audit_metadata(out: &mut String, input: &AuditPromptInput, extra: &[Str
     }
 }
 
-fn write_triage_section(out: &mut String, heading: &str, guidance: &str, items: &[&ReviewFinding]) {
-    if items.is_empty() {
-        return;
-    }
-    let _ = writeln!(out, "\n## {heading}\n\n{guidance}\n");
-    for f in items {
-        let loc = if f.file_path.is_empty() {
-            "general".to_string()
-        } else {
-            format!("{}:{}-{}", f.file_path, f.start_line, f.end_line)
-        };
-        let _ = write!(
-            out,
-            "- #{} [{}/{}/{}, {}] `{loc}` {}",
-            f.id,
-            f.severity.as_str(),
-            f.likelihood.as_str(),
-            f.category.as_str(),
-            f.reviewer,
-            f.title
-        );
-        if f.fixed_in_revision > 0 {
-            let _ = write!(out, " [fixed in rev {}]", f.fixed_in_revision);
-        }
-        if let Some(dup_id) = f.duplicate_of_id {
-            let _ = write!(out, " [duplicate of #{dup_id}]");
-        }
-        let note = f.main_agent_note.trim();
-        if !note.is_empty() {
-            let _ = write!(out, " - Triage note: {note}");
-        }
-        out.push('\n');
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -394,10 +290,8 @@ mod tests {
             &input,
             SpecialistLens::CorrectnessSecurity,
             "- Check locks",
-            &["B1".to_string()],
             &["rust-rules".to_string()],
         );
-        assert!(specialist.contains("Target Bundles: B1"));
         assert!(specialist.contains("Assigned Skills: rust-rules"));
         assert!(specialist.contains("Check locks"));
     }

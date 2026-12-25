@@ -10,15 +10,14 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
-bytes.workspace = true
 chrono.workspace = true
 clap.workspace = true
 futures.workspace = true
 krakozhia-artifacts = { path = "../artifacts" }
 krakozhia-protocol = { path = "../protocol", features = ["temporal-client"] }
-krakozhia-review-graph = { path = "../review-graph" }
 libc.workspace = true
 regex.workspace = true
+schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 temporalio-client.workspace = true

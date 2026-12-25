@@ -256,3 +256,71 @@ fn parse_reviewers(raw: &str) -> Result<Vec<ReviewerKind>, ConfigError> {
     }
     Ok(out)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_config_supports_help_env_fallback_and_validation() {
+        let empty = HashMap::new();
+        assert!(matches!(
+            parse_config_from(&["krakozhia-worker", "--help"], &empty),
+            Ok(ConfigOutcome::Display(text)) if text.contains("krakozhia-worker")
+        ));
+        assert!(matches!(
+            parse_config_from(&["krakozhia-worker"], &empty),
+            Err(ConfigError::Invalid(msg)) if msg.contains("temporal address")
+        ));
+
+        let env = HashMap::from([
+            (
+                "KRAKOZHIA_TEMPORAL_ADDRESS".to_string(),
+                "temporal.local:7233".to_string(),
+            ),
+            (
+                "KRAKOZHIA_TEMPORAL_NAMESPACE".to_string(),
+                "custom".to_string(),
+            ),
+            (
+                "KRAKOZHIA_REVIEWER_QUEUE_PREFIX".to_string(),
+                "custom-q".to_string(),
+            ),
+            (
+                "AGY_CLI_ALLOW_AUTO_AGENT_MODE_WITHOUT_SANDBOX".to_string(),
+                "1".to_string(),
+            ),
+        ]);
+        let ConfigOutcome::Run(cfg) =
+            parse_config_from(&["krakozhia-worker", "--reviewers", "codex"], &env).unwrap()
+        else {
+            panic!("expected ConfigOutcome::Run");
+        };
+        assert_eq!(cfg.temporal_address, "temporal.local:7233");
+        assert_eq!(cfg.temporal_namespace, "custom");
+        assert_eq!(cfg.reviewer_queue_prefix, "custom-q");
+        assert_eq!(cfg.reviewers, vec![ReviewerKind::Codex]);
+        assert_eq!(
+            cfg.agy_allow_auto_agent_mode_without_sandbox.as_deref(),
+            Some("1")
+        );
+
+        assert!(matches!(
+            parse_config_from(&["krakozhia-worker", "--reviewers", "bogus"], &env),
+            Err(ConfigError::Invalid(msg)) if msg.contains("unsupported reviewer")
+        ));
+        assert!(matches!(
+            parse_config_from(
+                &[
+                    "krakozhia-worker",
+                    "--reviewers",
+                    "agy",
+                    "--agy-concurrency",
+                    "0"
+                ],
+                &env
+            ),
+            Err(ConfigError::Invalid(msg)) if msg.contains("concurrency")
+        ));
+    }
+}

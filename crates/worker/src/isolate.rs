@@ -70,6 +70,14 @@ pub async fn prepare_isolated_reviewer_env_async(
     .await?
 }
 
+struct ReviewerHomeLayout {
+    home_dir: PathBuf,
+    codex_home: Option<PathBuf>,
+    dirs: Vec<PathBuf>,
+    auth_rels: &'static [&'static str],
+    env: Vec<(String, String)>,
+}
+
 /// Prepares `<work_root>/_isolated_home/{agy,codex}` and symlinks only required auth files.
 pub fn prepare_isolated_reviewer_env(
     work_root: &Path,
@@ -98,54 +106,60 @@ pub fn prepare_isolated_reviewer_env(
         std::env::current_dir()?.join(resolved_host_home)
     };
 
-    let (home_dir, codex_home, dirs, auth_rels, env) = match reviewer {
+    let layout = match reviewer {
         ReviewerKind::Agy => {
             let home_dir = abs_work_root.join(ISOLATED_HOME_DIR_NAME).join("agy");
             let xdg_config_home = home_dir.join(".config");
-            let dirs = vec![
-                home_dir.clone(),
-                xdg_config_home.clone(),
-                home_dir.join(".gemini/config"),
-            ];
-            let auth_rels = vec![".gemini/antigravity-cli/antigravity-oauth-token"];
-            let env = vec![
-                ("HOME".to_string(), home_dir.to_string_lossy().into_owned()),
-                (
-                    "XDG_CONFIG_HOME".to_string(),
-                    xdg_config_home.to_string_lossy().into_owned(),
-                ),
-            ];
-            (home_dir, None, dirs, auth_rels, env)
+            ReviewerHomeLayout {
+                dirs: vec![
+                    home_dir.clone(),
+                    xdg_config_home.clone(),
+                    home_dir.join(".gemini/config"),
+                ],
+                auth_rels: &[".gemini/antigravity-cli/antigravity-oauth-token"],
+                env: vec![
+                    ("HOME".to_string(), home_dir.to_string_lossy().into_owned()),
+                    (
+                        "XDG_CONFIG_HOME".to_string(),
+                        xdg_config_home.to_string_lossy().into_owned(),
+                    ),
+                ],
+                home_dir,
+                codex_home: None,
+            }
         }
         ReviewerKind::Codex => {
             let home_dir = abs_work_root.join(ISOLATED_HOME_DIR_NAME).join("codex");
             let codex_dir = home_dir.join(".codex");
-            let dirs = vec![
-                home_dir.clone(),
-                codex_dir.clone(),
-                codex_dir.join("sessions"),
-            ];
-            let auth_rels = vec![".codex/auth.json", ".codex/auth.json.lock"];
-            let env = vec![
-                ("HOME".to_string(), home_dir.to_string_lossy().into_owned()),
-                (
-                    "CODEX_HOME".to_string(),
-                    codex_dir.to_string_lossy().into_owned(),
-                ),
-            ];
-            (home_dir, Some(codex_dir), dirs, auth_rels, env)
+            ReviewerHomeLayout {
+                dirs: vec![
+                    home_dir.clone(),
+                    codex_dir.clone(),
+                    codex_dir.join("sessions"),
+                ],
+                auth_rels: &[".codex/auth.json", ".codex/auth.json.lock"],
+                env: vec![
+                    ("HOME".to_string(), home_dir.to_string_lossy().into_owned()),
+                    (
+                        "CODEX_HOME".to_string(),
+                        codex_dir.to_string_lossy().into_owned(),
+                    ),
+                ],
+                home_dir,
+                codex_home: Some(codex_dir),
+            }
         }
     };
 
     let _guard = ISOLATED_HOME_MU
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    for dir in dirs {
-        create_dir_all_private(&dir)?;
+    for dir in &layout.dirs {
+        create_dir_all_private(dir)?;
     }
 
-    let mut auth_links = Vec::with_capacity(auth_rels.len());
-    for rel in auth_rels {
+    let mut auth_links = Vec::with_capacity(layout.auth_rels.len());
+    for rel in layout.auth_rels {
         let host_path = abs_host_home.join(rel);
         let host_meta = match fs::metadata(&host_path) {
             Ok(meta) => meta,
@@ -155,7 +169,7 @@ pub fn prepare_isolated_reviewer_env(
         if host_meta.is_dir() {
             continue;
         }
-        let iso_path = home_dir.join(rel);
+        let iso_path = layout.home_dir.join(rel);
         ensure_auth_symlink_locked(&host_path, &iso_path)?;
         auth_links.push(IsolatedAuthLink {
             isolated_path: iso_path,
@@ -164,8 +178,8 @@ pub fn prepare_isolated_reviewer_env(
     }
 
     Ok(IsolatedReviewerHome {
-        env,
-        codex_home,
+        env: layout.env,
+        codex_home: layout.codex_home,
         auth_links,
     })
 }
@@ -287,4 +301,64 @@ fn replace_with_symlink_locked(_target: &Path, _link_path: &Path) -> Result<(), 
     Err(IsolateError::Io(std::io::Error::from(
         ErrorKind::Unsupported,
     )))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn isolated_home_syncs_refreshed_auth_restores_symlink_and_rejects_empty() {
+        let tmp = TempDir::new().unwrap();
+        let host_home = tmp.path().join("host");
+        let work_root = tmp.path().join("work");
+        let host_auth = host_home.join(".codex/auth.json");
+        fs::create_dir_all(host_auth.parent().unwrap()).unwrap();
+        fs::write(&host_auth, b"{\"token\":\"old\"}").unwrap();
+
+        let iso = prepare_isolated_reviewer_env(&work_root, Some(&host_home), ReviewerKind::Codex)
+            .unwrap();
+        let iso_auth = work_root.join("_isolated_home/codex/.codex/auth.json");
+        assert!(
+            fs::symlink_metadata(&iso_auth)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read_link(&iso_auth).unwrap(), host_auth);
+
+        // Simulate atomic CLI replacement of the symlink with a refreshed regular file.
+        fs::remove_file(&iso_auth).unwrap();
+        fs::write(&iso_auth, b"{\"token\":\"new\"}").unwrap();
+        iso.sync_back_auth_async().await.unwrap();
+        assert_eq!(fs::read(&host_auth).unwrap(), b"{\"token\":\"new\"}");
+        assert!(
+            fs::symlink_metadata(&iso_auth)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+
+        // Simulate empty regular file replacement: refuse overwrite.
+        fs::remove_file(&iso_auth).unwrap();
+        fs::write(&iso_auth, b"").unwrap();
+        let err = iso.sync_back_auth_async().await.unwrap_err();
+        assert!(
+            err.to_string().contains("refusing to overwrite"),
+            "got {err}"
+        );
+        assert_eq!(fs::read(&host_auth).unwrap(), b"{\"token\":\"new\"}");
+
+        // Simulate deleted isolated auth file: symlink is restored.
+        fs::remove_file(&iso_auth).unwrap();
+        iso.sync_back_auth_async().await.unwrap();
+        assert!(
+            fs::symlink_metadata(&iso_auth)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
 }

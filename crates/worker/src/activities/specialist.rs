@@ -2,15 +2,15 @@
 
 use krakozhia_protocol::audit::{ReviewStep, SpecialistLens};
 use krakozhia_protocol::temporal::{GeneralReviewInput, SpecialistReviewInput, StepOutcome};
-use krakozhia_review_graph::{
-    build_audit_prompt, build_specialist_audit_prompt, format_focus_md,
-    review_audit_output_schema_json,
-};
 use temporalio_sdk::activities::ActivityError;
 
 use super::WorkerState;
 use crate::config::ReviewerKind;
 use crate::progress::ActivityRuntime;
+use crate::review::{
+    build_audit_prompt, build_specialist_audit_prompt, format_focus_md,
+    review_audit_output_schema_json,
+};
 use crate::runner::{JobSetup, finish_step_execution, prepare_cli_job, run_agy_cli_job};
 
 const DEFAULT_AGY_MAX_ATTEMPTS: u32 = 3;
@@ -72,13 +72,8 @@ pub async fn run_specialist_review<R: ActivityRuntime>(
     .await?;
 
     let focus_md = format_focus_md(&input.focus_bullets);
-    let prompt = build_specialist_audit_prompt(
-        &job.prompt_input(),
-        lens,
-        &focus_md,
-        &input.target_bundles,
-        &input.assigned_skills,
-    );
+    let prompt =
+        build_specialist_audit_prompt(&job.prompt_input(), lens, &focus_md, &input.assigned_skills);
     let exec = run_agy_cli_job(state, &job, prompt).await;
     finish_step_execution(job, exec).await
 }

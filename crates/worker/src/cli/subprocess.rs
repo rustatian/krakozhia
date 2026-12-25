@@ -60,6 +60,28 @@ pub struct ReviewerCliResult {
     pub stderr: String,
 }
 
+struct ProcessGroupGuard {
+    pid: Option<u32>,
+}
+
+impl ProcessGroupGuard {
+    fn arm(pid: Option<u32>) -> Self {
+        Self { pid }
+    }
+
+    fn disarm(&mut self) {
+        self.pid = None;
+    }
+}
+
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        if let Some(pid) = self.pid {
+            let _ = kill_process_group(pid);
+        }
+    }
+}
+
 /// Runs one `agy` or `codex` subprocess with strict env filtering and bounded stdout/stderr.
 pub async fn run_reviewer_cli(
     opts: &ReviewerRunOptions,
@@ -94,12 +116,14 @@ pub async fn run_reviewer_cli(
         .envs(filtered_env)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
     #[cfg(unix)]
     cmd.process_group(0);
 
     let mut child = cmd.spawn()?;
     let pid = child.id();
+    let mut pg_guard = ProcessGroupGuard::arm(pid);
     let Some(stdout) = child.stdout.take() else {
         return Err(RunnerError::Io(io::Error::other("missing stdout pipe")));
     };
@@ -148,27 +172,53 @@ pub async fn run_reviewer_cli(
     }
     drop(stdout_reader);
 
+    let mut wait_err = None;
     let status = if cancelled || oversized || read_error.is_some() {
-        terminate_and_wait(&mut child, pid, PROCESS_TERM_GRACE).await
+        let status = terminate_and_wait(&mut child, pid, PROCESS_TERM_GRACE).await;
+        if status.is_some() {
+            pg_guard.disarm();
+        }
+        status
     } else {
         tokio::select! {
             biased;
             () = cancel.cancelled() => {
                 cancelled = true;
-                terminate_and_wait(&mut child, pid, PROCESS_TERM_GRACE).await
+                let status = terminate_and_wait(&mut child, pid, PROCESS_TERM_GRACE).await;
+                if status.is_some() {
+                    pg_guard.disarm();
+                }
+                status
             }
-            res = child.wait() => Some(res?),
+            res = child.wait() => match res {
+                Ok(status) => {
+                    pg_guard.disarm();
+                    Some(status)
+                }
+                Err(err) => {
+                    wait_err = Some(err);
+                    None
+                }
+            }
         }
     };
 
     let stderr_text = match tokio::time::timeout(STDERR_DRAIN_TIMEOUT, &mut stderr_task).await {
         Ok(Ok(text)) => text,
-        Ok(Err(_)) => String::new(),
+        Ok(Err(err)) => {
+            tracing::warn!(error = %err, "reviewer stderr reader task failed");
+            String::new()
+        }
         Err(_) => {
+            tracing::warn!("timed out draining reviewer stderr");
             stderr_task.abort();
+            let _ = stderr_task.await;
             String::new()
         }
     };
+    if let Some(err) = wait_err {
+        return Err(RunnerError::Io(err));
+    }
     if cancelled {
         return Err(RunnerError::Cancelled);
     }
@@ -331,4 +381,106 @@ async fn read_stderr_capped(mut stderr: impl AsyncRead + Unpin) -> String {
         }
     }
     String::from_utf8_lossy(&captured).into_owned()
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    use tempfile::TempDir;
+
+    use super::*;
+
+    fn write_exec(dir: &std::path::Path, name: &str, body: &str) -> std::path::PathBuf {
+        let path = dir.join(name);
+        fs::write(&path, body).unwrap();
+        let mut perms = fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&path, perms).unwrap();
+        path
+    }
+
+    #[tokio::test]
+    async fn cancel_kills_sigterm_ignoring_grandchild_and_rejects_no_newline_oversized_line() {
+        let tmp = TempDir::new().unwrap();
+        let pid_file = tmp.path().join("grandchild.pid");
+        let script = write_exec(
+            tmp.path(),
+            "stubborn-agy",
+            &format!(
+                "#!/bin/sh\ntrap '' TERM\nsh -c 'trap \"\" TERM; echo $$ > \"{}\"; while true; do sleep 1; done' &\necho '{{\"type\":\"init\",\"conversation_id\":\"c1\"}}'\nwhile true; do sleep 1; done\n",
+                pid_file.display()
+            ),
+        );
+        let opts = ReviewerRunOptions {
+            reviewer: ReviewerKind::Agy,
+            binary: script,
+            prompt: "hi".to_string(),
+            work_dir: tmp.path().to_path_buf(),
+            ref_dir: tmp.path().to_path_buf(),
+            ..Default::default()
+        };
+        let cancel = CancellationToken::new();
+        let cancel_trigger = cancel.clone();
+        let pid_check = pid_file.clone();
+        let trigger_task = tokio::spawn(async move {
+            for _ in 0..50 {
+                if fs::read_to_string(&pid_check)
+                    .ok()
+                    .is_some_and(|s| !s.trim().is_empty())
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            cancel_trigger.cancel();
+        });
+
+        let err = tokio::time::timeout(
+            Duration::from_secs(12),
+            run_reviewer_cli(&opts, &cancel, |_, _| {}),
+        )
+        .await
+        .expect("cancel must not hang")
+        .unwrap_err();
+        let _ = trigger_task.await;
+        assert!(matches!(err, RunnerError::Cancelled), "got {err:?}");
+
+        let grandchild_pid: libc::pid_t = fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // SAFETY: kill(pid, 0) only probes whether the process still exists.
+        let alive = unsafe { libc::kill(grandchild_pid, 0) };
+        assert_eq!(alive, -1, "grandchild {grandchild_pid} must be killed");
+
+        // Oversized stdout with NO trailing newline must still fail with limit error.
+        let no_nl = write_exec(
+            tmp.path(),
+            "no-newline-agy",
+            &format!(
+                "#!/bin/sh\nhead -c {} /dev/zero | tr '\\0' 'x'\n",
+                MAX_REVIEWER_JSONL_LINE_BYTES + 2048
+            ),
+        );
+        let opts_no_nl = ReviewerRunOptions {
+            reviewer: ReviewerKind::Agy,
+            binary: no_nl,
+            prompt: "hi".to_string(),
+            work_dir: tmp.path().to_path_buf(),
+            ref_dir: tmp.path().to_path_buf(),
+            ..Default::default()
+        };
+        let err = tokio::time::timeout(
+            Duration::from_secs(10),
+            run_reviewer_cli(&opts_no_nl, &CancellationToken::new(), |_, _| {}),
+        )
+        .await
+        .expect("no-newline oversized line must not hang")
+        .unwrap_err();
+        assert!(err.to_string().contains("exceeded"), "got {err}");
+    }
 }

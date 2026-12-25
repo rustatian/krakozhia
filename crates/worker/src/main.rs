@@ -35,7 +35,7 @@ async fn main() -> Result<()> {
     let res = run_workers(cfg, artifacts, shutdown.clone()).await;
     shutdown.cancel();
     signal_task.abort();
-    res
+    Ok(res?)
 }
 
 async fn shutdown_signal(shutdown: CancellationToken) {

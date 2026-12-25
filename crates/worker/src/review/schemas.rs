@@ -11,66 +11,26 @@ use serde_json::{Map, Value};
     reason = "Wire schema structs exist solely for schemars schema_for! generation"
 )]
 mod wire_schemas {
-    use krakozhia_protocol::finding::{
-        ReviewFindingCategory, ReviewFindingLikelihood, ReviewFindingSeverity, ReviewFindingSide,
-    };
+    use krakozhia_protocol::audit::{SpecialistLens, SynthesizerOutput};
+    use krakozhia_protocol::finding::RawFindingInput;
     use schemars::JsonSchema;
-    use serde::Serialize;
-
-    #[derive(JsonSchema)]
-    pub(super) struct ReferenceSchema {
-        file_path: String,
-        symbol: String,
-        start_line: i32,
-        end_line: i32,
-        snippet: String,
-    }
-
-    #[derive(JsonSchema)]
-    pub(super) struct FindingSchema {
-        title: String,
-        severity: ReviewFindingSeverity,
-        likelihood: ReviewFindingLikelihood,
-        category: ReviewFindingCategory,
-        file_path: String,
-        side: ReviewFindingSide,
-        start_line: i32,
-        end_line: i32,
-        body_md: String,
-        trigger_md: String,
-        suggested_fix_md: String,
-        references: Vec<ReferenceSchema>,
-    }
 
     #[derive(JsonSchema)]
     pub(super) struct ReviewAuditOutputSchema {
         summary_md: String,
-        findings: Vec<FindingSchema>,
-    }
-
-    #[derive(Serialize, JsonSchema)]
-    #[serde(rename_all = "kebab-case")]
-    pub(super) enum SpecialistLensEnum {
-        CorrectnessSecurity,
-        StandardsSimplification,
-        TestsVerification,
-        PerformanceSystems,
-        InfraOps,
+        findings: Vec<RawFindingInput>,
     }
 
     #[derive(JsonSchema)]
     pub(super) struct PlanSelectedSchema {
-        lens: SpecialistLensEnum,
-        node_key: String,
+        lens: SpecialistLens,
         focus_bullets: Vec<String>,
-        target_bundles: Vec<String>,
         assigned_skills: Vec<String>,
     }
 
     #[derive(JsonSchema)]
     pub(super) struct PlanSkippedSchema {
-        lens: SpecialistLensEnum,
-        node_key: String,
+        lens: SpecialistLens,
         reason: String,
     }
 
@@ -81,25 +41,7 @@ mod wire_schemas {
         skipped: Vec<PlanSkippedSchema>,
     }
 
-    #[derive(JsonSchema)]
-    pub(super) struct SynthesizerClusterSchema {
-        canonical_finding_id: i64,
-        duplicate_ids: Vec<i64>,
-        found_by_nodes: Vec<String>,
-    }
-
-    #[derive(JsonSchema)]
-    pub(super) struct SynthesizerDismissalSchema {
-        finding_id: i64,
-        reason: String,
-    }
-
-    #[derive(JsonSchema)]
-    pub(super) struct SynthesizerOutputSchema {
-        summary_md: String,
-        clusters: Vec<SynthesizerClusterSchema>,
-        dismissals: Vec<SynthesizerDismissalSchema>,
-    }
+    pub(super) type SynthesizerOutputSchema = SynthesizerOutput;
 }
 
 static REVIEW_SCHEMA_JSON: LazyLock<String> = LazyLock::new(|| {

@@ -1,70 +1,24 @@
 //! Deterministic `plan_review` activity implementation returning typed `PlanOutcome`.
 
 use chrono::Utc;
-use krakozhia_protocol::audit::{AuditPlan, AuditPlanSelected, AuditPlanSkipped, ReviewStep};
+use krakozhia_protocol::audit::{AuditPlan, ReviewStep};
 use krakozhia_protocol::temporal::{PlanOutcome, PlanReviewInput};
-use krakozhia_review_graph::{
-    build_deterministic_fallback_steps, build_planner_prompt, planner_output_schema_json,
-    validate_plan_to_steps,
-};
-use serde::Deserialize;
 use temporalio_sdk::activities::ActivityError;
 
 use super::WorkerState;
 use crate::cli::decode_structured_json;
 use crate::config::ReviewerKind;
 use crate::progress::ActivityRuntime;
+use crate::review::{
+    build_deterministic_fallback_steps, build_planner_prompt, planner_output_schema_json,
+    validate_plan_to_steps,
+};
 use crate::runner::{
-    JobSetup, ResolvedCliFailure, prepare_cli_job, resolve_cli_result, run_agy_cli_job,
+    CliExecutionMeta, CliJobHandle, JobSetup, ResolvedJobCli, prepare_cli_job, resolve_job_cli,
+    run_agy_cli_job,
 };
 
 const DEFAULT_PLANNER_MAX_ATTEMPTS: u32 = 2;
-
-#[derive(Deserialize)]
-struct RawPlannerSelected {
-    lens: String,
-    node_key: String,
-    #[serde(default)]
-    focus_bullets: Vec<String>,
-    #[serde(default)]
-    target_bundles: Vec<String>,
-    #[serde(default)]
-    assigned_skills: Vec<String>,
-}
-
-#[derive(Deserialize)]
-struct RawPlannerOutput {
-    #[serde(default)]
-    summary: String,
-    #[serde(default)]
-    selected: Vec<RawPlannerSelected>,
-    #[serde(default)]
-    skipped: Vec<AuditPlanSkipped>,
-}
-
-impl From<RawPlannerOutput> for AuditPlan {
-    fn from(raw: RawPlannerOutput) -> Self {
-        Self {
-            tiny_diff: false,
-            planner_used_fallback: false,
-            summary: raw.summary,
-            selected: raw
-                .selected
-                .into_iter()
-                .map(|item| AuditPlanSelected {
-                    lens: item.lens,
-                    node_key: item.node_key,
-                    model: String::new(),
-                    reasoning_effort: String::new(),
-                    focus_bullets: item.focus_bullets,
-                    target_bundles: item.target_bundles,
-                    assigned_skills: item.assigned_skills,
-                })
-                .collect(),
-            skipped: raw.skipped,
-        }
-    }
-}
 
 /// Runs the Stage 1 planner on `agy`, returning typed specialist steps or a deterministic fallback.
 pub async fn run_plan_review<R: ActivityRuntime>(
@@ -108,38 +62,14 @@ pub async fn run_plan_review<R: ActivityRuntime>(
     let prompt = build_planner_prompt(&prompt_input, &job.ctx.gate, &job.candidate_skills);
     let exec = run_agy_cli_job(state, &job, prompt).await;
 
-    let cli_res = match resolve_cli_result(job.attempt, job.max_attempts, exec.result) {
-        Ok(res) => res,
-        Err(ResolvedCliFailure::Cancelled) => {
-            job.cleanup().await;
-            return Err(ActivityError::cancelled());
-        }
-        Err(ResolvedCliFailure::Terminal(error)) => {
-            let plan =
-                build_deterministic_fallback_steps(&job.ctx.gate, &job.candidate_skills, &error);
-            let out = PlanOutcome {
-                summary: plan.summary,
-                used_fallback: plan.used_fallback,
-                error_message: error,
-                steps: plan.steps,
-                skipped: plan.skipped,
-                session_id: exec.session_id,
-                started_at: Some(exec.started_at),
-                finished_at: Some(exec.finished_at),
-            };
-            job.cleanup().await;
-            return Ok(out);
-        }
-        Err(ResolvedCliFailure::Retryable(err)) => {
-            job.cleanup().await;
-            return Err(err);
-        }
+    let (job, cli_res, meta) = match resolve_job_cli(job, exec, fallback_outcome).await? {
+        ResolvedJobCli::Succeeded { job, cli_res, meta } => (job, cli_res, meta),
+        ResolvedJobCli::Terminal(outcome) => return Ok(outcome),
     };
 
-    let outcome = match decode_structured_json::<RawPlannerOutput>(&cli_res.final_text)
+    let outcome = match decode_structured_json::<AuditPlan>(&cli_res.final_text)
         .map_err(|e| format!("{e}: {}", cli_res.final_text))
-        .and_then(|raw| {
-            let audit_plan: AuditPlan = raw.into();
+        .and_then(|audit_plan| {
             validate_plan_to_steps(&audit_plan, &job.ctx.gate, &job.candidate_skills)
         }) {
         Ok(valid) => PlanOutcome {
@@ -148,26 +78,31 @@ pub async fn run_plan_review<R: ActivityRuntime>(
             error_message: String::new(),
             steps: valid.steps,
             skipped: valid.skipped,
-            session_id: exec.session_id,
-            started_at: Some(exec.started_at),
-            finished_at: Some(exec.finished_at),
+            session_id: meta.session_id,
+            started_at: Some(meta.started_at),
+            finished_at: Some(meta.finished_at),
         },
-        Err(err) => {
-            let fallback =
-                build_deterministic_fallback_steps(&job.ctx.gate, &job.candidate_skills, &err);
-            PlanOutcome {
-                summary: fallback.summary,
-                used_fallback: fallback.used_fallback,
-                error_message: err,
-                steps: fallback.steps,
-                skipped: fallback.skipped,
-                session_id: exec.session_id,
-                started_at: Some(exec.started_at),
-                finished_at: Some(exec.finished_at),
-            }
-        }
+        Err(err) => fallback_outcome(&job, err, meta),
     };
 
     job.cleanup().await;
     Ok(outcome)
+}
+
+fn fallback_outcome<R: ActivityRuntime>(
+    job: &CliJobHandle<R>,
+    error: String,
+    meta: CliExecutionMeta,
+) -> PlanOutcome {
+    let plan = build_deterministic_fallback_steps(&job.ctx.gate, &job.candidate_skills, &error);
+    PlanOutcome {
+        summary: plan.summary,
+        used_fallback: plan.used_fallback,
+        error_message: error,
+        steps: plan.steps,
+        skipped: plan.skipped,
+        session_id: meta.session_id,
+        started_at: Some(meta.started_at),
+        finished_at: Some(meta.finished_at),
+    }
 }

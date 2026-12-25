@@ -1,21 +1,19 @@
 //! Deterministic Stage 2 `synthesize_findings` activity implementation.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use krakozhia_protocol::audit::{ReviewStep, SynthesizerOutput};
+use krakozhia_protocol::audit::{ReviewStep, SynthesizerCluster, SynthesizerOutput};
 use krakozhia_protocol::temporal::{SynthesisOutcome, SynthesizeInput};
-use krakozhia_review_graph::{
-    build_synthesizer_prompt, flatten_duplicate_edges, synthesizer_output_schema_json,
-};
 use temporalio_sdk::activities::ActivityError;
 
 use super::WorkerState;
 use crate::cli::decode_structured_json;
 use crate::config::ReviewerKind;
 use crate::progress::ActivityRuntime;
+use crate::review::{build_synthesizer_prompt, synthesizer_output_schema_json};
 use crate::runner::{
-    FailureAction, JobSetup, ResolvedCliFailure, classify_output_failure,
-    failure_to_activity_error, prepare_cli_job, resolve_cli_result, run_agy_cli_job,
+    ExtraJobFile, FailureAction, JobSetup, ResolvedJobCli, classify_output_failure,
+    failure_to_activity_error, prepare_cli_job, resolve_job_cli, run_agy_cli_job,
 };
 
 const DEFAULT_SYNTH_MAX_ATTEMPTS: u32 = 2;
@@ -48,7 +46,10 @@ pub async fn run_synthesize_findings<R: ActivityRuntime>(
             initial_stage: "Synthesizing findings",
             schema_filename: "synthesizer_schema.json",
             schema_json: synthesizer_output_schema_json(),
-            extra_file: Some(("RAW_FINDINGS.json".to_string(), raw_json)),
+            extra_file: Some(ExtraJobFile {
+                filename: "RAW_FINDINGS.json".to_string(),
+                bytes: raw_json,
+            }),
             default_max_attempts: DEFAULT_SYNTH_MAX_ATTEMPTS,
             skill_filter: None,
         },
@@ -59,26 +60,18 @@ pub async fn run_synthesize_findings<R: ActivityRuntime>(
     let prompt = build_synthesizer_prompt(&job.prompt_input(), &raw_path, finding_count);
     let exec = run_agy_cli_job(state, &job, prompt).await;
 
-    let cli_res = match resolve_cli_result(job.attempt, job.max_attempts, exec.result) {
-        Ok(res) => res,
-        Err(ResolvedCliFailure::Cancelled) => {
-            job.cleanup().await;
-            return Err(ActivityError::cancelled());
-        }
-        Err(ResolvedCliFailure::Terminal(error)) => {
-            job.cleanup().await;
-            return Ok(SynthesisOutcome::Failed {
-                error,
-                session_id: exec.session_id,
-                started_at: Some(exec.started_at),
-                finished_at: Some(exec.finished_at),
-            });
-        }
-        Err(ResolvedCliFailure::Retryable(err)) => {
-            job.cleanup().await;
-            return Err(err);
-        }
-    };
+    let (job, cli_res, meta) =
+        match resolve_job_cli(job, exec, |_job, error, meta| SynthesisOutcome::Failed {
+            error,
+            session_id: meta.session_id,
+            started_at: Some(meta.started_at),
+            finished_at: Some(meta.finished_at),
+        })
+        .await?
+        {
+            ResolvedJobCli::Succeeded { job, cli_res, meta } => (job, cli_res, meta),
+            ResolvedJobCli::Terminal(outcome) => return Ok(outcome),
+        };
 
     let mut output: SynthesizerOutput =
         match decode_structured_json::<SynthesizerOutput>(&cli_res.final_text)
@@ -94,9 +87,9 @@ pub async fn run_synthesize_findings<R: ActivityRuntime>(
                 return match action {
                     FailureAction::Terminal(error) => Ok(SynthesisOutcome::Failed {
                         error,
-                        session_id: exec.session_id,
-                        started_at: Some(exec.started_at),
-                        finished_at: Some(exec.finished_at),
+                        session_id: meta.session_id,
+                        started_at: Some(meta.started_at),
+                        finished_at: Some(meta.finished_at),
                     }),
                     other => Err(failure_to_activity_error(other)),
                 };
@@ -108,9 +101,9 @@ pub async fn run_synthesize_findings<R: ActivityRuntime>(
     job.cleanup().await;
     Ok(SynthesisOutcome::Succeeded {
         output,
-        session_id: exec.session_id,
-        started_at: Some(exec.started_at),
-        finished_at: Some(exec.finished_at),
+        session_id: meta.session_id,
+        started_at: Some(meta.started_at),
+        finished_at: Some(meta.finished_at),
     })
 }
 
@@ -139,4 +132,90 @@ fn validate_ids(synth: &SynthesizerOutput, valid_ids: &HashSet<i64>) -> Result<(
         }
     }
     Ok(())
+}
+
+/// Flattens chained duplicate clusters (`A -> B -> C`) so every duplicate points to the root.
+fn flatten_duplicate_edges(clusters: &[SynthesizerCluster]) -> Vec<SynthesizerCluster> {
+    let mut parent: HashMap<i64, i64> = HashMap::new();
+    let mut nodes_by_root: BTreeMap<i64, BTreeSet<String>> = BTreeMap::new();
+
+    for cluster in clusters {
+        for &dup_id in &cluster.duplicate_ids {
+            if dup_id != cluster.canonical_finding_id {
+                parent.entry(dup_id).or_insert(cluster.canonical_finding_id);
+            }
+        }
+    }
+
+    let resolve_root = |mut id: i64| -> i64 {
+        let mut visited = HashSet::new();
+        while let Some(&next) = parent.get(&id) {
+            if !visited.insert(id) || next == id {
+                break;
+            }
+            id = next;
+        }
+        id
+    };
+
+    let mut dups_by_root: BTreeMap<i64, BTreeSet<i64>> = BTreeMap::new();
+    for cluster in clusters {
+        let root = resolve_root(cluster.canonical_finding_id);
+        let root_nodes = nodes_by_root.entry(root).or_default();
+        for node in &cluster.found_by_nodes {
+            let trimmed = node.trim();
+            if !trimmed.is_empty() {
+                root_nodes.insert(trimmed.to_string());
+            }
+        }
+        if cluster.canonical_finding_id != root {
+            dups_by_root
+                .entry(root)
+                .or_default()
+                .insert(cluster.canonical_finding_id);
+        }
+        for &dup_id in &cluster.duplicate_ids {
+            if dup_id != root {
+                dups_by_root.entry(root).or_default().insert(dup_id);
+            }
+        }
+    }
+
+    dups_by_root
+        .into_iter()
+        .map(|(root, dups)| SynthesizerCluster {
+            canonical_finding_id: root,
+            duplicate_ids: dups.into_iter().collect(),
+            found_by_nodes: nodes_by_root
+                .remove(&root)
+                .map(|s| s.into_iter().collect())
+                .unwrap_or_default(),
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flatten_duplicate_edges_collapses_chains_and_cycles() {
+        let clusters = vec![
+            SynthesizerCluster {
+                canonical_finding_id: 1,
+                duplicate_ids: vec![2],
+                found_by_nodes: vec!["codex:full".to_string()],
+            },
+            SynthesizerCluster {
+                canonical_finding_id: 2,
+                duplicate_ids: vec![3],
+                found_by_nodes: vec!["agy:security".to_string()],
+            },
+        ];
+        let flat = flatten_duplicate_edges(&clusters);
+        assert_eq!(flat.len(), 1);
+        assert_eq!(flat[0].canonical_finding_id, 1);
+        assert_eq!(flat[0].duplicate_ids, vec![2, 3]);
+        assert_eq!(flat[0].found_by_nodes, vec!["agy:security", "codex:full"]);
+    }
 }

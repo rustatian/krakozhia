@@ -12,7 +12,6 @@ use krakozhia_protocol::temporal::{
     ERR_TYPE_INVALID_INPUT, ERR_TYPE_RATE_LIMITED, ReviewActivityContext, StepOutcome,
     VerifiedFinding,
 };
-use krakozhia_review_graph::AuditPromptInput;
 use temporalio_sdk::ApplicationFailure;
 use temporalio_sdk::activities::ActivityError;
 use tokio::task::JoinHandle;
@@ -26,12 +25,21 @@ use crate::cli::{
 use crate::config::ReviewerKind;
 use crate::isolate::{IsolatedReviewerHome, prepare_isolated_reviewer_env_async};
 use crate::progress::{ActivityRuntime, HeartbeatReporter};
+use crate::review::{AuditPromptInput, verify_and_normalize_finding_on_disk};
 use crate::workspace::{JobWorkspace, filter_bundle_skills, materialize_repo_job};
 
 /// Minimum remaining deadline required before retrying with a fresh session (2 minutes).
 pub const FRESH_FALLBACK_MIN_HEADROOM: Duration = Duration::from_secs(120);
 /// Maximum length for redacted failure messages returned to Temporal.
 pub const ERROR_EXCERPT_CHARS: usize = 800;
+
+/// Optional extra file staged inside the ephemeral `job_dir`.
+pub struct ExtraJobFile {
+    /// File name relative to `job_dir`.
+    pub filename: String,
+    /// Raw file bytes.
+    pub bytes: Vec<u8>,
+}
 
 /// Setup parameters for one `codex` or `agy` CLI job.
 pub struct JobSetup<'a> {
@@ -47,8 +55,8 @@ pub struct JobSetup<'a> {
     pub schema_filename: &'a str,
     /// Strict JSON schema text.
     pub schema_json: &'a str,
-    /// Optional extra file `(filename, bytes)` staged in `job_dir`.
-    pub extra_file: Option<(String, Vec<u8>)>,
+    /// Optional extra file staged in `job_dir`.
+    pub extra_file: Option<ExtraJobFile>,
     /// Default max attempts when the retry policy omits `maximum_attempts`.
     pub default_max_attempts: u32,
     /// Optional subset of skill names to stage (`None` filters by project, language, path, and lens).
@@ -115,18 +123,15 @@ impl<R: ActivityRuntime> CliJobHandle<R> {
             base_revision,
             snapshot_dir: self.ws.repo_dir.display().to_string(),
             review_json_path: self.ws.review_json_path.display().to_string(),
-            base_snapshot_dir: String::new(),
-            bundle_count_label: if self.ctx.gate.bundles.is_empty() {
-                String::new()
+            base_snapshot_dir: if base_revision > 0 {
+                self.ws
+                    .base_repo_dir
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default()
             } else {
-                self.ctx.gate.bundles.len().to_string()
+                String::new()
             },
-            bundles_md_path: self
-                .ws
-                .bundles_md_path
-                .as_ref()
-                .map(|p| p.display().to_string())
-                .unwrap_or_default(),
             design_doc_path: self
                 .ws
                 .design_doc_path
@@ -189,6 +194,39 @@ pub enum ResolvedCliFailure {
     Retryable(ActivityError),
 }
 
+/// Session and timestamp metadata from one CLI execution.
+pub struct CliExecutionMeta {
+    /// Latest captured CLI session ID.
+    pub session_id: String,
+    /// Activity start timestamp.
+    pub started_at: DateTime<Utc>,
+    /// Activity finish timestamp.
+    pub finished_at: DateTime<Utc>,
+}
+
+/// Result of resolving a CLI subprocess execution with automatic job cleanup on failure.
+pub enum ResolvedJobCli<R: ActivityRuntime, T> {
+    /// CLI succeeded; caller still owns `job` for parsing, heartbeating, and cleanup.
+    Succeeded {
+        /// Active job handle.
+        job: Box<CliJobHandle<R>>,
+        /// Captured CLI output.
+        cli_res: ReviewerCliResult,
+        /// Session and timestamp metadata.
+        meta: CliExecutionMeta,
+    },
+    /// Terminal failure already converted to the activity outcome after cleaning up `job`.
+    Terminal(T),
+}
+
+/// Verified findings and summary extracted from a reviewer CLI output.
+pub struct VerifiedReviewOutput {
+    /// Trimmed review summary Markdown.
+    pub summary_md: String,
+    /// Anchor-verified findings ready to return through Temporal.
+    pub findings: Vec<VerifiedFinding>,
+}
+
 /// Sets up heartbeats, ETag-cached skills, full-repo workspace, isolated HOME, and schema files.
 pub async fn prepare_cli_job<R: ActivityRuntime>(
     state: &WorkerState,
@@ -215,7 +253,7 @@ pub async fn prepare_cli_job<R: ActivityRuntime>(
     let reporter =
         HeartbeatReporter::start(rt.clone(), resume_session.clone(), setup.initial_stage).await;
 
-    let (bundle_root, manifest) = match state.skills_cache.refresh(&state.artifacts).await {
+    let bundle = match state.skills_cache.refresh(&state.artifacts).await {
         Ok(res) => res,
         Err(err) => {
             reporter.close().await;
@@ -224,14 +262,19 @@ pub async fn prepare_cli_job<R: ActivityRuntime>(
             ))));
         }
     };
-    let candidate_skills = filter_bundle_skills(&manifest, setup.ctx, None, None);
     let lens_slug = setup.step.lens().map(|lens| lens.as_str());
-    let staged_skills = filter_bundle_skills(&manifest, setup.ctx, setup.skill_filter, lens_slug);
+    let staged_skills =
+        filter_bundle_skills(&bundle.manifest, setup.ctx, setup.skill_filter, lens_slug);
+    let candidate_skills = if setup.step == ReviewStep::Planner {
+        staged_skills.clone()
+    } else {
+        Vec::new()
+    };
 
     let ws = match materialize_repo_job(
         &state.config.work_root,
         &state.artifacts,
-        &bundle_root,
+        &bundle.dir,
         setup.ctx,
         setup.step.node_key(),
         &staged_skills,
@@ -267,8 +310,8 @@ pub async fn prepare_cli_job<R: ActivityRuntime>(
     let job_dir = ws.job_dir.clone();
     if let Err(err) = tokio::task::spawn_blocking(move || -> Result<(), String> {
         write_file_atomic(&schema_target, &schema_bytes, 0o600, true).map_err(|e| e.to_string())?;
-        if let Some((name, bytes)) = extra_file {
-            write_file_atomic(&job_dir.join(name), &bytes, 0o600, true)
+        if let Some(extra) = extra_file {
+            write_file_atomic(&job_dir.join(extra.filename), &extra.bytes, 0o600, true)
                 .map_err(|e| e.to_string())?;
         }
         Ok(())
@@ -356,7 +399,7 @@ pub async fn run_agy_cli_job<R: ActivityRuntime>(
         ref_dir: job.ws.job_dir.clone(),
         skill_dirs: job.ws.skill_dirs.clone(),
         schema_path: Some(job.schema_path.clone()),
-        out_file: Some(job.out_file.clone()),
+        out_file: None,
         resume_session_id: job.resume_session.clone(),
         env: job.iso_home.env.clone(),
         agy_sandbox_flag: state
@@ -385,8 +428,9 @@ async fn run_cli_with_fallback<R: ActivityRuntime>(
         && classify_cli_failure_hints(message, &result.stderr).can_fallback_to_fresh_session()
         && has_fresh_fallback_headroom(job.rt.deadline())
     {
-        let out_rm = job.out_file.clone();
-        let _ = tokio::task::spawn_blocking(move || remove_read_only_file(&out_rm)).await;
+        if let Some(out_rm) = opts.out_file.clone() {
+            let _ = tokio::task::spawn_blocking(move || remove_read_only_file(&out_rm)).await;
+        }
         job.reporter
             .reset_session("Previous session unavailable; starting fresh session")
             .await;
@@ -402,6 +446,7 @@ async fn run_cli_with_fallback<R: ActivityRuntime>(
     }
 
     bridge.abort();
+    let _ = bridge.await;
     if let Err(err) = job.iso_home.sync_back_auth_async().await {
         tracing::warn!(reviewer = job.kind.as_str(), error = %err, "auth sync-back failed");
     }
@@ -430,23 +475,53 @@ pub fn resolve_cli_result(
     max_attempts: u32,
     exec_result: Result<ReviewerCliResult, RunnerError>,
 ) -> Result<ReviewerCliResult, ResolvedCliFailure> {
-    match exec_result {
-        Ok(res) => Ok(res),
-        Err(RunnerError::Cancelled) => Err(ResolvedCliFailure::Cancelled),
-        Err(RunnerError::Exit { message, result }) => {
-            match classify_attempt_failure(attempt, max_attempts, &message, &result.stderr) {
-                FailureAction::Terminal(error) => Err(ResolvedCliFailure::Terminal(error)),
-                other => Err(ResolvedCliFailure::Retryable(failure_to_activity_error(
-                    other,
-                ))),
-            }
+    let err = match exec_result {
+        Ok(res) => return Ok(res),
+        Err(RunnerError::Cancelled) => return Err(ResolvedCliFailure::Cancelled),
+        Err(err) => err,
+    };
+    let (message, stderr) = match err {
+        RunnerError::Exit { message, result } => (message, result.stderr),
+        other => (other.to_string(), String::new()),
+    };
+    match classify_attempt_failure(attempt, max_attempts, &message, &stderr) {
+        FailureAction::Terminal(error) => Err(ResolvedCliFailure::Terminal(error)),
+        other => Err(ResolvedCliFailure::Retryable(failure_to_activity_error(
+            other,
+        ))),
+    }
+}
+
+/// Resolves a CLI execution and cleans up `job` automatically on cancel, retryable, or terminal failure.
+pub async fn resolve_job_cli<R: ActivityRuntime, T>(
+    job: CliJobHandle<R>,
+    exec: CliJobExecution,
+    on_terminal: impl FnOnce(&CliJobHandle<R>, String, CliExecutionMeta) -> T,
+) -> Result<ResolvedJobCli<R, T>, ActivityError> {
+    let meta = CliExecutionMeta {
+        session_id: exec.session_id,
+        started_at: exec.started_at,
+        finished_at: exec.finished_at,
+    };
+    match resolve_cli_result(job.attempt, job.max_attempts, exec.result) {
+        Ok(cli_res) => Ok(ResolvedJobCli::Succeeded {
+            job: Box::new(job),
+            cli_res,
+            meta,
+        }),
+        Err(ResolvedCliFailure::Cancelled) => {
+            job.cleanup().await;
+            Err(ActivityError::cancelled())
         }
-        Err(err) => match classify_attempt_failure(attempt, max_attempts, &err.to_string(), "") {
-            FailureAction::Terminal(error) => Err(ResolvedCliFailure::Terminal(error)),
-            other => Err(ResolvedCliFailure::Retryable(failure_to_activity_error(
-                other,
-            ))),
-        },
+        Err(ResolvedCliFailure::Terminal(error)) => {
+            let outcome = on_terminal(&job, error, meta);
+            job.cleanup().await;
+            Ok(ResolvedJobCli::Terminal(outcome))
+        }
+        Err(ResolvedCliFailure::Retryable(err)) => {
+            job.cleanup().await;
+            Err(err)
+        }
     }
 }
 
@@ -455,57 +530,56 @@ pub async fn finish_step_execution<R: ActivityRuntime>(
     job: CliJobHandle<R>,
     exec: CliJobExecution,
 ) -> Result<StepOutcome, ActivityError> {
+    let (job, cli_res, meta) =
+        match resolve_job_cli(job, exec, |job, error, meta| StepOutcome::Failed {
+            step: job.step,
+            error,
+            session_id: meta.session_id,
+            started_at: Some(meta.started_at),
+            finished_at: Some(meta.finished_at),
+        })
+        .await?
+        {
+            ResolvedJobCli::Succeeded { job, cli_res, meta } => (job, cli_res, meta),
+            ResolvedJobCli::Terminal(outcome) => return Ok(outcome),
+        };
+
+    let raw_text = cli_res.final_text;
+    let job_dir = job.ws.job_dir.clone();
+    let verified =
+        match tokio::task::spawn_blocking(move || verify_findings_on_disk(&raw_text, &job_dir))
+            .await
+            .map_err(|err| format!("verify findings task failed: {err}"))
+            .and_then(|res| res)
+        {
+            Ok(out) => out,
+            Err(err) => {
+                let action = classify_output_failure(job.attempt, job.max_attempts, &err);
+                let step = job.step;
+                job.cleanup().await;
+                return match action {
+                    FailureAction::Terminal(error) => Ok(StepOutcome::Failed {
+                        step,
+                        error,
+                        session_id: meta.session_id,
+                        started_at: Some(meta.started_at),
+                        finished_at: Some(meta.finished_at),
+                    }),
+                    other => Err(failure_to_activity_error(other)),
+                };
+            }
+        };
+
     let step = job.step;
-    let cli_res = match resolve_cli_result(job.attempt, job.max_attempts, exec.result) {
-        Ok(res) => res,
-        Err(ResolvedCliFailure::Cancelled) => {
-            job.cleanup().await;
-            return Err(ActivityError::cancelled());
-        }
-        Err(ResolvedCliFailure::Terminal(error)) => {
-            job.cleanup().await;
-            return Ok(StepOutcome::Failed {
-                step,
-                error,
-                session_id: exec.session_id,
-                started_at: Some(exec.started_at),
-                finished_at: Some(exec.finished_at),
-            });
-        }
-        Err(ResolvedCliFailure::Retryable(err)) => {
-            job.cleanup().await;
-            return Err(err);
-        }
-    };
-
-    let (summary_md, findings) = match verify_findings_on_disk(&cli_res.final_text, &job.ws.job_dir)
-    {
-        Ok(out) => out,
-        Err(err) => {
-            let action = classify_output_failure(job.attempt, job.max_attempts, &err);
-            job.cleanup().await;
-            return match action {
-                FailureAction::Terminal(error) => Ok(StepOutcome::Failed {
-                    step,
-                    error,
-                    session_id: exec.session_id,
-                    started_at: Some(exec.started_at),
-                    finished_at: Some(exec.finished_at),
-                }),
-                other => Err(failure_to_activity_error(other)),
-            };
-        }
-    };
-
     job.reporter.push_now("Returning findings").await;
     job.cleanup().await;
     Ok(StepOutcome::Succeeded {
         step,
-        summary_md,
-        findings,
-        session_id: exec.session_id,
-        started_at: Some(exec.started_at),
-        finished_at: Some(exec.finished_at),
+        summary_md: verified.summary_md,
+        findings: verified.findings,
+        session_id: meta.session_id,
+        started_at: Some(meta.started_at),
+        finished_at: Some(meta.finished_at),
     })
 }
 
@@ -574,7 +648,7 @@ pub fn non_retryable_invalid(message: String) -> ActivityError {
 pub fn verify_findings_on_disk(
     raw_text: &str,
     job_dir: &Path,
-) -> Result<(String, Vec<VerifiedFinding>), String> {
+) -> Result<VerifiedReviewOutput, String> {
     #[derive(serde::Deserialize)]
     struct RawReviewOutput {
         #[serde(default)]
@@ -587,10 +661,13 @@ pub fn verify_findings_on_disk(
     let verified = parsed
         .findings
         .iter()
-        .map(|f| krakozhia_review_graph::verify_and_normalize_finding_on_disk(f, job_dir))
+        .map(|f| verify_and_normalize_finding_on_disk(f, job_dir))
         .collect::<Result<Vec<_>, _>>()
         .map_err(|err| err.message)?;
-    Ok((parsed.summary_md.trim().to_string(), verified))
+    Ok(VerifiedReviewOutput {
+        summary_md: parsed.summary_md.trim().to_string(),
+        findings: verified,
+    })
 }
 
 fn extract_session_id(run_res: &Result<ReviewerCliResult, RunnerError>, fallback: &str) -> String {

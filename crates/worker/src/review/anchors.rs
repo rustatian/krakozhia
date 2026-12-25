@@ -28,32 +28,22 @@ pub fn verify_and_normalize_finding_on_disk(
     };
 
     let primary = read_snapshot_side(snapshot_dir, &clean_path, raw.side);
-    let anchor_verified = primary
-        .as_deref()
-        .is_some_and(|content| lines_in_range(content, raw.start_line, raw.end_line));
-
-    let (mut side, mut content) = match primary {
-        Some(text) if !split_lines(&text).is_empty() => (raw.side, text),
-        _ => {
-            let fallback_side = match raw.side {
-                ReviewFindingSide::After => ReviewFindingSide::Before,
-                ReviewFindingSide::Before => ReviewFindingSide::After,
-                ReviewFindingSide::General => ReviewFindingSide::General,
-            };
-            match read_snapshot_side(snapshot_dir, &clean_path, fallback_side) {
-                Some(text) if !split_lines(&text).is_empty() => (fallback_side, text),
-                _ => {
-                    return Ok(build_general_finding(
-                        raw,
-                        clean_path,
-                        anchor_verified,
-                        references,
-                    ));
-                }
+    let mut side = raw.side;
+    let (content, from_primary) = match primary {
+        Some(text) if !text.is_empty() => (text, true),
+        _ => match read_fallback_side(snapshot_dir, &clean_path, raw.side) {
+            Some(fb) => {
+                side = fb.side;
+                (fb.content, false)
             }
-        }
+            None => {
+                return Ok(build_general_finding(raw, clean_path, false, references));
+            }
+        },
     };
 
+    let lines = split_lines(&content);
+    let anchor_verified = from_primary && lines_in_range(&lines, raw.start_line, raw.end_line);
     if raw.start_line <= 0 {
         return Ok(build_general_finding(
             raw,
@@ -62,15 +52,13 @@ pub fn verify_and_normalize_finding_on_disk(
             references,
         ));
     }
-    let max_lines = split_lines(&content).len();
-    let max_i32 = i32::try_from(max_lines).unwrap_or(i32::MAX);
+    let max_i32 = i32::try_from(lines.len()).unwrap_or(i32::MAX);
     let start_line = raw.start_line.min(max_i32);
     let end_line = raw.end_line.max(start_line).min(max_i32);
-    let code_snippet = extract_line_snippet(&content, start_line, end_line);
+    let code_snippet = extract_line_snippet(&lines, start_line, end_line);
     if code_snippet.is_empty() {
         side = ReviewFindingSide::General;
     }
-    content.clear();
 
     Ok(VerifiedFinding {
         title: raw.title.trim().to_string(),
@@ -114,6 +102,31 @@ fn build_general_finding(
     }
 }
 
+struct SnapshotFallback {
+    side: ReviewFindingSide,
+    content: String,
+}
+
+fn read_fallback_side(
+    snapshot_dir: &Path,
+    clean_path: &str,
+    primary_side: ReviewFindingSide,
+) -> Option<SnapshotFallback> {
+    let fallback_side = match primary_side {
+        ReviewFindingSide::After => ReviewFindingSide::Before,
+        ReviewFindingSide::Before => ReviewFindingSide::After,
+        ReviewFindingSide::General => return None,
+    };
+    let text = read_snapshot_side(snapshot_dir, clean_path, fallback_side)?;
+    if text.is_empty() {
+        return None;
+    }
+    Some(SnapshotFallback {
+        side: fallback_side,
+        content: text,
+    })
+}
+
 fn read_snapshot_side(
     snapshot_dir: &Path,
     clean_path: &str,
@@ -135,8 +148,7 @@ fn read_snapshot_side(
     fs::read_to_string(path).ok()
 }
 
-fn lines_in_range(content: &str, start_line: i32, end_line: i32) -> bool {
-    let lines = split_lines(content);
+fn lines_in_range(lines: &[&str], start_line: i32, end_line: i32) -> bool {
     if lines.is_empty() {
         return false;
     }
@@ -155,8 +167,7 @@ fn split_lines(content: &str) -> Vec<&str> {
         .collect()
 }
 
-fn extract_line_snippet(content: &str, start_line: i32, end_line: i32) -> String {
-    let lines = split_lines(content);
+fn extract_line_snippet(lines: &[&str], start_line: i32, end_line: i32) -> String {
     if lines.is_empty() || start_line < 1 {
         return String::new();
     }

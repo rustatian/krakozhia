@@ -6,5 +6,6 @@ pub mod config;
 pub mod env;
 pub mod isolate;
 pub mod progress;
+pub mod review;
 pub mod runner;
 pub mod workspace;

@@ -3,24 +3,26 @@
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, SystemTime};
 
 use krakozhia_artifacts::{
     ArtifactError, ArtifactKey, ArtifactStore, create_dir_all_private, extract_repo_snapshot_async,
-    extract_skills_bundle_async, remove_read_only_tree, write_under_root,
+    extract_skills_bundle, remove_read_only_tree, write_under_root,
 };
 use krakozhia_protocol::lang::normalize_language;
 use krakozhia_protocol::skill::{SkillsBundleEntry, SkillsBundleManifest, skill_matches_any_path};
 use krakozhia_protocol::temporal::ReviewActivityContext;
 use serde_json::json;
 use thiserror::Error;
-use tokio::sync::Mutex;
 use uuid::Uuid;
 
 /// Embedded bundled `krakozhia` skill written into every reviewer workspace.
 pub const KRAKOZHIA_SKILL_MD: &str = include_str!("../../../skills/krakozhia/SKILL.md");
 
 const DEFAULT_CATALOG_INTRO: &str = "Consult any skill below whose domain, language, or framework matches the reviewed diff. Read its `SKILL.md` and relevant files under its `references/` directory before reporting findings in that domain.";
+const STALE_TMP_MAX_AGE: Duration = Duration::from_secs(5 * 60);
+const STALE_BUNDLE_MAX_AGE: Duration = Duration::from_secs(30 * 60);
 
 /// Error returned while refreshing skills or materializing a full-repo review job.
 #[derive(Debug, Error)]
@@ -42,6 +44,14 @@ struct CachedBundleState {
     manifest: SkillsBundleManifest,
 }
 
+/// Resolved extracted skills directory and parsed manifest.
+pub struct CachedSkillsBundle {
+    /// Directory holding extracted skill folders and `manifest.json`.
+    pub dir: PathBuf,
+    /// Parsed bundle manifest.
+    pub manifest: SkillsBundleManifest,
+}
+
 /// Caches the single `skills/bundle.tar.zst` archive under `<work_root>/_skills_bundle` by ETag.
 #[derive(Clone)]
 pub struct SkillsBundleCache {
@@ -58,65 +68,148 @@ impl SkillsBundleCache {
         }
     }
 
-    /// Ensures the extracted bundle matches the current RustFS ETag and returns matched skills.
+    /// Ensures the extracted bundle matches the current RustFS ETag without holding a lock across I/O.
     pub async fn refresh(
         &self,
         artifacts: &ArtifactStore,
-    ) -> Result<(PathBuf, SkillsBundleManifest), WorkspaceError> {
+    ) -> Result<CachedSkillsBundle, WorkspaceError> {
         let key = ArtifactKey::skills_bundle();
         let remote_etag = artifacts.head_etag(&key).await?;
         let Some(etag) = remote_etag else {
-            return Ok((self.root.clone(), SkillsBundleManifest::default()));
+            return Ok(CachedSkillsBundle {
+                dir: self.root.clone(),
+                manifest: SkillsBundleManifest::default(),
+            });
         };
 
-        let mut guard = self.state.lock().await;
-        if let Some(current) = guard.as_ref()
-            && current.etag == etag
-            && current.dir.exists()
+        let cached = {
+            let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            guard
+                .as_ref()
+                .filter(|current| current.etag == etag)
+                .map(|current| (current.dir.clone(), current.manifest.clone()))
+        };
+        if let Some((dir, manifest)) = cached {
+            let check_dir = dir.clone();
+            let exists = tokio::task::spawn_blocking(move || check_dir.is_dir()).await?;
+            if exists {
+                return Ok(CachedSkillsBundle { dir, manifest });
+            }
+        }
+
+        let target_name = sanitize_segment(&etag);
+        let target_dir = self.root.join(&target_name);
+        let check_target = target_dir.clone();
+        if let Some(manifest) = tokio::task::spawn_blocking(
+            move || -> Result<Option<SkillsBundleManifest>, WorkspaceError> {
+                let manifest_path = check_target.join("manifest.json");
+                match fs::read_to_string(&manifest_path) {
+                    Ok(raw) => {
+                        let parsed: SkillsBundleManifest = serde_json::from_str(&raw)
+                            .map_err(|err| WorkspaceError::Artifact(ArtifactError::Json(err)))?;
+                        Ok(Some(parsed))
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                    Err(err) => Err(WorkspaceError::Io(err)),
+                }
+            },
+        )
+        .await??
         {
-            return Ok((current.dir.clone(), current.manifest.clone()));
+            self.store_cached(etag, target_dir.clone(), manifest.clone());
+            return Ok(CachedSkillsBundle {
+                dir: target_dir,
+                manifest,
+            });
         }
 
         let bytes = artifacts.get_bytes(&key).await?;
-        let target_dir = self.root.join(sanitize_segment(&etag));
-        if !target_dir.exists() {
-            let tmp_dir = self.root.join(format!(".tmp-{}", Uuid::new_v4().simple()));
-            let manifest = extract_skills_bundle_async(bytes, tmp_dir.clone()).await?;
-            let final_dir = target_dir.clone();
-            tokio::task::spawn_blocking(move || -> Result<(), WorkspaceError> {
-                if let Some(parent) = final_dir.parent() {
-                    create_dir_all_private(parent)?;
-                }
-                if let Err(err) = fs::rename(&tmp_dir, &final_dir) {
-                    remove_read_only_tree(&tmp_dir);
-                    if !final_dir.exists() {
-                        return Err(WorkspaceError::Io(err));
+        let root = self.root.clone();
+        let final_dir = target_dir.clone();
+        let keep_name = target_name;
+        let manifest =
+            tokio::task::spawn_blocking(move || -> Result<SkillsBundleManifest, WorkspaceError> {
+                create_dir_all_private(&root)?;
+                let tmp_dir = root.join(format!(".tmp-{}", Uuid::new_v4().simple()));
+                let extracted = match extract_skills_bundle(&bytes, &tmp_dir) {
+                    Ok(manifest) => manifest,
+                    Err(err) => {
+                        remove_read_only_tree(&tmp_dir);
+                        return Err(WorkspaceError::Artifact(err));
                     }
-                }
-                Ok(())
+                };
+                let resolved = match fs::rename(&tmp_dir, &final_dir) {
+                    Ok(()) => extracted,
+                    Err(err) => {
+                        remove_read_only_tree(&tmp_dir);
+                        let manifest_path = final_dir.join("manifest.json");
+                        if let Ok(raw) = fs::read_to_string(&manifest_path) {
+                            serde_json::from_str(&raw)
+                                .map_err(|e| WorkspaceError::Artifact(ArtifactError::Json(e)))?
+                        } else {
+                            return Err(WorkspaceError::Io(err));
+                        }
+                    }
+                };
+                prune_stale_bundle_entries(
+                    &root,
+                    &keep_name,
+                    STALE_TMP_MAX_AGE,
+                    STALE_BUNDLE_MAX_AGE,
+                );
+                Ok(resolved)
             })
             .await??;
-            *guard = Some(CachedBundleState {
-                etag,
-                dir: target_dir.clone(),
-                manifest: manifest.clone(),
-            });
-            return Ok((target_dir, manifest));
-        }
 
-        let manifest_path = target_dir.join("manifest.json");
-        let manifest: SkillsBundleManifest = tokio::task::spawn_blocking(move || {
-            let raw = fs::read_to_string(manifest_path)?;
-            serde_json::from_str(&raw)
-                .map_err(|err| WorkspaceError::Artifact(ArtifactError::Json(err)))
+        self.store_cached(etag, target_dir.clone(), manifest.clone());
+        Ok(CachedSkillsBundle {
+            dir: target_dir,
+            manifest,
         })
-        .await??;
+    }
+
+    fn store_cached(&self, etag: String, dir: PathBuf, manifest: SkillsBundleManifest) {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         *guard = Some(CachedBundleState {
             etag,
-            dir: target_dir.clone(),
-            manifest: manifest.clone(),
+            dir,
+            manifest,
         });
-        Ok((target_dir, manifest))
+    }
+}
+
+fn prune_stale_bundle_entries(
+    root: &Path,
+    keep_name: &str,
+    tmp_max_age: Duration,
+    bundle_max_age: Duration,
+) {
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    let now = SystemTime::now();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if name_str == keep_name {
+            continue;
+        }
+        let max_age = if name_str.starts_with(".tmp-") {
+            tmp_max_age
+        } else {
+            bundle_max_age
+        };
+        let is_stale = entry
+            .metadata()
+            .ok()
+            .and_then(|meta| meta.modified().ok())
+            .and_then(|mtime| now.duration_since(mtime).ok())
+            .is_some_and(|age| age >= max_age);
+        if is_stale {
+            remove_read_only_tree(&entry.path());
+        }
     }
 }
 
@@ -193,14 +286,14 @@ pub struct JobWorkspace {
     pub job_dir: PathBuf,
     /// Full repository directory passed as CLI `cwd` (`<job_dir>/repo`).
     pub repo_dir: PathBuf,
+    /// Optional previous revision repository directory for delta audits (`<job_dir>/base/repo`).
+    pub base_repo_dir: Option<PathBuf>,
     /// Read-only materialized `review.json` path.
     pub review_json_path: PathBuf,
     /// Optional materialized `DESIGN_DOC.md` path.
     pub design_doc_path: Option<PathBuf>,
     /// Optional materialized `PRIOR_TRIAGE.md` path.
     pub prior_triage_path: Option<PathBuf>,
-    /// Optional materialized `BUNDLES.md` path.
-    pub bundles_md_path: Option<PathBuf>,
     /// Materialized `KRAKOZHIA_SKILL.md` path.
     pub krakozhia_skill_path: PathBuf,
     /// Materialized `HOST_SKILLS.md` path.
@@ -217,7 +310,7 @@ impl JobWorkspace {
     }
 }
 
-/// Downloads `reviews/{id}/rev-{n}.tar.zst`, extracts `repo/` and `before/`, and writes guidance files.
+/// Downloads `reviews/{id}/rev-{n}.tar.zst`, optional base snapshot, and writes guidance files.
 pub async fn materialize_repo_job(
     work_root: &Path,
     artifacts: &ArtifactStore,
@@ -237,14 +330,17 @@ pub async fn materialize_repo_job(
 
     extract_repo_snapshot_async(snap_bytes, job_dir.clone()).await?;
 
-    let skill_entries: Vec<(SkillsBundleEntry, PathBuf)> = skills
-        .iter()
-        .filter_map(|sk| {
-            let dir = bundle_root.join(&sk.name);
-            dir.exists().then(|| (sk.clone(), dir))
-        })
-        .collect();
-    let skill_dirs: Vec<PathBuf> = skill_entries.iter().map(|(_, d)| d.clone()).collect();
+    let base_repo_dir = if let Some(raw_base_key) = ctx.base_snapshot_key.as_deref()
+        && !raw_base_key.trim().is_empty()
+    {
+        let base_key = ArtifactKey::parse(raw_base_key)?;
+        let base_bytes = artifacts.get_bytes(&base_key).await?;
+        let base_dir = job_dir.join("base");
+        extract_repo_snapshot_async(base_bytes, base_dir.clone()).await?;
+        Some(base_dir.join("repo"))
+    } else {
+        None
+    };
 
     let review_json_bytes = serde_json::to_vec_pretty(&json!({
         "review_id": ctx.review_id,
@@ -260,21 +356,28 @@ pub async fn materialize_repo_job(
         "step_summary_md": ctx.step_summary_md,
         "tests": ctx.tests,
     }))
-    .unwrap_or_default();
+    .map_err(|err| WorkspaceError::Artifact(ArtifactError::Json(err)))?;
 
-    let design_doc_md = ctx.design_doc_md.clone();
-    let bundles_md = ctx.bundles_md.clone();
     let prior_triage_md = ctx.prior_triage_md.clone();
     let setup_job_dir = job_dir.clone();
-    let setup_skill_dirs = skill_dirs.clone();
+    let setup_bundle_root = bundle_root.to_path_buf();
+    let setup_skills = skills.to_vec();
     let written =
         tokio::task::spawn_blocking(move || -> Result<WrittenGuidance, WorkspaceError> {
+            let skill_entries: Vec<(SkillsBundleEntry, PathBuf)> = setup_skills
+                .into_iter()
+                .filter_map(|sk| {
+                    let dir = setup_bundle_root.join(&sk.name);
+                    dir.is_dir().then_some((sk, dir))
+                })
+                .collect();
+            let skill_dirs: Vec<PathBuf> = skill_entries.iter().map(|(_, d)| d.clone()).collect();
+
             write_under_root(&setup_job_dir, "review.json", &review_json_bytes, 0o400)?;
             let review_json_path = setup_job_dir.join("review.json");
 
-            let design_doc_path =
-                write_optional_md(&setup_job_dir, "DESIGN_DOC.md", &design_doc_md)?;
-            let bundles_md_path = write_optional_md(&setup_job_dir, "BUNDLES.md", &bundles_md)?;
+            let design_candidate = setup_job_dir.join("DESIGN_DOC.md");
+            let design_doc_path = design_candidate.is_file().then_some(design_candidate);
             let prior_triage_path =
                 write_optional_md(&setup_job_dir, "PRIOR_TRIAGE.md", &prior_triage_md)?;
 
@@ -287,41 +390,41 @@ pub async fn materialize_repo_job(
             )?;
             let krakozhia_skill_path = setup_job_dir.join("KRAKOZHIA_SKILL.md");
 
-            let catalog = render_catalog(&krakozhia_skill_path, &setup_skill_dirs, &skill_entries);
+            let catalog = render_catalog(&krakozhia_skill_path, &skill_dirs, &skill_entries);
             write_under_root(&setup_job_dir, "HOST_SKILLS.md", catalog.as_bytes(), 0o400)?;
             let host_skills_path = setup_job_dir.join("HOST_SKILLS.md");
 
             Ok(WrittenGuidance {
                 review_json_path,
                 design_doc_path,
-                bundles_md_path,
                 prior_triage_path,
                 krakozhia_skill_path,
                 host_skills_path,
+                skill_dirs,
             })
         })
         .await??;
 
     Ok(JobWorkspace {
         repo_dir: job_dir.join("repo"),
+        base_repo_dir,
         job_dir,
         review_json_path: written.review_json_path,
         design_doc_path: written.design_doc_path,
         prior_triage_path: written.prior_triage_path,
-        bundles_md_path: written.bundles_md_path,
         krakozhia_skill_path: written.krakozhia_skill_path,
         host_skills_path: written.host_skills_path,
-        skill_dirs,
+        skill_dirs: written.skill_dirs,
     })
 }
 
 struct WrittenGuidance {
     review_json_path: PathBuf,
     design_doc_path: Option<PathBuf>,
-    bundles_md_path: Option<PathBuf>,
     prior_triage_path: Option<PathBuf>,
     krakozhia_skill_path: PathBuf,
     host_skills_path: PathBuf,
+    skill_dirs: Vec<PathBuf>,
 }
 
 fn write_optional_md(
@@ -391,9 +494,94 @@ fn sanitize_segment(raw: &str) -> String {
             }
         })
         .collect();
-    if clean.is_empty() {
+    if matches!(clean.as_str(), "" | "." | "..") {
         "item".to_string()
     } else {
         clean
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use krakozhia_protocol::temporal::AuditManifestGate;
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[test]
+    fn sanitize_segment_rejects_empty_and_dot_traversal() {
+        for raw in ["", "   ", ".", "..", " .. "] {
+            assert_eq!(sanitize_segment(raw), "item", "input {raw:?}");
+        }
+        assert_eq!(sanitize_segment("a/b:c"), "a_b_c");
+    }
+
+    #[test]
+    fn filter_bundle_skills_respects_explicit_project_language_path_and_lens() {
+        let manifest = SkillsBundleManifest {
+            skills: vec![
+                SkillsBundleEntry {
+                    name: "rust-core".to_string(),
+                    languages: vec!["rust".to_string()],
+                    lenses: vec!["correctness-security".to_string()],
+                    ..Default::default()
+                },
+                SkillsBundleEntry {
+                    name: "other-project".to_string(),
+                    project: "other".to_string(),
+                    ..Default::default()
+                },
+                SkillsBundleEntry {
+                    name: "workflow-only".to_string(),
+                    path_patterns: vec!["**/workflows/**".to_string()],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let ctx = ReviewActivityContext {
+            project: "krakozhia".to_string(),
+            gate: AuditManifestGate {
+                languages: vec!["Rust".to_string()],
+                touched_paths: vec!["crates/server/src/workflows/review.rs".to_string()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let matched: Vec<String> =
+            filter_bundle_skills(&manifest, &ctx, None, Some("correctness-security"))
+                .into_iter()
+                .map(|s| s.name)
+                .collect();
+        assert_eq!(matched, vec!["rust-core", "workflow-only"]);
+
+        let wrong_lens = filter_bundle_skills(&manifest, &ctx, None, Some("infra-ops"));
+        assert_eq!(
+            wrong_lens.into_iter().map(|s| s.name).collect::<Vec<_>>(),
+            vec!["workflow-only"]
+        );
+
+        let explicit =
+            filter_bundle_skills(&manifest, &ctx, Some(&["OTHER-PROJECT".to_string()]), None);
+        assert_eq!(explicit.len(), 1);
+        assert_eq!(explicit[0].name, "other-project");
+    }
+
+    #[test]
+    fn prune_stale_bundle_entries_removes_stale_tmp_and_old_etags_but_keeps_active() {
+        let tmp = TempDir::new().unwrap();
+        let active = tmp.path().join("etag-active");
+        let stale_old = tmp.path().join("etag-old");
+        let stale_tmp = tmp.path().join(".tmp-abandoned");
+        fs::create_dir_all(&active).unwrap();
+        fs::create_dir_all(&stale_old).unwrap();
+        fs::create_dir_all(&stale_tmp).unwrap();
+
+        prune_stale_bundle_entries(tmp.path(), "etag-active", Duration::ZERO, Duration::ZERO);
+
+        assert!(active.is_dir());
+        assert!(!stale_old.exists());
+        assert!(!stale_tmp.exists());
     }
 }

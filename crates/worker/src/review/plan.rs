@@ -6,8 +6,7 @@ use krakozhia_protocol::audit::{AuditPlan, SpecialistLens};
 use krakozhia_protocol::skill::SkillsBundleEntry;
 use krakozhia_protocol::temporal::{AuditManifestGate, PlannedSpecialist, SkippedSpecialist};
 
-use crate::bundles::clean_posix_path;
-use crate::lenses::MAX_ACTIVE_SPECIALIST_LENSES;
+use super::lenses::MAX_ACTIVE_SPECIALIST_LENSES;
 
 /// Maximum planner focus bullets kept per specialist lens.
 pub const MAX_FOCUS_BULLETS_PER_LENS: usize = 6;
@@ -25,13 +24,12 @@ pub struct ValidatedPlan {
     pub skipped: Vec<SkippedSpecialist>,
 }
 
-/// Validates raw LLM planner output against fixed lenses, valid bundles, and eligible skills.
+/// Validates raw LLM planner output against fixed lenses and eligible skills.
 pub fn validate_plan_to_steps(
     raw: &AuditPlan,
     gate: &AuditManifestGate,
     candidate_skills: &[SkillsBundleEntry],
 ) -> Result<ValidatedPlan, String> {
-    let valid_bundles: BTreeSet<&str> = gate.bundles.iter().map(|b| b.id.as_str()).collect();
     let skill_lenses: BTreeMap<&str, &[String]> = candidate_skills
         .iter()
         .map(|sk| (sk.name.as_str(), sk.lenses.as_slice()))
@@ -77,7 +75,6 @@ pub fn validate_plan_to_steps(
         steps.push(PlannedSpecialist {
             lens,
             focus_bullets: clean_strings_limit(&item.focus_bullets, MAX_FOCUS_BULLETS_PER_LENS),
-            target_bundles: filter_valid_bundles(&item.target_bundles, &valid_bundles),
             assigned_skills: filter_valid_lens_skills(
                 &item.assigned_skills,
                 lens.as_str(),
@@ -109,7 +106,7 @@ pub fn validate_plan_to_steps(
     })
 }
 
-/// Builds a deterministic rule-based specialist plan from Stage 0 gate metadata.
+/// Builds a deterministic rule-based specialist plan from diff metadata.
 pub fn build_deterministic_fallback_steps(
     gate: &AuditManifestGate,
     candidate_skills: &[SkillsBundleEntry],
@@ -129,7 +126,6 @@ pub fn build_deterministic_fallback_steps(
         };
     }
 
-    let bundles: Vec<String> = gate.bundles.iter().map(|b| b.id.clone()).collect();
     let has_infra = gate.touched_paths.iter().any(|p| is_infra_path(p));
     let has_perf = gate.touched_paths.iter().any(|p| is_perf_systems_path(p))
         || gate.languages.iter().any(|lang| {
@@ -165,7 +161,6 @@ pub fn build_deterministic_fallback_steps(
         .map(|lens| PlannedSpecialist {
             lens,
             focus_bullets: Vec::new(),
-            target_bundles: bundles.clone(),
             assigned_skills: default_skills_for_lens(candidate_skills, lens.as_str()),
         })
         .collect();
@@ -260,20 +255,6 @@ fn clean_strings_limit(input: &[String], limit: usize) -> Vec<String> {
     out
 }
 
-fn filter_valid_bundles(requested: &[String], valid: &BTreeSet<&str>) -> Vec<String> {
-    if requested.is_empty() || valid.is_empty() {
-        return Vec::new();
-    }
-    let mut seen = BTreeSet::new();
-    for raw in requested {
-        let id = raw.trim().to_ascii_uppercase();
-        if valid.contains(id.as_str()) {
-            seen.insert(id);
-        }
-    }
-    seen.into_iter().collect()
-}
-
 fn filter_valid_lens_skills(
     requested: &[String],
     lens: &str,
@@ -305,8 +286,12 @@ fn default_skills_for_lens(candidates: &[SkillsBundleEntry], lens: &str) -> Vec<
     seen.into_iter().collect()
 }
 
+fn normalize_lower_path(raw: &str) -> String {
+    raw.trim().replace('\\', "/").to_ascii_lowercase()
+}
+
 fn is_infra_path(raw: &str) -> bool {
-    let p = clean_posix_path(raw).to_ascii_lowercase();
+    let p = normalize_lower_path(raw);
     let base = p.rsplit_once('/').map_or(p.as_str(), |(_, f)| f);
     if base == "dockerfile"
         || base.starts_with("dockerfile.")
@@ -327,7 +312,7 @@ fn is_infra_path(raw: &str) -> bool {
 }
 
 fn is_perf_systems_path(raw: &str) -> bool {
-    let p = clean_posix_path(raw).to_ascii_lowercase();
+    let p = normalize_lower_path(raw);
     let ext = p.rsplit_once('.').map_or("", |(_, e)| e);
     if matches!(ext, "c" | "h" | "cc" | "cpp" | "rs" | "sql") {
         return true;
@@ -355,19 +340,13 @@ mod tests {
                 AuditPlanSelected {
                     lens: "tests-verification".to_string(),
                     node_key: "agy:tests-verification".to_string(),
-                    model: String::new(),
-                    reasoning_effort: String::new(),
                     focus_bullets: vec![],
-                    target_bundles: vec![],
                     assigned_skills: vec![],
                 },
                 AuditPlanSelected {
                     lens: "standards-simplification".to_string(),
                     node_key: "agy:standards-simplification".to_string(),
-                    model: String::new(),
-                    reasoning_effort: String::new(),
                     focus_bullets: vec!["Check wording".to_string()],
-                    target_bundles: vec!["B99".to_string()],
                     assigned_skills: vec![],
                 },
             ],
@@ -376,7 +355,6 @@ mod tests {
         let clean = validate_plan_to_steps(&raw, &docs_gate, &[]).unwrap();
         assert_eq!(clean.steps.len(), 1);
         assert_eq!(clean.steps[0].lens, SpecialistLens::StandardsSimplification);
-        assert!(clean.steps[0].target_bundles.is_empty());
 
         let rust_gate = AuditManifestGate {
             touched_paths: vec!["crates/store/src/lib.rs".to_string()],

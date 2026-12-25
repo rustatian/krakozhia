@@ -31,8 +31,6 @@ const BASE_ALLOWED_ENV_KEYS: &[&str] = &[
     "HTTPS_PROXY",
     "ALL_PROXY",
     "NO_PROXY",
-    "KRAKOZHIA_CONFIG",
-    "KRAKOZHIA_URL",
     "AGY_CLI_DISABLE_AUTO_UPDATE",
 ];
 

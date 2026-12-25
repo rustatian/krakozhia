@@ -3,12 +3,11 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use futures::future::{LocalBoxFuture, try_join_all};
-use krakozhia_artifacts::{ArtifactStore, create_dir_all_private};
+use krakozhia_artifacts::{ArtifactError, ArtifactStore, create_dir_all_private};
 use krakozhia_protocol::audit::SpecialistLens;
 use krakozhia_protocol::temporal::{
     ACTIVITY_CODEX_REVIEW, ACTIVITY_PLAN_REVIEW, ACTIVITY_REVIEW_CORRECTNESS_SECURITY,
@@ -17,12 +16,12 @@ use krakozhia_protocol::temporal::{
     ACTIVITY_SYNTHESIZE_FINDINGS, CodexReviewInput, GeneralReviewInput, PlanOutcome,
     PlanReviewInput, SpecialistReviewInput, StepOutcome, SynthesisOutcome, SynthesizeInput,
 };
-use krakozhia_protocol::temporal_client::normalize_temporal_endpoint;
-use temporalio_client::{Client, ClientOptions, Connection, ConnectionOptions, TlsOptions, Url};
+use krakozhia_protocol::temporal_client::{TemporalClientError, connect_temporal_client};
 use temporalio_macros::activities;
 use temporalio_sdk::activities::{ActivityContext, ActivityError};
 use temporalio_sdk::runtime::worker_tuner::{FixedSizeSlotSupplier, TunerHolder};
 use temporalio_sdk::{Runtime, Worker, WorkerOptions};
+use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{ReviewerKind, WorkerConfig, reviewer_task_queue};
@@ -35,6 +34,34 @@ pub mod specialist;
 pub mod synthesizer;
 
 const WORKER_GRACEFUL_SHUTDOWN: Duration = Duration::from_secs(20 * 60);
+
+/// Error returned while initializing or running Temporal worker queue pollers.
+#[derive(Debug, Error)]
+pub enum WorkerRunError {
+    /// Work root setup error.
+    #[error("{0}")]
+    Artifact(#[from] ArtifactError),
+    /// Filesystem I/O failure.
+    #[error("{0}")]
+    Io(#[from] std::io::Error),
+    /// Configured reviewer CLI executable could not be resolved.
+    #[error("reviewer {reviewer:?} executable {command:?} not found: {source}")]
+    ExecutableNotFound {
+        /// Reviewer backend name.
+        reviewer: &'static str,
+        /// Configured command or path.
+        command: String,
+        /// Underlying lookup error.
+        #[source]
+        source: std::io::Error,
+    },
+    /// Temporal client connection error.
+    #[error("{0}")]
+    TemporalClient(#[from] TemporalClientError),
+    /// Temporal SDK runtime or worker failure.
+    #[error("{0}")]
+    Runtime(String),
+}
 
 /// Shared worker dependencies cloned into every activity invocation.
 #[derive(Clone)]
@@ -190,7 +217,7 @@ pub async fn run_workers(
     config: WorkerConfig,
     artifacts: ArtifactStore,
     shutdown: CancellationToken,
-) -> anyhow::Result<()> {
+) -> Result<(), WorkerRunError> {
     create_dir_all_private(&config.work_root)?;
     let work_root = if config.work_root.is_absolute() {
         config.work_root.clone()
@@ -206,30 +233,19 @@ pub async fn run_workers(
             ReviewerKind::Agy => &cfg.agy_cmd,
             ReviewerKind::Codex => &cfg.codex_cmd,
         };
-        let path = resolve_executable(raw_cmd).map_err(|err| {
-            anyhow::anyhow!(
-                "reviewer {:?} executable {raw_cmd:?} not found: {err}",
-                kind.as_str()
-            )
-        })?;
+        let path =
+            resolve_executable(raw_cmd).map_err(|source| WorkerRunError::ExecutableNotFound {
+                reviewer: kind.as_str(),
+                command: raw_cmd.clone(),
+                source,
+            })?;
         resolved_bins.insert(kind, path);
     }
 
-    let ep = normalize_temporal_endpoint(&cfg.temporal_address)?;
-    let target_url = Url::from_str(&ep.url)?;
-    let conn_opts = if ep.use_tls {
-        ConnectionOptions::new(target_url)
-            .tls_options(TlsOptions::default())
-            .build()
-    } else {
-        ConnectionOptions::new(target_url).build()
-    };
-    let runtime = Runtime::from_current_tokio(Default::default())?;
-    let connection = Connection::connect(conn_opts).await?;
-    let temporal_client = Client::new(
-        connection,
-        ClientOptions::new(cfg.temporal_namespace.clone()).build(),
-    )?;
+    let runtime = Runtime::from_current_tokio(Default::default())
+        .map_err(|err| WorkerRunError::Runtime(err.to_string()))?;
+    let temporal_client =
+        connect_temporal_client(&cfg.temporal_address, &cfg.temporal_namespace).await?;
 
     let state = Arc::new(WorkerState {
         artifacts,
@@ -238,7 +254,7 @@ pub async fn run_workers(
         resolved_bins: Arc::new(resolved_bins),
     });
 
-    let mut worker_futures: Vec<LocalBoxFuture<'_, Result<(), anyhow::Error>>> = Vec::new();
+    let mut worker_futures: Vec<LocalBoxFuture<'_, Result<(), WorkerRunError>>> = Vec::new();
     for &kind in &cfg.reviewers {
         let queue = reviewer_task_queue(&cfg.reviewer_queue_prefix, kind);
         let concurrency = cfg.concurrency_for(kind);
@@ -263,7 +279,8 @@ pub async fn run_workers(
                 })
                 .build(),
         };
-        let worker = Worker::new(&runtime, temporal_client.clone(), worker_options)?;
+        let worker = Worker::new(&runtime, temporal_client.clone(), worker_options)
+            .map_err(|err| WorkerRunError::Runtime(err.to_string()))?;
         tracing::info!(
             task_queue = %queue,
             reviewer = kind.as_str(),
@@ -275,7 +292,9 @@ pub async fn run_workers(
             let res = worker.run_until(queue_shutdown.cancelled()).await;
             if let Err(err) = res {
                 queue_shutdown.cancel();
-                return Err(anyhow::anyhow!("worker queue {queue} stopped: {err}"));
+                return Err(WorkerRunError::Runtime(format!(
+                    "worker queue {queue} stopped: {err}"
+                )));
             }
             Ok(())
         }));

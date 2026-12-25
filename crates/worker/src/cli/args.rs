@@ -183,3 +183,89 @@ fn build_agy_args(opts: &ReviewerRunOptions) -> Vec<String> {
     }
     args
 }
+
+#[cfg(test)]
+mod tests {
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[test]
+    fn codex_and_agy_args_and_effort_profile_match_contract() {
+        let fresh_codex = build_reviewer_command_args(&ReviewerRunOptions {
+            reviewer: ReviewerKind::Codex,
+            model: "gpt-6.3-astra".to_string(),
+            enable_subagents: true,
+            codex_profile: "krakozhia-xhigh".to_string(),
+            prompt: "review".to_string(),
+            work_dir: PathBuf::from("/work/repo"),
+            schema_path: Some(PathBuf::from("/work/schema.json")),
+            out_file: Some(PathBuf::from("/work/out.json")),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(fresh_codex[0], "exec");
+        assert!(!fresh_codex.contains(&"resume".to_string()));
+        assert!(fresh_codex.windows(2).any(|w| w == ["-C", "/work/repo"]));
+        assert!(fresh_codex.contains(&"--subagents".to_string()));
+        assert!(
+            fresh_codex
+                .windows(2)
+                .any(|w| w == ["-p", "krakozhia-xhigh"])
+        );
+        assert!(
+            fresh_codex
+                .windows(2)
+                .any(|w| w == ["-o", "/work/out.json"])
+        );
+
+        let resume_codex = build_reviewer_command_args(&ReviewerRunOptions {
+            reviewer: ReviewerKind::Codex,
+            model: "gpt-6.3-astra".to_string(),
+            enable_subagents: true,
+            codex_profile: "krakozhia-xhigh".to_string(),
+            prompt: "continue".to_string(),
+            work_dir: PathBuf::from("/work/repo"),
+            resume_session_id: "sess-1".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(&resume_codex[..2], ["exec", "resume"]);
+        assert!(!resume_codex.contains(&"-C".to_string()));
+        assert!(!resume_codex.contains(&"--subagents".to_string()));
+        assert_eq!(
+            &resume_codex[resume_codex.len() - 2..],
+            ["sess-1", "continue"]
+        );
+
+        let agy = build_reviewer_command_args(&ReviewerRunOptions {
+            reviewer: ReviewerKind::Agy,
+            agy_mode: "plan".to_string(),
+            model: "gemini-helium-xhigh".to_string(),
+            prompt: "check".to_string(),
+            ref_dir: PathBuf::from("/work/job"),
+            skill_dirs: vec![PathBuf::from("/work/skills/rust")],
+            schema_path: Some(PathBuf::from("/work/schema.json")),
+            resume_session_id: "conv-1".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(agy.windows(2).any(|w| w == ["--add-dir", "/work/job"]));
+        assert!(
+            agy.windows(2)
+                .any(|w| w == ["--add-dir", "/work/skills/rust"])
+        );
+        assert!(agy.windows(2).any(|w| w == ["-r", "conv-1"]));
+        assert!(!agy.contains(&"-o".to_string()));
+
+        let tmp = TempDir::new().unwrap();
+        let profile = ensure_codex_effort_profile(tmp.path(), "XHigh").unwrap();
+        assert_eq!(profile.as_deref(), Some("krakozhia-xhigh"));
+        let toml = fs::read_to_string(tmp.path().join("krakozhia-xhigh.config.toml")).unwrap();
+        assert_eq!(toml, "model_reasoning_effort = \"xhigh\"\n");
+        assert!(matches!(
+            ensure_codex_effort_profile(tmp.path(), "bad effort!"),
+            Err(RunnerError::Invalid(_))
+        ));
+    }
+}
