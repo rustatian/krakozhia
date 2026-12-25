@@ -1,9 +1,11 @@
-FROM docker.io/library/rust:1.100.1-trixie AS rust-build
+FROM registry.fedoraproject.org/fedora-minimal:45 AS rust-build
 WORKDIR /src
+ENV CARGO_HOME=/usr/local/cargo
 
-RUN apt-get update \
- && apt-get install -y --no-install-recommends cmake libprotobuf-dev pkg-config protobuf-compiler \
- && rm -rf /var/lib/apt/lists/*
+RUN microdnf install -y --setopt=install_weak_deps=0 \
+      rust cargo gcc gcc-c++ make cmake pkgconf-pkg-config protobuf-compiler protobuf-devel \
+ && microdnf clean all \
+ && rm -rf /var/cache/dnf /var/cache/libdnf5
 
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
@@ -11,18 +13,18 @@ COPY skills/krakozhia/SKILL.md ./skills/krakozhia/SKILL.md
 
 RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry \
     --mount=type=cache,id=cargo-git,target=/usr/local/cargo/git \
-    --mount=type=cache,id=cargo-target-worker,target=/src/target \
+    --mount=type=cache,id=cargo-target-worker-f45,target=/src/target \
     cargo build --locked --release -p krakozhia-worker --bin krakozhia-worker \
  && mkdir -p /out \
  && install -m 0755 /src/target/release/krakozhia-worker /out/krakozhia-worker
 
-FROM docker.io/library/debian:trixie-slim AS cli-fetch
+FROM registry.fedoraproject.org/fedora-minimal:45 AS cli-fetch
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 ARG AGY_VERSION=1.6.4-4620199824064512
 ARG AGY_SHA256=67034c90fbd89a50bf474a1031c2aef8a4af9233ee9bab085a103636cd417ff0
-RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates curl \
- && rm -rf /var/lib/apt/lists/* \
+RUN microdnf install -y --setopt=install_weak_deps=0 tar gzip \
+ && microdnf clean all \
+ && rm -rf /var/cache/dnf /var/cache/libdnf5 \
  && curl -fsSL "https://storage.googleapis.com/antigravity-public/antigravity-cli/${AGY_VERSION}/linux-x64/cli_linux_x64.tar.gz" -o /tmp/agy.tar.gz \
  && echo "${AGY_SHA256}  /tmp/agy.tar.gz" | sha256sum -c - \
  && tar -xzf /tmp/agy.tar.gz -C /tmp antigravity \
@@ -30,10 +32,10 @@ RUN apt-get update \
  && install -m 0755 /tmp/antigravity /out/agy \
  && rm -f /tmp/agy.tar.gz /tmp/antigravity
 
-FROM docker.io/library/debian:trixie-slim
-RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates git ripgrep tini \
- && rm -rf /var/lib/apt/lists/* \
+FROM registry.fedoraproject.org/fedora-minimal:45
+RUN microdnf install -y --setopt=install_weak_deps=0 ca-certificates git ripgrep tini \
+ && microdnf clean all \
+ && rm -rf /var/cache/dnf /var/cache/libdnf5 \
  && groupadd --gid 65532 worker \
  && useradd --uid 65532 --gid 65532 --home-dir /home/worker --create-home --shell /bin/sh worker \
  && mkdir -p /work /home/worker/.gemini \
@@ -49,10 +51,11 @@ ENV HOME=/home/worker \
 USER 65532:65532
 WORKDIR /work
 
-RUN krakozhia-worker --help >/dev/null \
+RUN command -v sh mkdir install >/dev/null \
+ && krakozhia-worker --help >/dev/null \
  && agy --version \
  && git --version \
  && rg --version
 
 ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/krakozhia-worker"]
-CMD ["--reviewers", "agy", "--work-root", "/work"]
+CMD ["--work-root", "/work"]
