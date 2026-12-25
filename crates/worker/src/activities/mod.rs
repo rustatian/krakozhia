@@ -204,6 +204,10 @@ pub async fn run_workers(
     let mut cfg = config;
     cfg.work_root = work_root.clone();
 
+    let prune_root = work_root.clone();
+    let _ = tokio::task::spawn_blocking(move || crate::workspace::prune_leftover_jobs(&prune_root))
+        .await;
+
     let resolved_bin =
         resolve_executable(&cfg.cli_bin).map_err(|source| WorkerRunError::ExecutableNotFound {
             command: cfg.cli_bin.clone(),

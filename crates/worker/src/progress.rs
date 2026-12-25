@@ -223,3 +223,79 @@ impl<R: ActivityRuntime> HeartbeatReporter<R> {
         }
     }
 }
+
+impl<R: ActivityRuntime> Drop for HeartbeatReporter<R> {
+    fn drop(&mut self) {
+        self.stop.cancel();
+        let bg_task = self
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .bg_task
+            .take();
+        if let Some(task) = bg_task {
+            task.abort();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::SystemTime;
+
+    use super::*;
+
+    #[derive(Clone)]
+    struct CountingRuntime {
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl ActivityRuntime for CountingRuntime {
+        fn attempt(&self) -> u32 {
+            1
+        }
+        fn max_attempts(&self, default: u32) -> u32 {
+            default
+        }
+        fn deadline(&self) -> Option<SystemTime> {
+            None
+        }
+        fn last_heartbeat_session_id(&self) -> String {
+            String::new()
+        }
+        async fn record_heartbeat(&self, _hb: ReviewerHeartbeat) {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+        }
+        fn is_cancelled(&self) -> bool {
+            false
+        }
+        async fn cancelled(&self) {
+            std::future::pending::<()>().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_heartbeat_reporter_cancels_and_aborts_background_task() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let reporter = HeartbeatReporter::start(
+            CountingRuntime {
+                calls: Arc::clone(&calls),
+            },
+            String::new(),
+            "init",
+        )
+        .await;
+        let stop = reporter.stop.clone();
+        let state = Arc::clone(&reporter.state);
+        drop(reporter);
+        assert!(stop.is_cancelled());
+        assert!(
+            state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .bg_task
+                .is_none()
+        );
+    }
+}

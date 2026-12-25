@@ -1,5 +1,6 @@
 //! Single-bundle ETag-cached skills directory and full-repo job materialization.
 
+use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -44,12 +45,36 @@ struct CachedBundleState {
     manifest: SkillsBundleManifest,
 }
 
-/// Resolved extracted skills directory and parsed manifest.
+/// Lease preventing `SkillsBundleCache` from pruning an extracted bundle directory while in use.
+pub struct SkillsBundleLease {
+    name: String,
+    active_leases: Arc<Mutex<HashMap<String, usize>>>,
+}
+
+impl Drop for SkillsBundleLease {
+    fn drop(&mut self) {
+        let mut guard = self
+            .active_leases
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(count) = guard.get_mut(&self.name) {
+            if *count <= 1 {
+                guard.remove(&self.name);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+}
+
+/// Resolved extracted skills directory, parsed manifest, and active pruning lease.
 pub struct CachedSkillsBundle {
     /// Directory holding extracted skill folders and `manifest.json`.
     pub dir: PathBuf,
     /// Parsed bundle manifest.
     pub manifest: SkillsBundleManifest,
+    /// Lease keeping `dir` pinned against stale-bundle pruning until dropped.
+    pub lease: Option<SkillsBundleLease>,
 }
 
 /// Caches the single `skills/bundle.tar.zst` archive under `<work_root>/_skills_bundle` by ETag.
@@ -57,6 +82,7 @@ pub struct CachedSkillsBundle {
 pub struct SkillsBundleCache {
     root: PathBuf,
     state: Arc<Mutex<Option<CachedBundleState>>>,
+    active_leases: Arc<Mutex<HashMap<String, usize>>>,
 }
 
 impl SkillsBundleCache {
@@ -65,6 +91,19 @@ impl SkillsBundleCache {
         Self {
             root: work_root.join("_skills_bundle"),
             state: Arc::new(Mutex::new(None)),
+            active_leases: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    fn acquire_lease(&self, name: &str) -> SkillsBundleLease {
+        let mut guard = self
+            .active_leases
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *guard.entry(name.to_string()).or_insert(0) += 1;
+        SkillsBundleLease {
+            name: name.to_string(),
+            active_leases: Arc::clone(&self.active_leases),
         }
     }
 
@@ -79,8 +118,13 @@ impl SkillsBundleCache {
             return Ok(CachedSkillsBundle {
                 dir: self.root.clone(),
                 manifest: SkillsBundleManifest::default(),
+                lease: None,
             });
         };
+
+        let target_name = sanitize_segment(&etag);
+        // Acquire lease before verifying or extracting so concurrent refreshes never prune this ETag dir.
+        let lease = self.acquire_lease(&target_name);
 
         let cached = {
             let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -93,11 +137,14 @@ impl SkillsBundleCache {
             let check_dir = dir.clone();
             let exists = tokio::task::spawn_blocking(move || check_dir.is_dir()).await?;
             if exists {
-                return Ok(CachedSkillsBundle { dir, manifest });
+                return Ok(CachedSkillsBundle {
+                    dir,
+                    manifest,
+                    lease: Some(lease),
+                });
             }
         }
 
-        let target_name = sanitize_segment(&etag);
         let target_dir = self.root.join(&target_name);
         let check_target = target_dir.clone();
         if let Some(manifest) = tokio::task::spawn_blocking(
@@ -120,6 +167,7 @@ impl SkillsBundleCache {
             return Ok(CachedSkillsBundle {
                 dir: target_dir,
                 manifest,
+                lease: Some(lease),
             });
         }
 
@@ -127,6 +175,7 @@ impl SkillsBundleCache {
         let root = self.root.clone();
         let final_dir = target_dir.clone();
         let keep_name = target_name;
+        let active_leases = Arc::clone(&self.active_leases);
         let manifest =
             tokio::task::spawn_blocking(move || -> Result<SkillsBundleManifest, WorkspaceError> {
                 create_dir_all_private(&root)?;
@@ -151,9 +200,11 @@ impl SkillsBundleCache {
                         }
                     }
                 };
+                let leased = snapshot_leased_names(&active_leases);
                 prune_stale_bundle_entries(
                     &root,
                     &keep_name,
+                    &leased,
                     STALE_TMP_MAX_AGE,
                     STALE_BUNDLE_MAX_AGE,
                 );
@@ -165,6 +216,7 @@ impl SkillsBundleCache {
         Ok(CachedSkillsBundle {
             dir: target_dir,
             manifest,
+            lease: Some(lease),
         })
     }
 
@@ -178,9 +230,15 @@ impl SkillsBundleCache {
     }
 }
 
+fn snapshot_leased_names(active_leases: &Mutex<HashMap<String, usize>>) -> BTreeSet<String> {
+    let guard = active_leases.lock().unwrap_or_else(PoisonError::into_inner);
+    guard.keys().cloned().collect()
+}
+
 fn prune_stale_bundle_entries(
     root: &Path,
     keep_name: &str,
+    leased_names: &BTreeSet<String>,
     tmp_max_age: Duration,
     bundle_max_age: Duration,
 ) {
@@ -193,7 +251,7 @@ fn prune_stale_bundle_entries(
         let Some(name_str) = name.to_str() else {
             continue;
         };
-        if name_str == keep_name {
+        if name_str == keep_name || leased_names.contains(name_str) {
             continue;
         }
         let max_age = if name_str.starts_with(".tmp-") {
@@ -209,6 +267,60 @@ fn prune_stale_bundle_entries(
             .is_some_and(|age| age >= max_age);
         if is_stale {
             remove_read_only_tree(&entry.path());
+        }
+    }
+}
+
+/// Removes leftover `<work_root>/jobs` directories left behind by a previous crash or OOMKill.
+pub fn prune_leftover_jobs(work_root: &Path) {
+    let jobs_root = work_root.join("jobs");
+    if jobs_root.exists() {
+        remove_read_only_tree(&jobs_root);
+    }
+}
+
+fn cleanup_job_dir_sync(job_dir: &Path, jobs_root: &Path) {
+    remove_read_only_tree(job_dir);
+    let mut cur = job_dir.parent();
+    while let Some(dir) = cur {
+        if dir == jobs_root || !dir.starts_with(jobs_root) {
+            break;
+        }
+        if fs::remove_dir(dir).is_err() {
+            break;
+        }
+        cur = dir.parent();
+    }
+}
+
+struct JobDirGuard {
+    job_dir: Option<PathBuf>,
+    jobs_root: PathBuf,
+}
+
+impl JobDirGuard {
+    fn new(job_dir: PathBuf, jobs_root: PathBuf) -> Self {
+        Self {
+            job_dir: Some(job_dir),
+            jobs_root,
+        }
+    }
+
+    fn disarm(&mut self) -> Option<PathBuf> {
+        self.job_dir.take()
+    }
+}
+
+impl Drop for JobDirGuard {
+    fn drop(&mut self) {
+        let Some(dir) = self.job_dir.take() else {
+            return;
+        };
+        let jobs_root = self.jobs_root.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(move || cleanup_job_dir_sync(&dir, &jobs_root));
+        } else {
+            cleanup_job_dir_sync(&dir, &jobs_root);
         }
     }
 }
@@ -303,13 +415,18 @@ pub struct JobWorkspace {
     pub skill_dirs: Vec<PathBuf>,
     /// Matched review skill metadata entries (filtered against full `meta.json` changed paths).
     pub staged_skills: Vec<SkillsBundleEntry>,
+    dir_guard: JobDirGuard,
+    _bundle_lease: Option<SkillsBundleLease>,
 }
 
 impl JobWorkspace {
-    /// Removes the ephemeral per-attempt job directory.
-    pub async fn cleanup(self) {
-        let dir = self.job_dir;
-        let _ = tokio::task::spawn_blocking(move || remove_read_only_tree(&dir)).await;
+    /// Removes the ephemeral per-attempt job directory and empty parent directories.
+    pub async fn cleanup(mut self) {
+        if let Some(dir) = self.dir_guard.disarm() {
+            let jobs_root = self.dir_guard.jobs_root.clone();
+            let _ =
+                tokio::task::spawn_blocking(move || cleanup_job_dir_sync(&dir, &jobs_root)).await;
+        }
     }
 }
 
@@ -323,6 +440,8 @@ pub struct MaterializeJobRequest<'a> {
     pub bundle_root: &'a Path,
     /// Decoded skills bundle manifest.
     pub bundle_manifest: &'a SkillsBundleManifest,
+    /// Optional active skills bundle lease held until workspace cleanup.
+    pub bundle_lease: Option<SkillsBundleLease>,
     /// Inline Temporal activity context.
     pub ctx: &'a ReviewActivityContext,
     /// Node key used for deterministic workspace grouping.
@@ -333,21 +452,21 @@ pub struct MaterializeJobRequest<'a> {
     pub lens_slug: Option<&'a str>,
 }
 
-/// Downloads `reviews/{id}/rev-{n}*.tar.zst`, optional base snapshot, and writes guidance files.
+/// Downloads `reviews/{id}/rev-{n}-{attempt}.tar.zst`, optional base snapshot, and writes guidance files.
 ///
-/// Removes the ephemeral `job_dir` automatically if any step fails after directory creation.
+/// Removes the ephemeral `job_dir` automatically on error, cancellation, or drop.
 pub async fn materialize_repo_job(
     req: MaterializeJobRequest<'_>,
 ) -> Result<JobWorkspace, WorkspaceError> {
     let snap_key = ArtifactKey::parse(&req.ctx.snapshot_key)?;
     let snap_bytes = req.artifacts.get_bytes(&snap_key).await?;
 
-    let job_dir = req
-        .work_root
-        .join("jobs")
+    let jobs_root = req.work_root.join("jobs");
+    let job_dir = jobs_root
         .join(sanitize_segment(&req.ctx.review_id))
         .join(sanitize_segment(req.node_key))
         .join(format!("run-{}", Uuid::new_v4().simple()));
+    let mut dir_guard = JobDirGuard::new(job_dir.clone(), jobs_root.clone());
 
     let setup_result: Result<JobWorkspace, WorkspaceError> = async {
         let meta = extract_repo_snapshot_async(snap_bytes, job_dir.clone()).await?;
@@ -395,7 +514,6 @@ pub async fn materialize_repo_job(
             "revision": req.ctx.revision,
             "summary_md": req.ctx.summary_md,
             "step_summary_md": req.ctx.step_summary_md,
-            "tests": req.ctx.tests,
         }))
         .map_err(|err| WorkspaceError::Artifact(ArtifactError::Json(err)))?;
 
@@ -459,15 +577,25 @@ pub async fn materialize_repo_job(
             host_skills_path: written.host_skills_path,
             skill_dirs: written.skill_dirs,
             staged_skills,
+            dir_guard: JobDirGuard::new(job_dir.clone(), jobs_root.clone()),
+            _bundle_lease: req.bundle_lease,
         })
     }
     .await;
 
-    if setup_result.is_err() {
-        let cleanup_dir = job_dir;
-        let _ = tokio::task::spawn_blocking(move || remove_read_only_tree(&cleanup_dir)).await;
+    match setup_result {
+        Ok(ws) => {
+            let _ = dir_guard.disarm();
+            Ok(ws)
+        }
+        Err(err) => {
+            if let Some(dir) = dir_guard.disarm() {
+                let _ = tokio::task::spawn_blocking(move || cleanup_job_dir_sync(&dir, &jobs_root))
+                    .await;
+            }
+            Err(err)
+        }
     }
-    setup_result
 }
 
 struct WrittenGuidance {
@@ -627,19 +755,66 @@ mod tests {
     }
 
     #[test]
-    fn prune_stale_bundle_entries_removes_stale_tmp_and_old_etags_but_keeps_active() {
+    fn prune_stale_bundle_entries_skips_active_and_leased_dirs_and_prunes_released() {
         let tmp = TempDir::new().unwrap();
         let active = tmp.path().join("etag-active");
+        let leased = tmp.path().join("etag-leased");
         let stale_old = tmp.path().join("etag-old");
         let stale_tmp = tmp.path().join(".tmp-abandoned");
         fs::create_dir_all(&active).unwrap();
+        fs::create_dir_all(&leased).unwrap();
         fs::create_dir_all(&stale_old).unwrap();
         fs::create_dir_all(&stale_tmp).unwrap();
 
-        prune_stale_bundle_entries(tmp.path(), "etag-active", Duration::ZERO, Duration::ZERO);
+        let cache = SkillsBundleCache::new(tmp.path());
+        let lease = cache.acquire_lease("etag-leased");
+        let leased_set = snapshot_leased_names(&cache.active_leases);
+        prune_stale_bundle_entries(
+            tmp.path(),
+            "etag-active",
+            &leased_set,
+            Duration::ZERO,
+            Duration::ZERO,
+        );
 
         assert!(active.is_dir());
+        assert!(
+            leased.is_dir(),
+            "leased bundle must not be pruned while active"
+        );
         assert!(!stale_old.exists());
         assert!(!stale_tmp.exists());
+
+        drop(lease);
+        let empty_leased = snapshot_leased_names(&cache.active_leases);
+        prune_stale_bundle_entries(
+            tmp.path(),
+            "etag-active",
+            &empty_leased,
+            Duration::ZERO,
+            Duration::ZERO,
+        );
+        assert!(!leased.exists(), "released bundle must be pruned");
+    }
+
+    #[test]
+    fn job_dir_guard_cleans_read_only_tree_and_empty_parents_on_drop() {
+        let tmp = TempDir::new().unwrap();
+        let jobs_root = tmp.path().join("jobs");
+        let job_dir = jobs_root.join("rev-1").join("general").join("run-abc");
+        write_under_root(&job_dir, "repo/file.rs", b"fn main() {}\n", 0o400).unwrap();
+
+        {
+            let _guard = JobDirGuard::new(job_dir.clone(), jobs_root.clone());
+        }
+        assert!(!job_dir.exists());
+        assert!(!jobs_root.join("rev-1").exists());
+        assert!(jobs_root.is_dir());
+
+        // Startup pruning wipes crashed leftover jobs tree completely.
+        let crashed = jobs_root.join("rev-2").join("planner").join("run-old");
+        write_under_root(&crashed, "meta.json", b"{}", 0o400).unwrap();
+        prune_leftover_jobs(tmp.path());
+        assert!(!jobs_root.exists());
     }
 }

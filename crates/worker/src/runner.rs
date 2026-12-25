@@ -9,8 +9,7 @@ use krakozhia_protocol::audit::{ReviewAuditMode, ReviewStep};
 use krakozhia_protocol::secrets::redact_error;
 use krakozhia_protocol::skill::SkillsBundleEntry;
 use krakozhia_protocol::temporal::{
-    ERR_TYPE_INVALID_INPUT, ERR_TYPE_RATE_LIMITED, ReviewActivityContext, StepOutcome,
-    VerifiedFinding,
+    ERR_TYPE_RATE_LIMITED, ReviewActivityContext, StepOutcome, VerifiedFinding,
 };
 use temporalio_sdk::ApplicationFailure;
 use temporalio_sdk::activities::ActivityError;
@@ -258,6 +257,7 @@ pub async fn prepare_cli_job<R: ActivityRuntime>(
         artifacts: &state.artifacts,
         bundle_root: &bundle.dir,
         bundle_manifest: &bundle.manifest,
+        bundle_lease: bundle.lease,
         ctx: setup.ctx,
         node_key: setup.step.node_key(),
         skill_filter: setup.skill_filter,
@@ -575,19 +575,6 @@ pub fn has_fresh_fallback_headroom(deadline: Option<SystemTime>) -> bool {
     deadline
         .duration_since(SystemTime::now())
         .is_ok_and(|rem| rem > FRESH_FALLBACK_MIN_HEADROOM)
-}
-
-/// Builds a non-retryable `InvalidInput` Temporal activity error.
-pub fn non_retryable_invalid(message: String) -> ActivityError {
-    ActivityError::application(
-        ApplicationFailure::builder(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            message,
-        ))
-        .type_name(ERR_TYPE_INVALID_INPUT.to_string())
-        .non_retryable(true)
-        .build(),
-    )
 }
 
 /// Extracts and verifies raw reviewer findings against `repo/` and `before/` under `job_dir`.
