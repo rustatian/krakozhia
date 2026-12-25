@@ -137,45 +137,87 @@ mod tests {
             .execute(db.store.pool())
             .await
             .expect("insert kb_project");
-        sqlx::query(
+        let (doc_id,): (uuid::Uuid,) = sqlx::query_as(
             "INSERT INTO kb_documents (project_slug, kind, title, body_md, content_sha256)
-             VALUES ('krakozhia', 'doc', 'Keep Me', 'KB body', 'abc123')",
+             VALUES ('krakozhia', 'doc', 'Keep Me', 'KB body', 'abc123')
+             RETURNING id",
+        )
+        .fetch_one(db.store.pool())
+        .await
+        .expect("insert kb_document");
+        sqlx::query(
+            "INSERT INTO kb_chunks (doc_id, chunk_index, heading, content)
+             VALUES ($1, 0, 'Intro', 'Chunk content')",
+        )
+        .bind(doc_id)
+        .execute(db.store.pool())
+        .await
+        .expect("insert kb_chunk");
+        sqlx::query(
+            "INSERT INTO kb_benchmarks (project_slug, suite, name, commit_sha, metrics_json)
+             VALUES ('krakozhia', 'bench', 'startup', 'deadbeef', '{\"ms\": 10}'::jsonb)",
         )
         .execute(db.store.pool())
         .await
-        .expect("insert kb_document");
+        .expect("insert kb_benchmark");
 
-        let (had_reviews,): (bool,) =
-            sqlx::query_as("SELECT to_regclass(current_schema() || '.reviews') IS NOT NULL")
-                .fetch_one(db.store.pool())
-                .await
-                .expect("check reviews exists");
-        let (had_skills,): (bool,) =
-            sqlx::query_as("SELECT to_regclass(current_schema() || '.review_skills') IS NOT NULL")
-                .fetch_one(db.store.pool())
-                .await
-                .expect("check review_skills exists");
-        assert!(had_reviews && had_skills);
+        let legacy_tables = [
+            "reviews",
+            "review_revisions",
+            "review_files",
+            "review_audits",
+            "review_audit_runs",
+            "review_findings",
+            "review_audit_prompt_history",
+            "review_skills",
+            "review_skill_files",
+        ];
+        for table in legacy_tables {
+            let (exists,): (bool,) =
+                sqlx::query_as("SELECT to_regclass(current_schema() || '.' || $1) IS NOT NULL")
+                    .bind(table)
+                    .fetch_one(db.store.pool())
+                    .await
+                    .expect("check legacy table exists");
+            assert!(exists, "expected legacy table {table} before migration 047");
+        }
 
         db.store.migrate().await.expect("run migration 047");
-
-        let (has_reviews,): (bool,) =
-            sqlx::query_as("SELECT to_regclass(current_schema() || '.reviews') IS NOT NULL")
-                .fetch_one(db.store.pool())
-                .await
-                .expect("check reviews dropped");
-        let (has_skills,): (bool,) =
-            sqlx::query_as("SELECT to_regclass(current_schema() || '.review_skills') IS NOT NULL")
-                .fetch_one(db.store.pool())
-                .await
-                .expect("check review_skills dropped");
-        assert!(!has_reviews && !has_skills);
-
-        let (kb_count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM kb_documents")
-            .fetch_one(db.store.pool())
+        db.store
+            .migrate()
             .await
-            .expect("count kb_documents");
-        assert_eq!(kb_count, 1);
+            .expect("second migrate call must be idempotent");
+
+        let remaining: Vec<(String,)> = sqlx::query_as(
+            "SELECT tablename FROM pg_tables WHERE schemaname = current_schema() ORDER BY tablename",
+        )
+        .fetch_all(db.store.pool())
+        .await
+        .expect("list remaining tables");
+        let remaining_names: Vec<&str> = remaining.iter().map(|(t,)| t.as_str()).collect();
+        assert_eq!(
+            remaining_names,
+            vec![
+                "kb_benchmarks",
+                "kb_chunks",
+                "kb_documents",
+                "kb_projects",
+                "schema_migrations",
+            ]
+        );
+
+        for (table, sql) in [
+            ("kb_projects", "SELECT COUNT(*) FROM kb_projects"),
+            ("kb_documents", "SELECT COUNT(*) FROM kb_documents"),
+            ("kb_chunks", "SELECT COUNT(*) FROM kb_chunks"),
+            ("kb_benchmarks", "SELECT COUNT(*) FROM kb_benchmarks"),
+        ] {
+            let (count,): (i64,) = sqlx::query_as(sql)
+                .fetch_one(db.store.pool())
+                .await
+                .expect("count preserved kb table");
+            assert_eq!(count, 1, "expected 1 preserved row in {table}");
+        }
 
         db.drop_schema().await;
     }

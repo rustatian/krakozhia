@@ -1,30 +1,27 @@
-//! Validators, entity state transitions, summary building, and progress reducers for `ReviewWorkflow`.
+//! Entity state transitions, revision pushes, phase derivation, and memo summaries for `ReviewWorkflow`.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Utc};
 use krakozhia_protocol::audit::{
-    ReviewAudit, ReviewAuditDetailResponse, ReviewAuditMode, ReviewAuditNodeKind, ReviewAuditRun,
-    ReviewAuditRunStatus, ReviewAuditStatus, ReviewAuditSummary, ReviewModelConfig, ReviewStep,
+    ReviewAudit, ReviewAuditDetailResponse, ReviewAuditMode, ReviewAuditNodeKind,
+    ReviewAuditRunStatus, ReviewAuditStatus, ReviewAuditSummary, ReviewModelConfig,
 };
 use krakozhia_protocol::finding::{ReviewFindingHumanDecision, ReviewFindingTriageStatus};
 use krakozhia_protocol::review::{
     ReviewRevision, ReviewRevisionInfo, ReviewStatus, ReviewSummary, RevisionStatus,
 };
 use krakozhia_protocol::temporal::{
-    AuditManifestGate, AuditPassWorkflowInput, AuditPassWorkflowOutput, AuditProgressEvent,
-    CancelAuditInput, PlanOutcome, PushRevisionInput, REVIEW_MEMO_KEY, ReviewActivityContext,
-    ReviewPhase, ReviewWorkflowState, StepOutcome, SubmitFixPlanInput, SubmitTriageInput,
-    SynthesisOutcome, UpdateReviewStatusInput, review_workflow_id,
+    AuditManifestGate, AuditPassWorkflowInput, CancelAuditInput, PushRevisionInput,
+    REVIEW_MEMO_KEY, ReviewActivityContext, ReviewPhase, ReviewWorkflowState, SubmitFixPlanInput,
+    SubmitTriageInput, UpdateReviewStatusInput, review_workflow_id,
 };
 use temporalio_common::MemoValue;
 use temporalio_sdk::SyncWorkflowContext;
 
-use super::render::{
-    apply_synthesis_output, build_graph_edges, render_prior_triage_summary,
-    validate_triage_decisions,
-};
-use super::{BoxErr, ReviewWorkflow, val_err};
+use super::ReviewWorkflow;
+use super::audit_state::mark_audit_cancelled;
+use super::render::render_prior_triage_summary;
 
 /// Named parameters for queuing one revision audit pass.
 pub(crate) struct EnqueueAuditRequest {
@@ -50,126 +47,15 @@ impl ReviewWorkflow {
         let _ = ctx.upsert_memo([(REVIEW_MEMO_KEY, Some(MemoValue::new(summary)))]);
     }
 
-    fn require_current_audit(
-        &self,
-        audit_id: &str,
-        missing_msg: &str,
-    ) -> Result<&ReviewAuditDetailResponse, BoxErr> {
-        let Some(latest) = &self.detail.latest_audit else {
-            return Err(val_err(missing_msg));
-        };
-        if latest.audit.revision != self.detail.review.current_revision {
-            return Err(val_err("latest audit does not match current revision"));
-        }
-        if latest.audit.id != audit_id {
-            return Err(val_err("audit_id does not match latest audit"));
-        }
-        Ok(latest)
-    }
-
-    pub(crate) fn check_push_revision(&self, input: &PushRevisionInput) -> Result<(), BoxErr> {
-        if self.is_closed() {
-            return Err(val_err("cannot push a revision to a closed review"));
-        }
-        if self.has_running_audit() {
-            return Err(val_err("cannot push a revision while an audit is running"));
-        }
-        let next_rev = self.detail.review.current_revision + 1;
-        if let Some(expected) = input.expected_revision
-            && expected != next_rev
-        {
-            return Err(val_err(format!(
-                "expected next revision {expected}, workflow next revision is {next_rev}"
-            )));
-        }
-        if input.snapshot_key.trim().is_empty() {
-            return Err(val_err("snapshot_key is required"));
-        }
-        Ok(())
-    }
-
-    pub(crate) fn check_submit_triage(&self, input: &SubmitTriageInput) -> Result<(), BoxErr> {
-        let latest =
-            self.require_current_audit(&input.audit_id, "review has no audit to triage")?;
-        if latest.audit.status != ReviewAuditStatus::AwaitingTriage {
-            return Err(val_err("audit is not awaiting triage"));
-        }
-        validate_triage_decisions(&latest.findings, &input.decisions)
-    }
-
-    pub(crate) fn check_submit_fix_plan(&self, input: &SubmitFixPlanInput) -> Result<(), BoxErr> {
-        let latest =
-            self.require_current_audit(&input.audit_id, "review has no audit for fix plan")?;
-        if latest.audit.status != ReviewAuditStatus::AwaitingHuman {
-            return Err(val_err("audit is not awaiting human review"));
-        }
-        let valid_ids: BTreeSet<i64> = latest
-            .findings
-            .iter()
-            .filter(|f| {
-                f.triage_status == ReviewFindingTriageStatus::Confirmed
-                    && f.duplicate_of_id.is_none()
+    pub(crate) fn has_running_audit(&self) -> bool {
+        self.pending_audit.is_some()
+            || self.detail.latest_audit.as_ref().is_some_and(|a| {
+                a.audit.revision == self.detail.review.current_revision
+                    && matches!(
+                        a.audit.status,
+                        ReviewAuditStatus::Queued | ReviewAuditStatus::Reviewing
+                    )
             })
-            .map(|f| f.id)
-            .collect();
-        for id in &input.approved_finding_ids {
-            if !valid_ids.contains(id) {
-                return Err(val_err(format!(
-                    "finding {id} is not an eligible confirmed primary finding"
-                )));
-            }
-        }
-        Ok(())
-    }
-
-    pub(crate) fn check_update_status(
-        &self,
-        input: &UpdateReviewStatusInput,
-    ) -> Result<(), BoxErr> {
-        if let Some(expected) = input.expected_revision
-            && expected != self.detail.review.current_revision
-        {
-            return Err(val_err(format!(
-                "expected revision {expected}, current revision is {}",
-                self.detail.review.current_revision
-            )));
-        }
-        if input.status == ReviewStatus::Approved {
-            if self.detail.review.status == ReviewStatus::Archived {
-                return Err(val_err("archived reviews cannot be approved"));
-            }
-            if self.detail.revision.status != RevisionStatus::Ready {
-                return Err(val_err("revision is not ready for approval"));
-            }
-            if let Some(latest) = &self.detail.latest_audit
-                && latest.audit.revision == self.detail.review.current_revision
-                && matches!(
-                    latest.audit.status,
-                    ReviewAuditStatus::Queued
-                        | ReviewAuditStatus::Reviewing
-                        | ReviewAuditStatus::AwaitingTriage
-                        | ReviewAuditStatus::FixesApproved
-                )
-            {
-                return Err(val_err(format!(
-                    "cannot approve while audit is {}",
-                    latest.audit.status.as_str()
-                )));
-            }
-        }
-        Ok(())
-    }
-
-    pub(crate) fn check_cancel_audit(&self, input: &CancelAuditInput) -> Result<(), BoxErr> {
-        let latest =
-            self.require_current_audit(&input.audit_id, "review has no audit to cancel")?;
-        if latest.audit.status.is_terminal() {
-            return Err(val_err(format!(
-                "audit is already terminal ({})",
-                latest.audit.status.as_str()
-            )));
-        }
-        Ok(())
     }
 
     pub(crate) fn apply_update_status(
@@ -317,17 +203,6 @@ impl ReviewWorkflow {
         }
     }
 
-    fn has_running_audit(&self) -> bool {
-        self.pending_audit.is_some()
-            || self.detail.latest_audit.as_ref().is_some_and(|a| {
-                a.audit.revision == self.detail.review.current_revision
-                    && matches!(
-                        a.audit.status,
-                        ReviewAuditStatus::Queued | ReviewAuditStatus::Reviewing
-                    )
-            })
-    }
-
     pub(crate) fn enqueue_audit(&mut self, now: DateTime<Utc>, req: EnqueueAuditRequest) {
         self.audit_seq += 1;
         let audit_id = format!("{}-a{}", self.detail.review.id, self.audit_seq);
@@ -367,7 +242,6 @@ impl ReviewWorkflow {
             base_snapshot_key: req.base_snapshot_key,
             summary_md: self.detail.revision.summary_md.clone(),
             step_summary_md: self.detail.revision.step_summary_md.clone(),
-            tests: self.detail.revision.tests.clone(),
             prior_triage_md: req.prior_triage_md,
             gate: req.gate,
             models: req.models,
@@ -432,7 +306,6 @@ impl ReviewWorkflow {
             head_sha: input.head_sha.clone(),
             summary_md: input.summary_md,
             step_summary_md: input.step_summary_md.clone(),
-            tests: input.tests,
             snapshot_origin: input.snapshot_origin,
             status: RevisionStatus::Ready,
             source_agent: input.source_agent.clone(),
@@ -527,358 +400,4 @@ impl ReviewWorkflow {
         latest.audit.updated_at = now;
         self.detail.review.updated_at = now;
     }
-
-    pub(crate) fn apply_audit_progress(&mut self, event: AuditProgressEvent) {
-        let expected_id = match &event {
-            AuditProgressEvent::StepRunning { audit_id, .. }
-            | AuditProgressEvent::PlanRecorded { audit_id, .. }
-            | AuditProgressEvent::StepRecorded { audit_id, .. }
-            | AuditProgressEvent::SynthRecorded { audit_id, .. } => audit_id.as_str(),
-        };
-        let matches_latest = self
-            .detail
-            .latest_audit
-            .as_ref()
-            .is_some_and(|a| a.audit.id == expected_id);
-        if !matches_latest {
-            return;
-        }
-        match event {
-            AuditProgressEvent::StepRunning {
-                step, stage, at, ..
-            } => self.set_run_running(step, &stage, at),
-            AuditProgressEvent::PlanRecorded { plan, at, .. } => {
-                self.record_plan_outcome(&plan, at);
-            }
-            AuditProgressEvent::StepRecorded { outcome, at, .. } => {
-                self.record_step_outcome(&outcome, at);
-            }
-            AuditProgressEvent::SynthRecorded { outcome, at, .. } => {
-                self.record_synth_outcome(&outcome, at);
-            }
-        }
-    }
-
-    fn set_run_running(&mut self, step: ReviewStep, stage: &str, now: DateTime<Utc>) {
-        let Some(latest) = &mut self.detail.latest_audit else {
-            return;
-        };
-        let audit_id = latest.audit.id.clone();
-        let run = upsert_run(
-            &mut latest.runs,
-            &audit_id,
-            &mut self.next_run_id,
-            step,
-            &self.models,
-            now,
-        );
-        run.status = ReviewAuditRunStatus::Running;
-        run.stage_message = stage.to_string();
-        run.started_at.get_or_insert(now);
-        run.updated_at = now;
-    }
-
-    fn record_step_outcome(&mut self, outcome: &StepOutcome, now: DateTime<Utc>) {
-        match outcome {
-            StepOutcome::Succeeded {
-                step,
-                summary_md,
-                findings,
-                session_id,
-                started_at,
-                finished_at,
-            } => {
-                if !session_id.is_empty() {
-                    self.node_sessions
-                        .insert(step.node_key().to_string(), session_id.clone());
-                }
-                let Some(latest) = &mut self.detail.latest_audit else {
-                    return;
-                };
-                let audit_id = latest.audit.id.clone();
-                let run = upsert_run(
-                    &mut latest.runs,
-                    &audit_id,
-                    &mut self.next_run_id,
-                    *step,
-                    &self.models,
-                    now,
-                );
-                run.status = ReviewAuditRunStatus::Completed;
-                run.stage_message = "Completed".to_string();
-                run.summary_md = summary_md.clone();
-                run.raw_finding_count = i32::try_from(findings.len()).unwrap_or(i32::MAX);
-                run.session_id = session_id.clone();
-                run.started_at = (*started_at).or(run.started_at);
-                run.finished_at = (*finished_at).or(Some(now));
-                run.updated_at = now;
-            }
-            StepOutcome::Failed {
-                step,
-                error,
-                session_id,
-                started_at,
-                finished_at,
-            } => {
-                if !session_id.is_empty() {
-                    self.node_sessions
-                        .insert(step.node_key().to_string(), session_id.clone());
-                }
-                let Some(latest) = &mut self.detail.latest_audit else {
-                    return;
-                };
-                let audit_id = latest.audit.id.clone();
-                let run = upsert_run(
-                    &mut latest.runs,
-                    &audit_id,
-                    &mut self.next_run_id,
-                    *step,
-                    &self.models,
-                    now,
-                );
-                run.status = ReviewAuditRunStatus::Failed;
-                run.stage_message = "Failed".to_string();
-                run.error_message = error.clone();
-                run.session_id = session_id.clone();
-                run.started_at = (*started_at).or(run.started_at);
-                run.finished_at = (*finished_at).or(Some(now));
-                run.updated_at = now;
-            }
-        }
-    }
-
-    fn record_plan_outcome(&mut self, plan: &PlanOutcome, now: DateTime<Utc>) {
-        if !plan.session_id.is_empty() {
-            self.node_sessions.insert(
-                ReviewStep::Planner.node_key().to_string(),
-                plan.session_id.clone(),
-            );
-        }
-        let Some(latest) = &mut self.detail.latest_audit else {
-            return;
-        };
-        let audit_id = latest.audit.id.clone();
-        let planner_run = upsert_run(
-            &mut latest.runs,
-            &audit_id,
-            &mut self.next_run_id,
-            ReviewStep::Planner,
-            &self.models,
-            now,
-        );
-        planner_run.status = ReviewAuditRunStatus::Completed;
-        planner_run.stage_message = if plan.used_fallback {
-            "Fallback plan".to_string()
-        } else {
-            "Completed".to_string()
-        };
-        planner_run.summary_md = plan.summary.clone();
-        planner_run.error_message = plan.error_message.clone();
-        planner_run.session_id = plan.session_id.clone();
-        planner_run.started_at = plan.started_at.or(planner_run.started_at);
-        planner_run.finished_at = plan.finished_at.or(Some(now));
-        planner_run.updated_at = now;
-
-        for sk in &plan.skipped {
-            let run = upsert_run(
-                &mut latest.runs,
-                &audit_id,
-                &mut self.next_run_id,
-                sk.lens.to_step(),
-                &self.models,
-                now,
-            );
-            run.status = ReviewAuditRunStatus::Skipped;
-            run.skip_reason = sk.reason.clone();
-            run.stage_message = "Skipped".to_string();
-            run.updated_at = now;
-        }
-        for sp in &plan.steps {
-            let step = sp.lens.to_step();
-            let run = upsert_run(
-                &mut latest.runs,
-                &audit_id,
-                &mut self.next_run_id,
-                step,
-                &self.models,
-                now,
-            );
-            run.assigned_skills = sp.assigned_skills.clone();
-            run.focus_md = sp
-                .focus_bullets
-                .iter()
-                .map(|b| format!("- {b}"))
-                .collect::<Vec<_>>()
-                .join("\n");
-            run.updated_at = now;
-        }
-    }
-
-    fn record_synth_outcome(&mut self, outcome: &SynthesisOutcome, now: DateTime<Utc>) {
-        let Some(latest) = &mut self.detail.latest_audit else {
-            return;
-        };
-        let audit_id = latest.audit.id.clone();
-        let run = upsert_run(
-            &mut latest.runs,
-            &audit_id,
-            &mut self.next_run_id,
-            ReviewStep::Synthesizer,
-            &self.models,
-            now,
-        );
-        match outcome {
-            SynthesisOutcome::Succeeded {
-                output,
-                session_id,
-                started_at,
-                finished_at,
-            } => {
-                run.status = ReviewAuditRunStatus::Completed;
-                run.stage_message = "Completed".to_string();
-                run.summary_md = output.summary_md.clone();
-                run.session_id = session_id.clone();
-                run.started_at = (*started_at).or(run.started_at);
-                run.finished_at = (*finished_at).or(Some(now));
-            }
-            SynthesisOutcome::Failed {
-                error,
-                session_id,
-                started_at,
-                finished_at,
-            } => {
-                run.status = ReviewAuditRunStatus::Failed;
-                run.stage_message = "Failed".to_string();
-                run.error_message = error.clone();
-                run.session_id = session_id.clone();
-                run.started_at = (*started_at).or(run.started_at);
-                run.finished_at = (*finished_at).or(Some(now));
-            }
-            SynthesisOutcome::Skipped { reason } => {
-                run.status = ReviewAuditRunStatus::Skipped;
-                run.stage_message = "Skipped".to_string();
-                run.skip_reason = reason.clone();
-            }
-        }
-        run.updated_at = now;
-    }
-
-    pub(crate) fn finalize_audit_results(
-        &mut self,
-        snapshot_key: &str,
-        output: AuditPassWorkflowOutput,
-        now: DateTime<Utc>,
-    ) {
-        // Reconcile planner, step, and synthesis outcomes in case any progress signal was dropped or arrived late.
-        if let Some(plan) = &output.plan {
-            self.record_plan_outcome(plan, now);
-        }
-        for outcome in &output.steps {
-            self.record_step_outcome(outcome, now);
-        }
-        if let Some(synth) = &output.synthesis {
-            self.record_synth_outcome(synth, now);
-        }
-
-        let any_failed = output
-            .steps
-            .iter()
-            .any(|outcome| matches!(outcome, StepOutcome::Failed { .. }));
-        let any_succeeded = output
-            .steps
-            .iter()
-            .any(|outcome| matches!(outcome, StepOutcome::Succeeded { .. }));
-
-        let mut all_findings = output.findings;
-        self.next_finding_id = self.next_finding_id.max(output.next_finding_id);
-        if let Some(max_id) = all_findings.iter().map(|f| f.id).max() {
-            self.next_finding_id = self.next_finding_id.max(max_id + 1);
-        }
-
-        if let Some(SynthesisOutcome::Succeeded { output: synth, .. }) = &output.synthesis {
-            apply_synthesis_output(&mut all_findings, synth, now);
-        }
-
-        let mut completed_successfully = false;
-        if let Some(latest) = &mut self.detail.latest_audit {
-            latest.findings = all_findings;
-            latest.audit.graph_edges = build_graph_edges(&latest.runs);
-            latest.audit.updated_at = now;
-            if output.cancelled {
-                mark_audit_cancelled(latest, &self.cancel_reason, now);
-            } else if any_failed && !any_succeeded {
-                latest.audit.status = ReviewAuditStatus::Failed;
-                latest.audit.error_message = "all reviewer steps failed".to_string();
-            } else if latest.findings.iter().any(|f| {
-                f.duplicate_of_id.is_none() && f.triage_status == ReviewFindingTriageStatus::Pending
-            }) {
-                latest.audit.status = ReviewAuditStatus::AwaitingTriage;
-                completed_successfully = true;
-            } else {
-                latest.audit.status = ReviewAuditStatus::AwaitingHuman;
-                completed_successfully = true;
-            }
-        }
-        if completed_successfully && !snapshot_key.trim().is_empty() {
-            self.last_audited_snapshot_key = Some(snapshot_key.to_string());
-        }
-        self.detail.review.updated_at = now;
-    }
-
-    pub(crate) fn finalize_audit_error(&mut self, error: &str, now: DateTime<Utc>) {
-        if let Some(latest) = &mut self.detail.latest_audit {
-            for run in &mut latest.runs {
-                if matches!(
-                    run.status,
-                    ReviewAuditRunStatus::Queued | ReviewAuditRunStatus::Running
-                ) {
-                    run.status = ReviewAuditRunStatus::Failed;
-                    run.stage_message = "Failed".to_string();
-                    run.error_message = error.to_string();
-                    run.finished_at = Some(now);
-                    run.updated_at = now;
-                }
-            }
-            latest.audit.graph_edges = build_graph_edges(&latest.runs);
-            latest.audit.status = ReviewAuditStatus::Failed;
-            latest.audit.error_message = error.to_string();
-            latest.audit.updated_at = now;
-        }
-        self.detail.review.updated_at = now;
-    }
-}
-
-fn upsert_run<'a>(
-    runs: &'a mut Vec<ReviewAuditRun>,
-    audit_id: &str,
-    next_run_id: &mut i64,
-    step: ReviewStep,
-    models: &ReviewModelConfig,
-    now: DateTime<Utc>,
-) -> &'a mut ReviewAuditRun {
-    if let Some(idx) = runs.iter().position(|r| r.node_key == step.node_key()) {
-        return &mut runs[idx];
-    }
-    let id = *next_run_id;
-    *next_run_id += 1;
-    let idx = runs.len();
-    runs.push(ReviewAuditRun::queued(id, audit_id, step, models, now));
-    &mut runs[idx]
-}
-
-fn mark_audit_cancelled(latest: &mut ReviewAuditDetailResponse, reason: &str, now: DateTime<Utc>) {
-    for run in &mut latest.runs {
-        if matches!(
-            run.status,
-            ReviewAuditRunStatus::Queued | ReviewAuditRunStatus::Running
-        ) {
-            run.status = ReviewAuditRunStatus::Cancelled;
-            run.stage_message = "Cancelled".to_string();
-            run.finished_at = Some(now);
-            run.updated_at = now;
-        }
-    }
-    latest.audit.status = ReviewAuditStatus::Cancelled;
-    latest.audit.error_message = reason.to_string();
-    latest.audit.updated_at = now;
 }

@@ -10,10 +10,9 @@ use krakozhia_protocol::finding::{
     ReviewFinding, ReviewFindingHumanDecision, ReviewFindingTriageStatus,
 };
 use krakozhia_protocol::temporal::{
-    AuditPassWorkflowInput, AuditPassWorkflowOutput, AuditProgressEvent, ERR_TYPE_AUTH_EXPIRED,
-    ERR_TYPE_INVALID_INPUT, GeneralReviewInput, PlanOutcome, PlanReviewInput, REVIEW_WORKER_QUEUE,
-    ReviewActivityContext, SpecialistReviewInput, StepOutcome, SynthesisOutcome, SynthesizeInput,
-    WORKFLOW_AUDIT_PASS,
+    AuditPassWorkflowInput, AuditPassWorkflowOutput, AuditProgressEvent, GeneralReviewInput,
+    PlanOutcome, PlanReviewInput, REVIEW_WORKER_QUEUE, ReviewActivityContext,
+    SpecialistReviewInput, StepOutcome, SynthesisOutcome, SynthesizeInput, WORKFLOW_AUDIT_PASS,
 };
 use temporalio_common::RetryPolicy;
 use temporalio_macros::{workflow, workflow_methods};
@@ -99,13 +98,6 @@ impl<'a, W> TemporalAuditOps<'a, W> {
     }
 }
 
-fn non_retryable_errors() -> Vec<String> {
-    vec![
-        ERR_TYPE_AUTH_EXPIRED.to_string(),
-        ERR_TYPE_INVALID_INPUT.to_string(),
-    ]
-}
-
 fn reviewer_activity_options(token: WorkflowCancellationToken) -> ActivityOptions {
     ActivityOptions::with_start_to_close_timeout(REVIEWER_START_TO_CLOSE_TIMEOUT)
         .task_queue(REVIEW_WORKER_QUEUE.to_string())
@@ -118,7 +110,6 @@ fn reviewer_activity_options(token: WorkflowCancellationToken) -> ActivityOption
                 .backoff_coefficient(2.0)
                 .maximum_interval(Duration::from_secs(120))
                 .maximum_attempts(3)
-                .non_retryable_error_types(non_retryable_errors())
                 .build(),
         )
         .build()
@@ -136,7 +127,6 @@ fn planner_or_synth_activity_options(token: WorkflowCancellationToken) -> Activi
                 .backoff_coefficient(2.0)
                 .maximum_interval(Duration::from_secs(60))
                 .maximum_attempts(2)
-                .non_retryable_error_types(non_retryable_errors())
                 .build(),
         )
         .build()
@@ -336,7 +326,7 @@ pub(crate) async fn execute_audit_pass<O: AuditOps>(
 
     AuditPassWorkflowOutput {
         plan: stage.plan,
-        steps: stage.outcomes,
+        steps: stage.outcomes.iter().map(StepOutcome::to_summary).collect(),
         findings: assembled.findings,
         synthesis,
         next_finding_id: assembled.next_finding_id,
@@ -380,7 +370,7 @@ async fn run_review_stage<O: AuditOps>(
             };
             ops.emit_progress(AuditProgressEvent::StepRecorded {
                 audit_id: ctx.audit_id.clone(),
-                outcome: failed.clone(),
+                outcome: failed.to_summary(),
                 at: ops.now(),
             })
             .await;
@@ -432,7 +422,7 @@ async fn run_review_stage<O: AuditOps>(
         let outcome = unwrap_step_result(step, res)?;
         ops.emit_progress(AuditProgressEvent::StepRecorded {
             audit_id: ctx.audit_id.clone(),
-            outcome: outcome.clone(),
+            outcome: outcome.to_summary(),
             at: ops.now(),
         })
         .await;
@@ -481,7 +471,7 @@ async fn run_general_stage<O: AuditOps>(
         Some(outcome) => {
             ops.emit_progress(AuditProgressEvent::StepRecorded {
                 audit_id: ctx.audit_id.clone(),
-                outcome: outcome.clone(),
+                outcome: outcome.to_summary(),
                 at: ops.now(),
             })
             .await;

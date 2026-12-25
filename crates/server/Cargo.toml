@@ -37,7 +37,6 @@ uuid.workspace = true
 
 [dev-dependencies]
 krakozhia-server = { path = ".", features = ["test-support"] }
-tempfile.workspace = true
 
 [lints]
 workspace = true

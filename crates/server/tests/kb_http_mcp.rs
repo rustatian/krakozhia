@@ -557,3 +557,320 @@ async fn test_db_drop_cleans_schema_without_deadlock_on_current_thread_runtime()
     );
     verifier.drop_schema().await;
 }
+
+#[tokio::test]
+async fn kb_http_mcp_embeddings_reembed_skip_health_metrics_and_all_mcp_tools() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use axum::Router;
+    use axum::routing::post;
+
+    let embed_calls = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&embed_calls);
+    let mock_gemini = Router::new().route(
+        "/v1beta/models/gemini-embedding-2-exp-03-07:embedContent",
+        post(move || {
+            let counter = Arc::clone(&counter);
+            async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+                axum::Json(json!({
+                    "embedding": { "values": unit_embedding(5) }
+                }))
+            }
+        }),
+    );
+    // Catch any versioned Gemini embedding model path used by KB_EMBEDDING_MODEL.
+    let counter2 = Arc::clone(&embed_calls);
+    let mock_gemini = mock_gemini.route(
+        "/v1beta/models/{model_op}",
+        post(move || {
+            let counter = Arc::clone(&counter2);
+            async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+                axum::Json(json!({
+                    "embedding": { "values": unit_embedding(5) }
+                }))
+            }
+        }),
+    );
+    let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    let mock_shutdown = CancellationToken::new();
+    let mock_token = mock_shutdown.clone();
+    let mock_handle = tokio::spawn(async move {
+        let _ = axum::serve(mock_listener, mock_gemini)
+            .with_graceful_shutdown(mock_token.cancelled_owned())
+            .await;
+    });
+
+    let db = TestDb::new().await;
+    let state = AppState {
+        store: db.store.clone(),
+        metrics: Arc::new(MetricsRegistry::new()),
+        embedder: Arc::new(
+            GeminiEmbedder::new(
+                &format!("http://{mock_addr}"),
+                Some("test-api-key".to_string()),
+            )
+            .unwrap(),
+        ),
+        version: "test".to_string(),
+    };
+    let server = TestServer::start(state).await;
+
+    let call_mcp = |id: u64, method: &str, params: Value| {
+        let payload = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params
+        }))
+        .unwrap();
+        Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .body(Body::from(payload))
+            .unwrap()
+    };
+
+    // 1. tools/list exposes all 8 KB MCP tools.
+    let (status, list_body) = server.send(call_mcp(1, "tools/list", json!({}))).await;
+    assert_eq!(status, StatusCode::OK);
+    let list_json: Value = serde_json::from_slice(&list_body).unwrap();
+    let mut tool_names: Vec<&str> = list_json["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    tool_names.sort_unstable();
+    assert_eq!(
+        tool_names,
+        vec![
+            "kb_get_doc",
+            "kb_list_docs",
+            "kb_list_projects",
+            "kb_query_benchmarks",
+            "kb_record_benchmark",
+            "kb_save_doc",
+            "kb_search",
+            "kb_upsert_project",
+        ]
+    );
+
+    // 2. kb_upsert_project and kb_list_projects.
+    let (status, body) = server
+        .send(call_mcp(
+            2,
+            "tools/call",
+            json!({
+                "name": "kb_upsert_project",
+                "arguments": { "slug": "embed-proj", "name": "Embed Project" }
+            }),
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap()["result"]["isError"],
+        Value::Bool(false)
+    );
+
+    let (status, body) = server
+        .send(call_mcp(
+            3,
+            "tools/call",
+            json!({ "name": "kb_list_projects", "arguments": {} }),
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let projs: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(projs["result"]["isError"], Value::Bool(false));
+    assert_eq!(
+        projs["result"]["structuredContent"]["projects"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // 3. kb_save_doc embeds once, then skips re-embedding when content and title are unchanged.
+    let save_args = json!({
+        "project_slug": "embed-proj",
+        "kind": "doc",
+        "title": "Vector Guide",
+        "source_ref": "docs/vector",
+        "body_md": "# Vector\nSemantic search backed by pgvector HNSW.\n",
+        "tags": ["vector"]
+    });
+    let (status, body) = server
+        .send(call_mcp(
+            4,
+            "tools/call",
+            json!({ "name": "kb_save_doc", "arguments": save_args }),
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let saved1: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(saved1["result"]["isError"], Value::Bool(false));
+    let doc_id = saved1["result"]["structuredContent"]["document"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(embed_calls.load(Ordering::SeqCst), 1);
+
+    let (status, body) = server
+        .send(call_mcp(
+            5,
+            "tools/call",
+            json!({ "name": "kb_save_doc", "arguments": save_args }),
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap()["result"]["isError"],
+        Value::Bool(false)
+    );
+    assert_eq!(
+        embed_calls.load(Ordering::SeqCst),
+        1,
+        "unchanged document with matching embedding_model must skip re-embedding"
+    );
+
+    // 4. kb_get_doc and kb_list_docs.
+    let (status, body) = server
+        .send(call_mcp(
+            6,
+            "tools/call",
+            json!({ "name": "kb_get_doc", "arguments": { "id": doc_id } }),
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let got: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(got["result"]["isError"], Value::Bool(false));
+    assert_eq!(
+        got["result"]["structuredContent"]["title"].as_str(),
+        Some("Vector Guide")
+    );
+
+    let (status, body) = server
+        .send(call_mcp(
+            7,
+            "tools/call",
+            json!({ "name": "kb_list_docs", "arguments": { "project_slug": "embed-proj" } }),
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let docs_list: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(docs_list["result"]["isError"], Value::Bool(false));
+    assert_eq!(
+        docs_list["result"]["structuredContent"]["documents"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // 5. kb_search uses embeddings (used_embeddings == true) with zero lexical overlap.
+    let (status, body) = server
+        .send(call_mcp(
+            8,
+            "tools/call",
+            json!({
+                "name": "kb_search",
+                "arguments": { "query": "zzzzsemanticonly", "project_slug": "embed-proj" }
+            }),
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let search_json: Value = serde_json::from_slice(&body).unwrap();
+    let search: KbSearchResponse =
+        serde_json::from_value(search_json["result"]["structuredContent"].clone()).unwrap();
+    assert!(search.used_embeddings);
+    assert_eq!(search.hits.len(), 1);
+    assert_eq!(search.hits[0].doc_id, doc_id);
+    assert_eq!(embed_calls.load(Ordering::SeqCst), 2);
+
+    // 6. kb_record_benchmark and kb_query_benchmarks.
+    let (status, body) = server
+        .send(call_mcp(
+            9,
+            "tools/call",
+            json!({
+                "name": "kb_record_benchmark",
+                "arguments": {
+                    "project_slug": "embed-proj",
+                    "suite": "search",
+                    "name": "latency",
+                    "commit_sha": "abc111",
+                    "branch": "main",
+                    "env_label": "wodka",
+                    "metrics_json": { "p95_ms": 12.5 }
+                }
+            }),
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap()["result"]["isError"],
+        Value::Bool(false)
+    );
+
+    let (status, body) = server
+        .send(call_mcp(
+            10,
+            "tools/call",
+            json!({
+                "name": "kb_query_benchmarks",
+                "arguments": { "project_slug": "embed-proj", "suite": "search" }
+            }),
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let bq: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(bq["result"]["isError"], Value::Bool(false));
+    assert_eq!(
+        bq["result"]["structuredContent"]["benchmarks"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // 7. GET /healthz and GET /metrics.
+    let (health_status, health_body) = server
+        .send(
+            Request::builder()
+                .method("GET")
+                .uri("/healthz")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(health_status, StatusCode::OK);
+    let health_json: Value = serde_json::from_slice(&health_body).unwrap();
+    assert_eq!(health_json["status"].as_str(), Some("ok"));
+
+    let (metrics_status, metrics_body) = server
+        .send(
+            Request::builder()
+                .method("GET")
+                .uri("/metrics")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(metrics_status, StatusCode::OK);
+    let metrics_text = String::from_utf8(metrics_body).unwrap();
+    assert!(metrics_text.contains("krakozhia_records_total{kind=\"kb_documents\"} 1"));
+    assert!(metrics_text.contains("krakozhia_records_total{kind=\"kb_benchmarks\"} 1"));
+    assert!(
+        metrics_text.contains("krakozhia_http_requests_total{route=\"/healthz\",status=\"200\"} 1")
+    );
+
+    server.stop().await;
+    mock_shutdown.cancel();
+    let _ = mock_handle.await;
+    db.drop_schema().await;
+}

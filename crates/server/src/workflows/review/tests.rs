@@ -30,6 +30,7 @@ struct FakeAuditOps {
     wf: RefCell<ReviewWorkflow>,
     now: DateTime<Utc>,
     cancelled: bool,
+    empty_plan: bool,
     plan_error: Option<AuditOpError>,
     specialist_fail: Option<SpecialistLens>,
     specialist_cancel: Option<SpecialistLens>,
@@ -44,6 +45,7 @@ impl FakeAuditOps {
             wf: RefCell::new(wf),
             now,
             cancelled: false,
+            empty_plan: false,
             plan_error: None,
             specialist_fail: None,
             specialist_cancel: None,
@@ -73,6 +75,18 @@ impl AuditOps for FakeAuditOps {
     async fn plan_review(&self, _input: PlanReviewInput) -> Result<PlanOutcome, AuditOpError> {
         if let Some(err) = &self.plan_error {
             return Err(err.clone());
+        }
+        if self.empty_plan {
+            return Ok(PlanOutcome {
+                summary: "empty plan".to_string(),
+                used_fallback: false,
+                error_message: String::new(),
+                steps: Vec::new(),
+                skipped: Vec::new(),
+                session_id: "plan-empty".to_string(),
+                started_at: Some(self.now),
+                finished_at: Some(self.now),
+            });
         }
         Ok(PlanOutcome {
             summary: "plan ok".to_string(),
@@ -200,7 +214,6 @@ fn base_wf(now: DateTime<Utc>, skip_audit: bool) -> ReviewWorkflow {
         snapshot_origin: SnapshotOrigin::Commit,
         design_doc_md: "# Design Spec\nMust hold.".to_string(),
         summary_md: "summary".to_string(),
-        tests: Vec::new(),
         snapshot_key: "reviews/rev-test1/rev-1-a1.tar.zst".to_string(),
         gate: AuditManifestGate::default(),
         added_lines: 10,
@@ -241,7 +254,6 @@ fn base_wf(now: DateTime<Utc>, skip_audit: bool) -> ReviewWorkflow {
                 head_sha: input.head_sha.clone(),
                 summary_md: input.summary_md.clone(),
                 step_summary_md: String::new(),
-                tests: Vec::new(),
                 snapshot_origin: input.snapshot_origin,
                 status: krakozhia_protocol::review::RevisionStatus::Ready,
                 source_agent: input.source_agent.clone(),
@@ -708,4 +720,240 @@ fn archived_review_blocks_approve_and_push_and_synthesis_preserves_existing_note
     let rendered = render_prior_triage_summary(&audit_detail);
     assert!(!rendered.contains("\n# Bad"));
     assert!(!rendered.contains("\n# Inject"));
+
+    // Overlapping and cyclic clusters in apply_synthesis_output flatten to one canonical root with zero chains.
+    let mut chained = vec![
+        make_rf(1, "reviewer", "src/a.rs", ""),
+        make_rf(2, "reviewer", "src/a.rs", ""),
+        make_rf(3, "reviewer", "src/a.rs", ""),
+    ];
+    apply_synthesis_output(
+        &mut chained,
+        &SynthesizerOutput {
+            summary_md: String::new(),
+            clusters: vec![
+                SynthesizerCluster {
+                    canonical_finding_id: 1,
+                    duplicate_ids: vec![2],
+                    found_by_nodes: vec!["general".to_string()],
+                },
+                SynthesizerCluster {
+                    canonical_finding_id: 2,
+                    duplicate_ids: vec![1],
+                    found_by_nodes: vec!["tests-verification".to_string()],
+                },
+                SynthesizerCluster {
+                    canonical_finding_id: 3,
+                    duplicate_ids: vec![1],
+                    found_by_nodes: vec!["performance-systems".to_string()],
+                },
+            ],
+            dismissals: Vec::new(),
+        },
+        now,
+    );
+    assert_eq!(chained[0].duplicate_of_id, None);
+    assert_eq!(chained[1].duplicate_of_id, Some(1));
+    assert_eq!(chained[2].duplicate_of_id, Some(1));
+    assert!(
+        chained[0]
+            .found_by_nodes
+            .iter()
+            .any(|n| n == "performance-systems")
+    );
+}
+
+#[tokio::test]
+async fn tiny_diff_empty_plan_synth_error_cancel_empty_fix_plan_and_closed_guards() {
+    let now = Utc::now();
+
+    // 1. Tiny diff runs review_general directly without planner; synth_error keeps findings awaiting triage.
+    let mut tiny_wf = base_wf(now, true);
+    tiny_wf.enqueue_audit(
+        now,
+        EnqueueAuditRequest {
+            mode: ReviewAuditMode::Full,
+            base_revision: 0,
+            snapshot_key: "reviews/rev-test1/rev-1-t1.tar.zst".to_string(),
+            base_snapshot_key: None,
+            prior_triage_md: String::new(),
+            gate: AuditManifestGate {
+                tiny_diff: true,
+                ..Default::default()
+            },
+            models: ReviewModelConfig::default(),
+        },
+    );
+    let mut tiny_ops = FakeAuditOps::new(tiny_wf, now);
+    tiny_ops.findings_to_emit = vec![sample_finding("Tiny bug")];
+    tiny_ops.synth_error = Some(AuditOpError::Failed("synth timeout".to_string()));
+    let tiny_out = tiny_ops.run_pending().await;
+    assert_eq!(tiny_out.steps.len(), 1);
+    assert!(matches!(
+        tiny_out.synthesis,
+        Some(SynthesisOutcome::Failed { .. })
+    ));
+    let tiny_audit = tiny_ops.wf.borrow().detail.latest_audit.clone().unwrap();
+    assert_eq!(tiny_audit.audit.status, ReviewAuditStatus::AwaitingTriage);
+    assert!(tiny_audit.runs.iter().any(|r| r.node_key == "general"));
+    assert!(!tiny_audit.runs.iter().any(|r| r.node_key == "planner"));
+
+    // Empty fix plan transitions audit to Completed instead of FixesApproved.
+    let tiny_audit_id = tiny_audit.audit.id.clone();
+    tiny_ops.wf.borrow_mut().apply_submit_triage(
+        now,
+        SubmitTriageInput {
+            audit_id: tiny_audit_id.clone(),
+            summary_md: "confirmed".to_string(),
+            decisions: vec![TriageDecisionInput {
+                finding_id: 1,
+                triage_status: ReviewFindingTriageStatus::Confirmed,
+                likelihood: None,
+                duplicate_of_id: None,
+                main_agent_note: "real".to_string(),
+            }],
+        },
+    );
+    let empty_plan = SubmitFixPlanInput {
+        audit_id: tiny_audit_id.clone(),
+        approved_finding_ids: Vec::new(),
+    };
+    tiny_ops
+        .wf
+        .borrow()
+        .check_submit_fix_plan(&empty_plan)
+        .unwrap();
+    tiny_ops
+        .wf
+        .borrow_mut()
+        .apply_submit_fix_plan(now, empty_plan);
+    assert_eq!(
+        tiny_ops
+            .wf
+            .borrow()
+            .detail
+            .latest_audit
+            .as_ref()
+            .unwrap()
+            .audit
+            .status,
+        ReviewAuditStatus::Completed
+    );
+
+    // Approved review rejects reopening or any further mutations.
+    tiny_ops.wf.borrow_mut().apply_update_status(
+        now,
+        UpdateReviewStatusInput {
+            status: ReviewStatus::Approved,
+            expected_revision: Some(1),
+        },
+    );
+    assert!(
+        tiny_ops
+            .wf
+            .borrow()
+            .check_update_status(&UpdateReviewStatusInput {
+                status: ReviewStatus::Open,
+                expected_revision: Some(1),
+            })
+            .is_err()
+    );
+    assert!(
+        tiny_ops
+            .wf
+            .borrow()
+            .check_update_status(&UpdateReviewStatusInput {
+                status: ReviewStatus::ChangesRequested,
+                expected_revision: Some(1),
+            })
+            .is_err()
+    );
+    assert!(
+        tiny_ops
+            .wf
+            .borrow()
+            .check_submit_triage(&SubmitTriageInput {
+                audit_id: tiny_audit_id.clone(),
+                summary_md: String::new(),
+                decisions: Vec::new(),
+            })
+            .is_err()
+    );
+    assert!(
+        tiny_ops
+            .wf
+            .borrow()
+            .check_submit_fix_plan(&SubmitFixPlanInput {
+                audit_id: tiny_audit_id.clone(),
+                approved_finding_ids: Vec::new(),
+            })
+            .is_err()
+    );
+    assert!(
+        tiny_ops
+            .wf
+            .borrow()
+            .check_cancel_audit(&CancelAuditInput {
+                audit_id: tiny_audit_id,
+                reason: "too late".to_string(),
+            })
+            .is_err()
+    );
+
+    // 2. Empty planner output falls back to review_general while preserving planner outcome.
+    let mut empty_plan_ops = FakeAuditOps::new(base_wf(now, false), now);
+    empty_plan_ops.empty_plan = true;
+    let empty_out = empty_plan_ops.run_pending().await;
+    assert!(empty_out.plan.is_some());
+    assert!(
+        empty_plan_ops
+            .wf
+            .borrow()
+            .detail
+            .latest_audit
+            .as_ref()
+            .unwrap()
+            .runs
+            .iter()
+            .any(|r| r.node_key == "general")
+    );
+
+    // 3. Cancellation via ops.cancelled marks audit Cancelled; apply_cancel_audit cancels pending audit.
+    let mut cancel_ops = FakeAuditOps::new(base_wf(now, false), now);
+    cancel_ops.cancelled = true;
+    let cancel_out = cancel_ops.run_pending().await;
+    assert!(cancel_out.cancelled);
+    assert_eq!(
+        cancel_ops
+            .wf
+            .borrow()
+            .detail
+            .latest_audit
+            .as_ref()
+            .unwrap()
+            .audit
+            .status,
+        ReviewAuditStatus::Cancelled
+    );
+
+    let mut direct_cancel_wf = base_wf(now, false);
+    let direct_audit_id = direct_cancel_wf
+        .detail
+        .latest_audit
+        .as_ref()
+        .unwrap()
+        .audit
+        .id
+        .clone();
+    direct_cancel_wf.apply_cancel_audit(
+        now,
+        CancelAuditInput {
+            audit_id: direct_audit_id,
+            reason: "stop now".to_string(),
+        },
+    );
+    let latest = direct_cancel_wf.detail.latest_audit.as_ref().unwrap();
+    assert_eq!(latest.audit.status, ReviewAuditStatus::Cancelled);
+    assert_eq!(latest.audit.error_message, "stop now");
+    assert!(direct_cancel_wf.pending_audit.is_none());
 }

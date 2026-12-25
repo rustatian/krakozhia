@@ -1,9 +1,11 @@
 //! Long-lived Temporal entity workflow `ReviewWorkflow` owning review state and spawning `AuditPassWorkflow` children.
 
+mod audit_state;
 mod render;
 mod state;
 #[cfg(test)]
 mod tests;
+mod validate;
 
 use std::collections::BTreeMap;
 use std::error::Error as StdError;
@@ -97,7 +99,6 @@ impl ReviewWorkflow {
             head_sha: input.head_sha.clone(),
             summary_md: input.summary_md.clone(),
             step_summary_md: String::new(),
-            tests: input.tests.clone(),
             snapshot_origin: input.snapshot_origin,
             status: RevisionStatus::Ready,
             source_agent: input.source_agent.clone(),
