@@ -186,6 +186,11 @@ impl ArtifactStore {
             .get(&key.to_object_path())
             .await
             .map_err(|err| map_not_found(key, err))?;
+        if u64::try_from(max_bytes).is_ok_and(|limit| result.meta.size > limit) {
+            return Err(ArtifactError::ArchiveLimit(format!(
+                "artifact {key} exceeded {max_bytes} bytes"
+            )));
+        }
         let reserve = usize::try_from(result.meta.size)
             .ok()
             .map(|size| size.min(max_bytes))
@@ -294,7 +299,7 @@ mod tests {
     #[tokio::test]
     async fn head_etag_get_bounded_and_delete_prefix_work() {
         let store = ArtifactStore::in_memory();
-        let rev_key = ArtifactKey::revision_snapshot("rev-1", 1).unwrap();
+        let rev_key = ArtifactKey::revision_snapshot_attempt("rev-1", 1, "attempt1").unwrap();
         let bundle_key = ArtifactKey::skills_bundle();
 
         assert_eq!(store.head_etag(&bundle_key).await.unwrap(), None);

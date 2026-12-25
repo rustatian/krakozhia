@@ -13,17 +13,6 @@ use crate::error::ArtifactError;
 pub struct ArtifactKey(String);
 
 impl ArtifactKey {
-    /// Builds `reviews/{review_id}/rev-{revision}.tar.zst`.
-    pub fn revision_snapshot(review_id: &str, revision: i32) -> Result<Self, ArtifactError> {
-        let rev_id = validate_token("review_id", review_id)?;
-        if revision < 1 {
-            return Err(ArtifactError::InvalidKey(
-                "revision must be at least 1".to_string(),
-            ));
-        }
-        Ok(Self(format!("reviews/{rev_id}/rev-{revision}.tar.zst")))
-    }
-
     /// Builds `reviews/{review_id}/rev-{revision}-{attempt}.tar.zst` so interrupted uploads never
     /// block retries on the same revision number.
     pub fn revision_snapshot_attempt(
@@ -126,21 +115,17 @@ mod tests {
     #[test]
     fn key_constructors_and_parser_validate_segments() {
         assert_eq!(
-            ArtifactKey::revision_snapshot("rev-1", 2).unwrap().as_str(),
-            "reviews/rev-1/rev-2.tar.zst"
-        );
-        assert_eq!(
             ArtifactKey::revision_snapshot_attempt("rev-1", 2, "a1b2c3d4")
                 .unwrap()
                 .as_str(),
             "reviews/rev-1/rev-2-a1b2c3d4.tar.zst"
         );
+        assert!(ArtifactKey::revision_snapshot_attempt("rev-1", 0, "a1b2c3d4").is_err());
         assert!(ArtifactKey::revision_snapshot_attempt("rev-1", 2, "../bad").is_err());
         assert_eq!(
             ArtifactKey::skills_bundle().as_str(),
             "skills/bundle.tar.zst"
         );
-        assert!(ArtifactKey::revision_snapshot("rev-1", 0).is_err());
         assert!(ArtifactKey::parse("../secret").is_err());
         assert!(ArtifactKey::parse("/abs/key").is_err());
         assert!(ArtifactKey::parse("reviews/a//b").is_err());

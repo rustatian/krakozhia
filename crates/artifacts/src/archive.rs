@@ -302,13 +302,6 @@ pub fn pack_skills_bundle_tar_zst(skills: &[SkillBundleInput]) -> Result<Bytes, 
     Ok(Bytes::from(encoder.finish()?))
 }
 
-/// Async wrapper for [`pack_skills_bundle_tar_zst`].
-pub async fn pack_skills_bundle_tar_zst_async(
-    skills: Vec<SkillBundleInput>,
-) -> Result<Bytes, ArtifactError> {
-    tokio::task::spawn_blocking(move || pack_skills_bundle_tar_zst(&skills)).await?
-}
-
 /// Extracts `skills/bundle.tar.zst` into `dest_dir`, returning its [`SkillsBundleManifest`].
 pub fn extract_skills_bundle(
     archive: &[u8],
@@ -354,14 +347,6 @@ pub fn extract_skills_bundle(
     manifest.ok_or_else(|| {
         ArtifactError::InvalidPath("skills bundle is missing manifest.json".to_string())
     })
-}
-
-/// Async wrapper for [`extract_skills_bundle`].
-pub async fn extract_skills_bundle_async(
-    archive: Bytes,
-    dest_dir: std::path::PathBuf,
-) -> Result<SkillsBundleManifest, ArtifactError> {
-    tokio::task::spawn_blocking(move || extract_skills_bundle(&archive, &dest_dir)).await?
 }
 
 fn add_bounded(current: usize, add: usize, max_total: usize) -> Result<usize, ArtifactError> {

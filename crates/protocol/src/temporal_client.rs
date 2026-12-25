@@ -229,19 +229,10 @@ impl ReviewTemporalClient {
         self.decode_raw(raw)
     }
 
-    /// Lists running review summaries from Temporal Visibility memos sorted by `updated_at` DESC.
-    ///
-    /// Pass `limit == 0` to return all scanned running reviews (up to `MAX_LIST_SCAN_LIMIT`) so
-    /// callers can apply project/status filters before truncating.
-    pub async fn list_reviews(
-        &self,
-        limit: usize,
-    ) -> Result<Vec<ReviewSummary>, TemporalClientError> {
-        self.list_reviews_with_scope(limit, ReviewListScope::RunningOnly)
-            .await
-    }
-
     /// Lists review summaries matching `scope` from Temporal Visibility memos sorted by `updated_at` DESC.
+    ///
+    /// Pass `limit == 0` to return all scanned reviews (up to `MAX_LIST_SCAN_LIMIT`) so callers
+    /// can apply project/status filters before truncating.
     pub async fn list_reviews_with_scope(
         &self,
         limit: usize,

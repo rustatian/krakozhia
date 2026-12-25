@@ -212,16 +212,6 @@ impl ReviewStep {
         }
     }
 
-    /// Returns the default model configured for this step.
-    pub const fn model(self) -> &'static str {
-        DEFAULT_REVIEW_MODEL
-    }
-
-    /// Returns the default reasoning effort level for this step.
-    pub const fn reasoning_effort(self) -> &'static str {
-        DEFAULT_REASONING_EFFORT
-    }
-
     /// Returns the specialist lens when this step is a specialist reviewer.
     pub const fn lens(self) -> Option<SpecialistLens> {
         match self {
@@ -319,16 +309,6 @@ impl_str_enum!(ReviewAuditRunStatus, "audit run status", {
     Cancelled => "cancelled",
     Skipped => "skipped",
 });
-
-impl ReviewAuditRunStatus {
-    /// Returns true when the node run has reached a final state.
-    pub const fn is_terminal(self) -> bool {
-        matches!(
-            self,
-            Self::Completed | Self::Failed | Self::Cancelled | Self::Skipped
-        )
-    }
-}
 
 /// Node role inside the Review Graph execution DAG.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -659,7 +639,5 @@ mod tests {
         }
         assert!(ReviewAuditStatus::Completed.is_terminal());
         assert!(!ReviewAuditStatus::Reviewing.is_terminal());
-        assert!(ReviewAuditRunStatus::Skipped.is_terminal());
-        assert!(!ReviewAuditRunStatus::Queued.is_terminal());
     }
 }

@@ -1,7 +1,6 @@
 //! Review, revision, file, diagram, and server metadata DTOs.
 
 use chrono::{DateTime, Utc};
-use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::audit::ReviewAuditDetailResponse;
@@ -189,21 +188,6 @@ pub struct ReviewRevisionInfo {
     pub created_at: DateTime<Utc>,
 }
 
-/// Executed test or verification check entry attached to a revision.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct ReviewTestEntry {
-    /// Command executed.
-    pub command: String,
-    /// Scope or package tested.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub scope: String,
-    /// True when the check passed.
-    pub passed: bool,
-    /// Short result summary.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub summary: String,
-}
-
 /// Full metadata and notes for one review revision.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewRevision {
@@ -222,9 +206,6 @@ pub struct ReviewRevision {
     /// Concise Markdown summary of changes in this revision step.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub step_summary_md: String,
-    /// Verified test entries attached to this revision.
-    #[serde(default)]
-    pub tests: Vec<ReviewTestEntry>,
     /// Snapshot source kind.
     #[serde(default)]
     pub snapshot_origin: SnapshotOrigin,

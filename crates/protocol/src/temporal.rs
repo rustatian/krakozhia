@@ -13,7 +13,7 @@ use crate::finding::{
     ReviewFindingSeverity, ReviewFindingSide,
 };
 use crate::is_zero_i32;
-use crate::review::{ReviewDetail, ReviewStatus, ReviewTestEntry, SnapshotOrigin};
+use crate::review::{ReviewDetail, ReviewStatus, SnapshotOrigin};
 
 /// Temporal entity workflow type name registered by `krakozhia-server`.
 pub const WORKFLOW_REVIEW: &str = "ReviewWorkflow";
@@ -62,10 +62,6 @@ pub const ACTIVITY_SYNTHESIZE_FINDINGS: &str = "synthesize_findings";
 /// Maximum changed paths carried inline inside `AuditManifestGate` for Temporal payload safety.
 pub const MAX_GATE_TOUCHED_PATHS: usize = 80;
 
-/// Non-retryable error type for expired reviewer credentials.
-pub const ERR_TYPE_AUTH_EXPIRED: &str = "AuthExpired";
-/// Non-retryable error type for invalid activity inputs.
-pub const ERR_TYPE_INVALID_INPUT: &str = "InvalidInput";
 /// Retryable error type for rate-limited reviewer calls.
 pub const ERR_TYPE_RATE_LIMITED: &str = "RateLimited";
 
@@ -227,9 +223,6 @@ pub struct ReviewActivityContext {
     /// Revision step summary Markdown.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub step_summary_md: String,
-    /// Recorded test entries.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub tests: Vec<ReviewTestEntry>,
     /// Optional bounded `PRIOR_TRIAGE.md` content for delta audits.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub prior_triage_md: String,
@@ -419,6 +412,84 @@ pub enum StepOutcome {
     },
 }
 
+/// Compact reviewer step outcome carried in progress signals and `AuditPassWorkflowOutput`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum StepRunSummary {
+    /// Step succeeded; full findings are returned once via `AuditPassWorkflowOutput.findings`.
+    Succeeded {
+        /// Executed step.
+        step: ReviewStep,
+        /// Optional step summary Markdown.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        summary_md: String,
+        /// Count of anchor-verified findings emitted by this step.
+        #[serde(default)]
+        raw_finding_count: usize,
+        /// Latest CLI session ID for resume.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        session_id: String,
+        /// Activity start timestamp.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        started_at: Option<DateTime<Utc>>,
+        /// Activity finish timestamp.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        finished_at: Option<DateTime<Utc>>,
+    },
+    /// Step hit a terminal error while preserving session ID.
+    Failed {
+        /// Executed step.
+        step: ReviewStep,
+        /// Redacted error summary.
+        error: String,
+        /// Latest CLI session ID, if started.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        session_id: String,
+        /// Activity start timestamp.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        started_at: Option<DateTime<Utc>>,
+        /// Activity finish timestamp.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        finished_at: Option<DateTime<Utc>>,
+    },
+}
+
+impl StepOutcome {
+    /// Converts this full activity outcome into a lightweight summary without finding payloads.
+    pub fn to_summary(&self) -> StepRunSummary {
+        match self {
+            Self::Succeeded {
+                step,
+                summary_md,
+                findings,
+                session_id,
+                started_at,
+                finished_at,
+            } => StepRunSummary::Succeeded {
+                step: *step,
+                summary_md: summary_md.clone(),
+                raw_finding_count: findings.len(),
+                session_id: session_id.clone(),
+                started_at: *started_at,
+                finished_at: *finished_at,
+            },
+            Self::Failed {
+                step,
+                error,
+                session_id,
+                started_at,
+                finished_at,
+            } => StepRunSummary::Failed {
+                step: *step,
+                error: error.clone(),
+                session_id: session_id.clone(),
+                started_at: *started_at,
+                finished_at: *finished_at,
+            },
+        }
+    }
+}
+
 /// Outcome returned inline by `synthesize_findings`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
@@ -476,9 +547,9 @@ pub struct AuditPassWorkflowOutput {
     /// Optional Stage 1 planner outcome reconciled on completion.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan: Option<PlanOutcome>,
-    /// Completed or failed reviewer step outcomes.
+    /// Compact completed or failed reviewer step summaries.
     #[serde(default)]
-    pub steps: Vec<StepOutcome>,
+    pub steps: Vec<StepRunSummary>,
     /// Assembled findings with deterministic IDs assigned in the child workflow.
     #[serde(default)]
     pub findings: Vec<ReviewFinding>,
@@ -520,8 +591,8 @@ pub enum AuditProgressEvent {
     StepRecorded {
         /// Owning audit identifier.
         audit_id: String,
-        /// Step outcome.
-        outcome: StepOutcome,
+        /// Compact step outcome without duplicate finding payloads.
+        outcome: StepRunSummary,
         /// Workflow timestamp.
         at: DateTime<Utc>,
     },
@@ -569,9 +640,6 @@ pub struct ReviewWorkflowInput {
     /// Structured Markdown summary for Revision 1.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub summary_md: String,
-    /// Executed test entries for Revision 1.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub tests: Vec<ReviewTestEntry>,
     /// RustFS key for `reviews/{review_id}/rev-{revision}-{attempt}.tar.zst`.
     pub snapshot_key: String,
     /// Deterministic Stage 0 diff gate metadata.
@@ -624,9 +692,6 @@ pub struct PushRevisionInput {
     /// Concise Markdown summary of changes in this revision step.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub step_summary_md: String,
-    /// Executed test entries for this revision.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub tests: Vec<ReviewTestEntry>,
     /// RustFS key for `reviews/{review_id}/rev-{revision}-{attempt}.tar.zst`.
     pub snapshot_key: String,
     /// Deterministic Stage 0 diff gate metadata.

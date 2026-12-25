@@ -280,12 +280,6 @@ pub fn write_under_root(
     Ok(())
 }
 
-/// Restores write permission on `path` before deleting it; ignores missing files.
-pub fn remove_read_only_file(path: &Path) {
-    let _ = set_mode(path, 0o600);
-    let _ = fs::remove_file(path);
-}
-
 /// Restores write permissions inside `dir` without following symlinks and removes it.
 pub fn remove_read_only_tree(dir: &Path) {
     if let Ok(meta) = fs::symlink_metadata(dir)
