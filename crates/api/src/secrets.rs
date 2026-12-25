@@ -90,7 +90,7 @@ mod tests {
             ),
             (
                 "private_key",
-                "line 1\n-----BEGIN OPENSSH PRIVATE KEY-----\nbody\n",
+                concat!("line 1\n-----BEGIN", " OPENSSH PRIVATE KEY-----\nbody\n"),
                 Some(SecretMatch {
                     rule: "private-key",
                     line: 2,
@@ -98,7 +98,7 @@ mod tests {
             ),
             (
                 "aws_access_key",
-                "region=eu-central-1\nkey=AKIAIOSFODNN7EXAMPLE\n",
+                concat!("region=eu-central-1\nkey=AKIA", "IOSFODNN7EXAMPLE\n"),
                 Some(SecretMatch {
                     rule: "aws-access-key",
                     line: 2,
@@ -106,7 +106,7 @@ mod tests {
             ),
             (
                 "github_token",
-                "token: ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890\n",
+                concat!("token: ghp_", "ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890\n"),
                 Some(SecretMatch {
                     rule: "github-token",
                     line: 1,
@@ -114,7 +114,10 @@ mod tests {
             ),
             (
                 "github_pat",
-                "pat=github_pat_11ABCDEFG0123456789_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789\n",
+                concat!(
+                    "pat=github_pat_",
+                    "11ABCDEFG0123456789_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789\n"
+                ),
                 Some(SecretMatch {
                     rule: "github-token",
                     line: 1,
@@ -122,7 +125,7 @@ mod tests {
             ),
             (
                 "api_key_anthropic",
-                "a=sk-ant-api03-abcdefghijklmnopqrstuvwxyz123456\n",
+                concat!("a=sk-ant-", "api03-abcdefghijklmnopqrstuvwxyz123456\n"),
                 Some(SecretMatch {
                     rule: "api-key",
                     line: 1,
@@ -130,7 +133,7 @@ mod tests {
             ),
             (
                 "api_key_generic",
-                "k=sk-live_1234567890-abcdefghij\n",
+                concat!("k=sk-live_", "1234567890-abcdefghij\n"),
                 Some(SecretMatch {
                     rule: "api-key",
                     line: 1,
@@ -149,7 +152,10 @@ mod tests {
             ),
             (
                 "bearer_token",
-                "Authorization: Bearer abcdefghijklmnopqrstuvwxyz0123==\n",
+                concat!(
+                    "Authorization: Bearer ",
+                    "abcdefghijklmnopqrstuvwxyz0123==\n"
+                ),
                 Some(SecretMatch {
                     rule: "bearer-token",
                     line: 1,
@@ -181,7 +187,7 @@ mod tests {
         let cases = [
             (
                 "cyrillic_adjacent_aws_key",
-                "токенAKIAIOSFODNN7EXAMPLE",
+                concat!("токенAKIA", "IOSFODNN7EXAMPLE"),
                 Some(SecretMatch {
                     rule: "aws-access-key",
                     line: 1,
@@ -189,7 +195,7 @@ mod tests {
             ),
             (
                 "cyrillic_adjacent_github_token",
-                "ключghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890",
+                concat!("ключghp_", "ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890"),
                 Some(SecretMatch {
                     rule: "github-token",
                     line: 1,
@@ -197,7 +203,7 @@ mod tests {
             ),
             (
                 "cyrillic_adjacent_api_key",
-                "ключsk-live_1234567890-abcdefghij",
+                concat!("ключsk-live_", "1234567890-abcdefghij"),
                 Some(SecretMatch {
                     rule: "api-key",
                     line: 1,
@@ -216,7 +222,7 @@ mod tests {
             ),
             (
                 "cyrillic_adjacent_bearer_token",
-                "заголовокBearer abcdefghijklmnopqrstuvwxyz0123==",
+                concat!("заголовокBearer ", "abcdefghijklmnopqrstuvwxyz0123=="),
                 Some(SecretMatch {
                     rule: "bearer-token",
                     line: 1,
@@ -263,7 +269,7 @@ mod tests {
 
     #[test]
     fn redact_error_replaces_secrets_and_truncates_unicode_chars() {
-        let leaked = "failed with ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890";
+        let leaked = concat!("failed with ghp_", "ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890");
         assert_eq!(
             redact_error(leaked, 100),
             "[error redacted: matched secret rule]"
