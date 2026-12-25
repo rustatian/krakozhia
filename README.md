@@ -53,7 +53,6 @@ Personal engineering rules and domain skills live as plain Git-tracked Markdown 
 - `kb/rules/language-skills.md`: compact always-on rule for loading Rust, Go, and Swift skills and passing exact paths to subagents (symlink to `~/.gemini/config/rules/language-skills.md`).
 - `kb/hooks/require-language-skills.py`: `PreToolUse` hook that blocks Rust, Go, and Swift edits until the required skills are loaded in the current context (symlink to `~/.gemini/config/hooks/require-language-skills.py`).
 - `kb/skills/<name>/SKILL.md`: focused on-demand skills for Go, Rust/C, Python, Swift, docs/PR rules, Rapira, Rapira releases, Redlamp, RoadRunner, and RoadRunner releases (symlink into `~/.agents/skills/<name>`).
-- `kb/overlays/<name>.md`: optional per-skill overlay notes merged into `SKILL.md` when packing `skills/bundle.tar.zst`.
 - `kb/review-skills.json`: manifest describing 28 packaged skills (8 from `kb/skills`, 15 from `$AGENTS_SKILLS`, and 5 from `$AGENTS_SKILLS/xcode-skills`).
 - `kb/sync-review-skills.sh`: minimal POSIX shell wrapper invoking `krakozhia skills upload --manifest kb/review-skills.json "$@"`.
 - `skills/krakozhia/SKILL.md`: lean workflow skill for Temporal-native code reviews and the KB MCP server.

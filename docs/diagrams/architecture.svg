@@ -68,7 +68,7 @@
   <text x="328" y="250" text-anchor="end" class="mono" font-size="10" fill="#1c559c">Temporal gRPC</text>
   <text x="42" y="278" class="sans body">Inbox, Graph, Findings, Overview</text>
   <text x="42" y="295" class="mono code">list_workflows memo + get_state polling</text>
-  <text x="42" y="312" class="sans muted">Updates: status, fix_plan, cancel, delete</text>
+  <text x="42" y="312" class="sans muted">Updates: status, fix_plan, cancel; terminate</text>
   <text x="42" y="326" class="sans muted">OSC 7501 status, signed OSC 7577 resume</text>
 
   <!-- Column 1C: krakozhia CLI -->
