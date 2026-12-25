@@ -1,0 +1,14 @@
+[package]
+name = "krakozhia-review-graph"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+krakozhia-protocol = { path = "../protocol" }
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true
