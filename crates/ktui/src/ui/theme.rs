@@ -325,14 +325,6 @@ impl WrapCursor {
         }
     }
 
-    fn reset(&mut self) {
-        self.row_spans.clear();
-        self.run_text.clear();
-        self.run_style = None;
-        self.cur_w = 0;
-        self.row_zw_items = 0;
-    }
-
     fn flush_run(&mut self) {
         if let Some(st) = self.run_style.take()
             && !self.run_text.is_empty()
@@ -405,11 +397,6 @@ impl WrapCursor {
         self.push_graphemes(spans, &word_buf.items);
         word_buf.clear();
     }
-
-    fn finish_line(&mut self, out: &mut Vec<Line<'static>>) {
-        self.flush_run();
-        out.push(Line::from(std::mem::take(&mut self.row_spans)));
-    }
 }
 
 struct WrapScratch {
@@ -425,12 +412,6 @@ impl WrapScratch {
             pending_ws: GraphemeBuffer::default(),
             word_buf: GraphemeBuffer::default(),
         }
-    }
-
-    fn reset(&mut self) {
-        self.cursor.reset();
-        self.pending_ws.clear();
-        self.word_buf.clear();
     }
 }
 
@@ -478,7 +459,6 @@ fn wrap_single_styled_line(
         return;
     }
 
-    scratch.reset();
     let WrapScratch {
         cursor,
         pending_ws,
@@ -554,8 +534,10 @@ fn wrap_single_styled_line(
 
     if !word_buf.is_empty() {
         cursor.place_word(out, &line.spans, pending_ws, &mut ws_overflowed, word_buf);
+    } else {
+        pending_ws.clear();
     }
-    cursor.finish_line(out);
+    cursor.break_line(out);
 }
 
 /// Pre-wraps styled lines at word boundaries using grapheme display widths.
@@ -750,6 +732,38 @@ mod tests {
                 Line::from(vec![Span::styled("IJ", blue)]),
             ]
         );
+
+        let placed = wrap_styled_lines(
+            vec![Line::from(vec![
+                Span::styled("ab", red),
+                Span::styled("cd", blue),
+                Span::styled(" e", red),
+            ])],
+            4,
+        );
+        assert_eq!(
+            placed,
+            vec![
+                Line::from(vec![Span::styled("ab", red), Span::styled("cd", blue)]),
+                Line::from(vec![Span::styled("e", red)]),
+            ]
+        );
+
+        let overflow_flush = wrap_styled_lines(
+            vec![Line::from(vec![
+                Span::styled("ab", red),
+                Span::styled("cd", blue),
+                Span::styled("ef", red),
+            ])],
+            4,
+        );
+        assert_eq!(
+            overflow_flush,
+            vec![
+                Line::from(vec![Span::styled("ab", red), Span::styled("cd", blue)]),
+                Line::from(vec![Span::styled("ef", red)]),
+            ]
+        );
     }
 
     #[test]
@@ -828,6 +842,18 @@ mod tests {
             wrap_styled_lines(vec![many_empty_spans], 4),
             vec![Line::from(Vec::<Span<'static>>::new())]
         );
+
+        assert!(fits_within_bounds(&Line::from(vec![Span::raw(""); 8]), 4));
+        assert!(fits_within_bounds(
+            &Line::from(format!("ok{}", "\u{200b}".repeat(4))),
+            4
+        ));
+        assert!(fits_within_bounds(&Line::from("日本"), 4));
+        assert!(!fits_within_bounds(&Line::from("日本a"), 4));
+        assert!(!fits_within_bounds(
+            &Line::from(vec![Span::raw("ab"), Span::raw("cde")]),
+            4
+        ));
     }
 
     #[test]
@@ -938,9 +964,15 @@ mod tests {
             .map(|i| Span::styled("\u{200b}", if i % 2 == 0 { red } else { blue }))
             .collect();
         let short_zw_span_rows = wrap_styled_lines(vec![Line::from(short_zw_spans)], 4);
-        assert_eq!(short_zw_span_rows.len(), 1);
-        assert_eq!(short_zw_span_rows[0].to_string(), "\u{200b}".repeat(4));
-        assert!(short_zw_span_rows[0].spans.len() <= 4);
+        assert_eq!(
+            short_zw_span_rows,
+            vec![Line::from(vec![
+                Span::styled("\u{200b}", red),
+                Span::styled("\u{200b}", blue),
+                Span::styled("\u{200b}", red),
+                Span::styled("\u{200b}", blue),
+            ])]
+        );
 
         let reset_zw = format!("ab{} cd\u{200b}e", "\u{200b}".repeat(4));
         let reset_zw_rows = wrap_styled_lines(vec![Line::from(reset_zw)], 4);
