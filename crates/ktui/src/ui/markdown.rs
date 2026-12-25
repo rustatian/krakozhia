@@ -1133,4 +1133,23 @@ let x = 1;
         assert_eq!(wrapped.len(), 50);
         assert!(wrapped.iter().all(|p| display_width(p) == 50));
     }
+
+    #[test]
+    fn wrapped_table_preserves_separator_alignment_for_zero_width_cell() {
+        let md = "\
+| A | B |
+| --- | --- |
+| \u{200b} | ok |";
+        let lines = super::super::theme::wrap_styled_lines(render_markdown(md, 30), 30);
+        let sep_col = |needle: &str| {
+            let row = lines
+                .iter()
+                .map(ToString::to_string)
+                .find(|s| s.contains(needle) && s.contains('│'))
+                .unwrap_or_else(|| panic!("row containing {needle:?} missing"));
+            let idx = row.find('│').expect("separator");
+            Span::raw(&row[..idx]).width()
+        };
+        assert_eq!(sep_col("A"), sep_col("ok"));
+    }
 }

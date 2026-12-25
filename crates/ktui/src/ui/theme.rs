@@ -272,7 +272,6 @@ struct SpanSlice {
     start: usize,
     end: usize,
     width: usize,
-    style: Style,
 }
 
 #[derive(Default)]
@@ -312,7 +311,6 @@ struct WrapCursor {
     cur_w: usize,
     max_width: usize,
     row_zw_items: usize,
-    row_emitted: bool,
 }
 
 impl WrapCursor {
@@ -324,7 +322,6 @@ impl WrapCursor {
             cur_w: 0,
             max_width,
             row_zw_items: 0,
-            row_emitted: false,
         }
     }
 
@@ -334,7 +331,6 @@ impl WrapCursor {
         self.run_style = None;
         self.cur_w = 0;
         self.row_zw_items = 0;
-        self.row_emitted = false;
     }
 
     fn flush_run(&mut self) {
@@ -376,8 +372,8 @@ impl WrapCursor {
 
     fn push_graphemes(&mut self, spans: &[Span<'static>], items: &[SpanSlice]) {
         for g in items {
-            let text = &spans[g.span_idx].content[g.start..g.end];
-            self.push_grapheme(text, g.width, g.style);
+            let span = &spans[g.span_idx];
+            self.push_grapheme(&span.content[g.start..g.end], g.width, span.style);
         }
     }
 
@@ -386,7 +382,6 @@ impl WrapCursor {
         out.push(Line::from(std::mem::take(&mut self.row_spans)));
         self.cur_w = 0;
         self.row_zw_items = 0;
-        self.row_emitted = true;
     }
 
     fn place_word(
@@ -413,9 +408,7 @@ impl WrapCursor {
 
     fn finish_line(&mut self, out: &mut Vec<Line<'static>>) {
         self.flush_run();
-        if !self.row_spans.is_empty() || !self.row_emitted {
-            out.push(Line::from(std::mem::take(&mut self.row_spans)));
-        }
+        out.push(Line::from(std::mem::take(&mut self.row_spans)));
     }
 }
 
@@ -441,16 +434,34 @@ impl WrapScratch {
     }
 }
 
-fn fits_printable_ascii(line: &Line<'_>, max_width: usize) -> bool {
-    let mut len = 0usize;
+fn fits_within_bounds(line: &Line<'_>, max_width: usize) -> bool {
+    if line.spans.len() > max_width.saturating_mul(2) {
+        return false;
+    }
+    let mut width = 0usize;
+    let mut zw_items = 0usize;
     for span in &line.spans {
-        let bytes = span.content.as_bytes();
-        if !bytes.iter().all(|b| (0x20..=0x7e).contains(b)) {
-            return false;
+        let content = span.content.as_ref();
+        let bytes = content.as_bytes();
+        if width.saturating_add(bytes.len()) <= max_width
+            && bytes.iter().all(|b| (0x20..=0x7e).contains(b))
+        {
+            width += bytes.len();
+            continue;
         }
-        len = len.saturating_add(bytes.len());
-        if len > max_width {
-            return false;
+        for g in UnicodeSegmentation::graphemes(content, true) {
+            let gw = Span::raw(g).width();
+            if gw == 0 {
+                zw_items += 1;
+                if zw_items > max_width {
+                    return false;
+                }
+                continue;
+            }
+            width = width.saturating_add(gw);
+            if width > max_width {
+                return false;
+            }
         }
     }
     true
@@ -462,7 +473,7 @@ fn wrap_single_styled_line(
     scratch: &mut WrapScratch,
 ) {
     let max_width = scratch.cursor.max_width;
-    if line.spans.is_empty() || fits_printable_ascii(&line, max_width) {
+    if fits_within_bounds(&line, max_width) {
         out.push(line);
         return;
     }
@@ -504,7 +515,6 @@ fn wrap_single_styled_line(
                             start,
                             end,
                             width: gw,
-                            style,
                         },
                         max_width,
                     );
@@ -535,7 +545,6 @@ fn wrap_single_styled_line(
                         start,
                         end,
                         width: gw,
-                        style,
                     },
                     max_width,
                 );
@@ -746,7 +755,6 @@ mod tests {
     #[test]
     fn grapheme_buffer_caps_zero_width_and_resets_on_clear() {
         let mut buf = GraphemeBuffer::default();
-        let style = Style::new();
         for _ in 0..40 {
             buf.push(
                 SpanSlice {
@@ -754,7 +762,6 @@ mod tests {
                     start: 0,
                     end: 3,
                     width: 0,
-                    style,
                 },
                 4,
             );
@@ -769,7 +776,6 @@ mod tests {
                 start: 3,
                 end: 4,
                 width: 1,
-                style,
             },
             4,
         );
@@ -787,12 +793,84 @@ mod tests {
                 start: 0,
                 end: 3,
                 width: 0,
-                style,
             },
             4,
         );
         assert_eq!(buf.items.len(), 1);
         assert_eq!(buf.zw_items, 1);
+    }
+
+    #[test]
+    fn fits_within_bounds_handles_empty_boundaries_and_fitted_unicode() {
+        assert!(fits_within_bounds(&Line::default(), 4));
+        assert!(fits_within_bounds(&Line::from(""), 4));
+        assert!(fits_within_bounds(&Line::from("abcd"), 4));
+        assert!(fits_within_bounds(
+            &Line::from(vec![Span::raw("ab"), Span::raw("cd")]),
+            4
+        ));
+        assert!(fits_within_bounds(&Line::from("ab  "), 4));
+        assert!(!fits_within_bounds(&Line::from("abcde"), 4));
+        assert!(!fits_within_bounds(&Line::from("ab   "), 4));
+        assert!(fits_within_bounds(&Line::from("│ let x = 1; │"), 20));
+
+        let zw_table_row = Line::from(" \u{200b}   │ ok ");
+        assert!(fits_within_bounds(&zw_table_row, 20));
+        let preserved = wrap_styled_lines(vec![zw_table_row.clone()], 20);
+        assert_eq!(preserved, vec![zw_table_row]);
+
+        let short_zw = Line::from(format!("ok{}", "\u{200b}".repeat(5)));
+        assert!(!fits_within_bounds(&short_zw, 4));
+
+        let many_empty_spans = Line::from(vec![Span::raw(""); 9]);
+        assert!(!fits_within_bounds(&many_empty_spans, 4));
+        assert_eq!(
+            wrap_styled_lines(vec![many_empty_spans], 4),
+            vec![Line::from(Vec::<Span<'static>>::new())]
+        );
+    }
+
+    #[test]
+    fn wrap_styled_lines_resets_scratch_between_lines() {
+        let zw_reset = wrap_styled_lines(
+            vec![
+                Line::from(format!("ab{}", "\u{200b}".repeat(5))),
+                Line::from("cd\u{200b}efg"),
+            ],
+            4,
+        );
+        assert_eq!(
+            zw_reset.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            vec![
+                format!("ab{}", "\u{200b}".repeat(4)),
+                "cd\u{200b}ef".to_string(),
+                "g".to_string(),
+            ]
+        );
+
+        let cur_w_reset = wrap_styled_lines(vec![Line::from("1234 ab"), Line::from("cde fg")], 4);
+        assert_eq!(
+            cur_w_reset
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            vec!["1234", "ab", "cde", "fg"]
+        );
+
+        let pending_ws_reset = wrap_styled_lines(
+            vec![
+                Line::from(vec![Span::raw("1234"), Span::raw(" ab ")]),
+                Line::from(" cd ef"),
+            ],
+            4,
+        );
+        assert_eq!(
+            pending_ws_reset
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            vec!["1234", "ab", " cd", "ef"]
+        );
     }
 
     #[test]
