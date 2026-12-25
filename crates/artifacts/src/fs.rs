@@ -1,0 +1,216 @@
+//! Safe relative path validation and private atomic filesystem helpers.
+
+use std::fs::{self, File};
+use std::io::{self, Write as _};
+use std::path::{Component, Path, PathBuf};
+
+use uuid::Uuid;
+
+use crate::error::ArtifactError;
+
+/// Validates and normalizes a repository- or skill-relative POSIX path.
+pub fn validate_relative_path(raw: &str) -> Result<String, ArtifactError> {
+    if raw.contains('\0') {
+        return Err(ArtifactError::InvalidPath(
+            "relative path must not contain NUL bytes".to_string(),
+        ));
+    }
+    let normalized = raw.replace('\\', "/");
+    let trimmed = normalized.trim();
+    if trimmed.is_empty() {
+        return Err(ArtifactError::InvalidPath(
+            "relative path is required".to_string(),
+        ));
+    }
+    if trimmed.starts_with('/') {
+        return Err(ArtifactError::InvalidPath(format!(
+            "absolute path {raw:?} is not allowed"
+        )));
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return Err(ArtifactError::InvalidPath(format!(
+            "drive-prefixed path {raw:?} is not allowed"
+        )));
+    }
+
+    let mut segments = Vec::new();
+    for seg in trimmed.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err(ArtifactError::InvalidPath(format!(
+                "invalid path segment in {raw:?}"
+            )));
+        }
+        segments.push(seg);
+    }
+    Ok(segments.join("/"))
+}
+
+/// Resolves `rel_path` strictly inside `root`, rejecting traversal and symlink escapes.
+pub fn contained_target(root: &Path, rel_path: &str) -> Result<PathBuf, ArtifactError> {
+    let clean = validate_relative_path(rel_path)?;
+    let abs_root = absolutize(root)?;
+    let mut current = abs_root.clone();
+    for seg in clean.split('/') {
+        current.push(seg);
+        if let Ok(meta) = fs::symlink_metadata(&current)
+            && meta.file_type().is_symlink()
+        {
+            return Err(ArtifactError::InvalidPath(format!(
+                "path {rel_path:?} traverses a symlink"
+            )));
+        }
+    }
+    if !current.starts_with(&abs_root) || current == abs_root {
+        return Err(ArtifactError::InvalidPath(format!(
+            "path {rel_path:?} escapes root directory"
+        )));
+    }
+    Ok(current)
+}
+
+fn absolutize(path: &Path) -> io::Result<PathBuf> {
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let mut normalized = PathBuf::new();
+    for comp in joined.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other),
+        }
+    }
+    Ok(normalized)
+}
+
+/// Creates `dir` and missing parents with mode `0700` on Unix without changing existing dirs.
+pub fn create_dir_all_private(dir: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(dir)
+    }
+}
+
+/// Sets POSIX file permissions on Unix; no-op elsewhere.
+#[cfg(unix)]
+pub fn set_mode(path: &Path, mode: u32) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))
+}
+
+/// Sets POSIX file permissions on Unix; no-op elsewhere.
+#[cfg(not(unix))]
+pub fn set_mode(_path: &Path, _mode: u32) -> io::Result<()> {
+    Ok(())
+}
+
+/// Writes `data` atomically to `target` with `mode`.
+pub fn write_file_atomic(
+    target: &Path,
+    data: &[u8],
+    mode: u32,
+    replace_read_only: bool,
+) -> io::Result<()> {
+    let parent = target.parent().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "target path has no parent dir")
+    })?;
+    let tmp_path = parent.join(format!(".krakozhia-tmp-{}", Uuid::new_v4().simple()));
+    let write_res = (|| -> io::Result<()> {
+        let mut file = create_new_private_file(&tmp_path)?;
+        file.write_all(data)?;
+        file.sync_all()?;
+        drop(file);
+        set_mode(&tmp_path, mode)?;
+        if let Err(err) = fs::rename(&tmp_path, target) {
+            if !replace_read_only {
+                return Err(err);
+            }
+            let _ = set_mode(target, 0o600);
+            let _ = fs::remove_file(target);
+            fs::rename(&tmp_path, target)?;
+        }
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = set_mode(&tmp_path, 0o600);
+        let _ = fs::remove_file(&tmp_path);
+    }
+    write_res
+}
+
+fn create_new_private_file(path: &Path) -> io::Result<File> {
+    let mut opts = fs::OpenOptions::new();
+    opts.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
+}
+
+/// Writes `data` atomically to `rel_path` strictly inside `root` with `mode`.
+pub fn write_under_root(
+    root: &Path,
+    rel_path: &str,
+    data: &[u8],
+    mode: u32,
+) -> Result<(), ArtifactError> {
+    let target = contained_target(root, rel_path)?;
+    if let Some(parent) = target.parent() {
+        create_dir_all_private(parent)?;
+    }
+    write_file_atomic(&target, data, mode, true)?;
+    Ok(())
+}
+
+/// Restores write permission on `path` before deleting it; ignores missing files.
+pub fn remove_read_only_file(path: &Path) {
+    let _ = set_mode(path, 0o600);
+    let _ = fs::remove_file(path);
+}
+
+/// Restores write permissions inside `dir` without following symlinks and removes it.
+pub fn remove_read_only_tree(dir: &Path) {
+    if let Ok(meta) = fs::symlink_metadata(dir)
+        && meta.file_type().is_dir()
+    {
+        let _ = set_mode(dir, 0o700);
+        chmod_tree_writable(dir);
+    }
+    let _ = fs::remove_dir_all(dir);
+}
+
+fn chmod_tree_writable(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() {
+            continue;
+        }
+        if file_type.is_dir() {
+            let _ = set_mode(&path, 0o700);
+            chmod_tree_writable(&path);
+        } else {
+            let _ = set_mode(&path, 0o600);
+        }
+    }
+}
