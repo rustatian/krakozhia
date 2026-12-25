@@ -10,6 +10,241 @@ use crate::finding::{
 };
 use crate::is_zero_i32;
 
+/// Fixed catalog of specialist review lenses executed on `agy` workers.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum SpecialistLens {
+    /// Logic bugs, concurrency races, security, and soundness.
+    CorrectnessSecurity,
+    /// Idioms, dead code, simplification, and skill compliance.
+    StandardsSimplification,
+    /// Test coverage, dead tests, edge cases, and doc accuracy.
+    TestsVerification,
+    /// Hot paths, allocations, locking, and SQL query plans.
+    PerformanceSystems,
+    /// Kubernetes manifests, CI workflows, Dockerfiles, and alerts.
+    InfraOps,
+}
+
+impl_str_enum!(SpecialistLens, "specialist lens", {
+    CorrectnessSecurity => "correctness-security",
+    StandardsSimplification => "standards-simplification",
+    TestsVerification => "tests-verification",
+    PerformanceSystems => "performance-systems",
+    InfraOps => "infra-ops",
+});
+
+impl SpecialistLens {
+    /// All fixed specialist lenses in canonical display order.
+    pub const ALL: [Self; 5] = [
+        Self::CorrectnessSecurity,
+        Self::StandardsSimplification,
+        Self::TestsVerification,
+        Self::PerformanceSystems,
+        Self::InfraOps,
+    ];
+
+    /// Converts this specialist lens to its deterministic `ReviewStep`.
+    pub const fn to_step(self) -> ReviewStep {
+        match self {
+            Self::CorrectnessSecurity => ReviewStep::CorrectnessSecurity,
+            Self::StandardsSimplification => ReviewStep::StandardsSimplification,
+            Self::TestsVerification => ReviewStep::TestsVerification,
+            Self::PerformanceSystems => ReviewStep::PerformanceSystems,
+            Self::InfraOps => ReviewStep::InfraOps,
+        }
+    }
+
+    /// Parses a lens slug or `agy:<lens>` node key.
+    pub fn parse_key(raw: &str) -> Option<Self> {
+        let clean = raw.trim().to_ascii_lowercase();
+        let slug = clean.strip_prefix("agy:").unwrap_or(&clean);
+        match slug {
+            "correctness-security" | "correctness_security" => Some(Self::CorrectnessSecurity),
+            "standards-simplification" | "standards_simplification" => {
+                Some(Self::StandardsSimplification)
+            }
+            "tests-verification" | "tests_verification" => Some(Self::TestsVerification),
+            "performance-systems" | "performance_systems" => Some(Self::PerformanceSystems),
+            "infra-ops" | "infra_ops" => Some(Self::InfraOps),
+            _ => None,
+        }
+    }
+}
+
+/// Deterministic execution step inside `ReviewWorkflow`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewStep {
+    /// Stage 1 planner selecting specialist lenses on `agy`.
+    Planner,
+    /// Full independent review on `codex`.
+    Codex,
+    /// Tiny-diff general review on `agy`.
+    General,
+    /// Correctness and security specialist on `agy`.
+    CorrectnessSecurity,
+    /// Standards and simplification specialist on `agy`.
+    StandardsSimplification,
+    /// Tests and verification specialist on `agy`.
+    TestsVerification,
+    /// Performance and systems specialist on `agy`.
+    PerformanceSystems,
+    /// Infrastructure and operations specialist on `agy`.
+    InfraOps,
+    /// Stage 2 deduplication and dismissal synthesis on `agy`.
+    Synthesizer,
+}
+
+impl ReviewStep {
+    /// Returns the canonical graph node key used in DTOs, UI, and URLs.
+    pub const fn node_key(self) -> &'static str {
+        match self {
+            Self::Planner => "planner",
+            Self::Codex => "codex:full",
+            Self::General => "agy:general",
+            Self::CorrectnessSecurity => "agy:correctness-security",
+            Self::StandardsSimplification => "agy:standards-simplification",
+            Self::TestsVerification => "agy:tests-verification",
+            Self::PerformanceSystems => "agy:performance-systems",
+            Self::InfraOps => "agy:infra-ops",
+            Self::Synthesizer => "synthesizer",
+        }
+    }
+
+    /// Parses a node key or snake_case step name into a `ReviewStep`.
+    pub fn from_node_key(raw: &str) -> Result<Self, ApiError> {
+        let clean = raw.trim().to_ascii_lowercase();
+        match clean.as_str() {
+            "planner" => Ok(Self::Planner),
+            "codex:full" | "codex" => Ok(Self::Codex),
+            "agy:general" | "agy" | "general" => Ok(Self::General),
+            "synthesizer" => Ok(Self::Synthesizer),
+            _ => SpecialistLens::parse_key(&clean)
+                .map(SpecialistLens::to_step)
+                .ok_or_else(|| {
+                    ApiError::invalid_argument(format!("unknown review step \"{raw}\""))
+                }),
+        }
+    }
+
+    /// Returns the graph node role for this step.
+    pub const fn node_kind(self) -> ReviewAuditNodeKind {
+        match self {
+            Self::Planner => ReviewAuditNodeKind::Planner,
+            Self::Codex | Self::General => ReviewAuditNodeKind::Reviewer,
+            Self::CorrectnessSecurity
+            | Self::StandardsSimplification
+            | Self::TestsVerification
+            | Self::PerformanceSystems
+            | Self::InfraOps => ReviewAuditNodeKind::Specialist,
+            Self::Synthesizer => ReviewAuditNodeKind::Synthesizer,
+        }
+    }
+
+    /// Returns the owning reviewer backend slug (`codex` or `agy`).
+    pub const fn reviewer(self) -> &'static str {
+        match self {
+            Self::Codex => "codex",
+            Self::Planner
+            | Self::General
+            | Self::CorrectnessSecurity
+            | Self::StandardsSimplification
+            | Self::TestsVerification
+            | Self::PerformanceSystems
+            | Self::InfraOps
+            | Self::Synthesizer => "agy",
+        }
+    }
+
+    /// Returns the human-readable display label for this step.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Planner => "Planner",
+            Self::Codex => "Codex Full",
+            Self::General => "Agy General",
+            Self::CorrectnessSecurity => "Correctness & Security",
+            Self::StandardsSimplification => "Standards & Simplification",
+            Self::TestsVerification => "Tests & Verification",
+            Self::PerformanceSystems => "Performance & Systems",
+            Self::InfraOps => "Infra & Ops",
+            Self::Synthesizer => "Synthesizer",
+        }
+    }
+
+    /// Returns the fixed model configured for this step.
+    pub const fn model(self) -> &'static str {
+        match self {
+            Self::Planner => "gemini-4-neon-high",
+            Self::Codex => "gpt-6.3-astra",
+            Self::General
+            | Self::CorrectnessSecurity
+            | Self::StandardsSimplification
+            | Self::TestsVerification
+            | Self::PerformanceSystems
+            | Self::InfraOps => "gemini-helium-xhigh",
+            Self::Synthesizer => "gemini-helium-medium",
+        }
+    }
+
+    /// Returns the fixed reasoning effort level for this step.
+    pub const fn reasoning_effort(self) -> &'static str {
+        match self {
+            Self::Planner => "high",
+            Self::Codex => "ultra",
+            Self::General
+            | Self::CorrectnessSecurity
+            | Self::StandardsSimplification
+            | Self::TestsVerification
+            | Self::PerformanceSystems
+            | Self::InfraOps => "xhigh",
+            Self::Synthesizer => "medium",
+        }
+    }
+
+    /// Returns the prompt history phase for this step.
+    pub const fn prompt_phase(self) -> ReviewAuditPromptPhase {
+        match self {
+            Self::Planner => ReviewAuditPromptPhase::Planner,
+            Self::Synthesizer => ReviewAuditPromptPhase::Synthesizer,
+            Self::Codex
+            | Self::General
+            | Self::CorrectnessSecurity
+            | Self::StandardsSimplification
+            | Self::TestsVerification
+            | Self::PerformanceSystems
+            | Self::InfraOps => ReviewAuditPromptPhase::Pass1,
+        }
+    }
+
+    /// Returns true when this step may be manually retried after failure.
+    pub const fn is_retryable(self) -> bool {
+        !matches!(self, Self::Planner)
+    }
+
+    /// Returns the specialist lens when this step is a specialist reviewer.
+    pub const fn lens(self) -> Option<SpecialistLens> {
+        match self {
+            Self::CorrectnessSecurity => Some(SpecialistLens::CorrectnessSecurity),
+            Self::StandardsSimplification => Some(SpecialistLens::StandardsSimplification),
+            Self::TestsVerification => Some(SpecialistLens::TestsVerification),
+            Self::PerformanceSystems => Some(SpecialistLens::PerformanceSystems),
+            Self::InfraOps => Some(SpecialistLens::InfraOps),
+            Self::Planner | Self::Codex | Self::General | Self::Synthesizer => None,
+        }
+    }
+
+    /// Returns true when this step produces raw findings during Pass 1.
+    pub const fn is_finding_producer(self) -> bool {
+        matches!(
+            self.node_kind(),
+            ReviewAuditNodeKind::Reviewer | ReviewAuditNodeKind::Specialist
+        )
+    }
+}
+
 /// Configured reviewer scope persisted per audit for deterministic retries.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -369,39 +604,6 @@ pub struct ReviewAuditDetailResponse {
     pub workflow_url: String,
 }
 
-/// Seed row inserted or updated in `review_audit_runs`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct AuditRunSeed {
-    /// Graph node key.
-    pub node_key: String,
-    /// Reviewer queue slug.
-    pub reviewer: String,
-    /// Graph node role.
-    pub node_kind: ReviewAuditNodeKind,
-    /// Display label.
-    pub label: String,
-    /// Initial or updated node status.
-    pub status: ReviewAuditRunStatus,
-    /// Optional stage message update.
-    pub stage_message: String,
-    /// Optional CLI session ID update.
-    pub session_id: String,
-    /// Optional error message update.
-    pub error_message: String,
-    /// Assigned model identifier.
-    pub model: String,
-    /// Assigned reasoning effort.
-    pub reasoning_effort: String,
-    /// Planner focus instructions Markdown.
-    pub focus_md: String,
-    /// Assigned diff bundle IDs.
-    pub target_bundles: Vec<String>,
-    /// Assigned DB skill names.
-    pub assigned_skills: Vec<String>,
-    /// Reason when status is `skipped`.
-    pub skip_reason: String,
-}
-
 /// Best-effort in-memory progress update sent by workers to `POST .../progress`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunProgressUpdate {
@@ -414,6 +616,9 @@ pub struct RunProgressUpdate {
     /// Optional RustFS prompt archive key for this attempt.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub prompt_key: String,
+    /// 1-based Temporal activity attempt number.
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub attempt: i32,
 }
 
 /// Context item injected into a reviewer prompt snapshot.
@@ -482,7 +687,7 @@ pub struct StartAuditRequest {
     pub reviewers: Vec<String>,
 }
 
-/// Request payload for `POST /api/v1/audits/{audit_id}/runs/{node_key}/retry`.
+/// Request payload for `POST /api/v1/reviews/{id}/audits/{audit_id}/steps/{step}/retry`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RetryAuditNodeRequest {
     /// Optional reviewer slug override.
@@ -538,7 +743,7 @@ pub struct TriageFindingsRequest {
     pub decisions: Vec<TriageDecisionInput>,
 }
 
-/// Request payload for `PATCH /api/v1/findings/{finding_id}/decision`.
+/// Request payload for `PATCH /api/v1/reviews/{id}/audits/{audit_id}/findings/{finding_id}/decision`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SetFindingDecisionRequest {
     /// Human fix-queue decision.

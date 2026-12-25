@@ -1,120 +1,131 @@
-//! Plan validation and deterministic fallback planning for Review Graph execution.
+//! Plan validation and deterministic fallback planning using typed `SpecialistLens` steps.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use krakozhia_protocol::audit::{AuditPlan, AuditPlanSelected, AuditPlanSkipped};
+use krakozhia_protocol::audit::{AuditPlan, SpecialistLens};
+use krakozhia_protocol::temporal::{
+    AuditManifestGate, AuditManifestSkill, PlannedSpecialist, SkippedSpecialist,
+};
 
 use crate::bundles::clean_posix_path;
-use crate::gate::{AuditGateResult, AuditSkillCandidate};
-use crate::lenses::{
-    LENS_CORRECTNESS_SECURITY, LENS_INFRA_OPS, LENS_PERFORMANCE_SYSTEMS,
-    LENS_STANDARDS_SIMPLIFICATION, LENS_TESTS_VERIFICATION, MAX_ACTIVE_SPECIALIST_LENSES,
-    SPECIALIST_LENS_CATALOG, lookup_specialist_lens,
-};
+use crate::lenses::MAX_ACTIVE_SPECIALIST_LENSES;
 
 /// Maximum planner focus bullets kept per specialist lens.
 pub const MAX_FOCUS_BULLETS_PER_LENS: usize = 6;
 
-/// Sanitizes a planner output against the fixed lens catalog, models, bundles, and skills.
-pub fn validate_audit_plan(raw: &AuditPlan, gate: &AuditGateResult) -> Result<AuditPlan, String> {
+/// Validated typed specialist plan returned by `plan_review`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ValidatedPlan {
+    /// Concise plan summary.
+    pub summary: String,
+    /// True when deterministic rules replaced the planner output.
+    pub used_fallback: bool,
+    /// Selected specialist steps.
+    pub steps: Vec<PlannedSpecialist>,
+    /// Omitted specialist lenses with reasons.
+    pub skipped: Vec<SkippedSpecialist>,
+}
+
+/// Validates raw LLM planner output against fixed lenses, valid bundles, and eligible skills.
+pub fn validate_plan_to_steps(
+    raw: &AuditPlan,
+    gate: &AuditManifestGate,
+    candidate_skills: &[AuditManifestSkill],
+) -> Result<ValidatedPlan, String> {
     let valid_bundles: BTreeSet<&str> = gate.bundles.iter().map(|b| b.id.as_str()).collect();
-    let skill_lenses: BTreeMap<&str, &[String]> = gate
-        .candidate_skills
+    let skill_lenses: BTreeMap<&str, &[String]> = candidate_skills
         .iter()
         .map(|sk| (sk.name.as_str(), sk.lenses.as_slice()))
         .collect();
 
-    let mut skip_reasons: BTreeMap<&'static str, String> = BTreeMap::new();
+    let mut skip_reasons: BTreeMap<SpecialistLens, String> = BTreeMap::new();
     for entry in &raw.skipped {
         let key = non_empty_or(&entry.lens, &entry.node_key);
-        if let Some(spec) = lookup_specialist_lens(key) {
+        if let Some(lens) = SpecialistLens::parse_key(key) {
             let reason = entry.reason.trim();
             if !reason.is_empty() {
-                skip_reasons.insert(spec.lens, reason.to_string());
+                skip_reasons.insert(lens, reason.to_string());
             }
         }
     }
 
-    let mut selected_set: BTreeSet<&'static str> = BTreeSet::new();
-    let mut selected = Vec::with_capacity(raw.selected.len().min(MAX_ACTIVE_SPECIALIST_LENSES));
+    let mut selected_set: BTreeSet<SpecialistLens> = BTreeSet::new();
+    let mut steps = Vec::with_capacity(raw.selected.len().min(MAX_ACTIVE_SPECIALIST_LENSES));
 
     for item in &raw.selected {
         let key = non_empty_or(&item.lens, &item.node_key);
-        let Some(spec) = lookup_specialist_lens(key) else {
+        let Some(lens) = SpecialistLens::parse_key(key) else {
             continue;
         };
-        if selected_set.contains(spec.lens) {
+        if selected_set.contains(&lens) {
             continue;
         }
         if gate.docs_only
-            && (spec.lens == LENS_TESTS_VERIFICATION || spec.lens == LENS_PERFORMANCE_SYSTEMS)
+            && matches!(
+                lens,
+                SpecialistLens::TestsVerification | SpecialistLens::PerformanceSystems
+            )
         {
-            skip_reasons.insert(spec.lens, "skipped on docs/config-only diff".to_string());
+            skip_reasons.insert(lens, "skipped on docs/config-only diff".to_string());
             continue;
         }
-        if selected.len() >= MAX_ACTIVE_SPECIALIST_LENSES {
-            skip_reasons.insert(
-                spec.lens,
-                "capped at 4 active specialist lenses".to_string(),
-            );
+        if steps.len() >= MAX_ACTIVE_SPECIALIST_LENSES {
+            skip_reasons.insert(lens, "capped at 4 active specialist lenses".to_string());
             continue;
         }
 
-        selected_set.insert(spec.lens);
-        selected.push(AuditPlanSelected {
-            lens: spec.lens.to_string(),
-            node_key: spec.node_key.to_string(),
-            model: spec.default_model.to_string(),
-            reasoning_effort: spec.default_effort.to_string(),
+        selected_set.insert(lens);
+        steps.push(PlannedSpecialist {
+            lens,
             focus_bullets: clean_strings_limit(&item.focus_bullets, MAX_FOCUS_BULLETS_PER_LENS),
             target_bundles: filter_valid_bundles(&item.target_bundles, &valid_bundles),
             assigned_skills: filter_valid_lens_skills(
                 &item.assigned_skills,
-                spec.lens,
+                lens.as_str(),
                 &skill_lenses,
             ),
         });
     }
 
-    if selected.is_empty() {
+    if steps.is_empty() {
         return Err("audit plan selected zero valid specialist lenses".to_string());
     }
 
-    let skipped = SPECIALIST_LENS_CATALOG
-        .iter()
-        .filter(|spec| !selected_set.contains(spec.lens))
-        .map(|spec| AuditPlanSkipped {
-            lens: spec.lens.to_string(),
-            node_key: spec.node_key.to_string(),
+    let skipped = SpecialistLens::ALL
+        .into_iter()
+        .filter(|lens| !selected_set.contains(lens))
+        .map(|lens| SkippedSpecialist {
+            lens,
             reason: skip_reasons
-                .get(spec.lens)
-                .cloned()
+                .remove(&lens)
                 .unwrap_or_else(|| "not selected by planner".to_string()),
         })
         .collect();
 
-    Ok(AuditPlan {
-        tiny_diff: false,
-        planner_used_fallback: false,
+    Ok(ValidatedPlan {
         summary: raw.summary.trim().to_string(),
-        selected,
+        used_fallback: false,
+        steps,
         skipped,
     })
 }
 
-/// Derives a deterministic rule-based specialist plan from Stage 0 gate metadata.
-pub fn build_deterministic_fallback_plan(gate: &AuditGateResult, reason: &str) -> AuditPlan {
+/// Builds a deterministic rule-based specialist plan from Stage 0 gate metadata.
+pub fn build_deterministic_fallback_steps(
+    gate: &AuditManifestGate,
+    candidate_skills: &[AuditManifestSkill],
+    reason: &str,
+) -> ValidatedPlan {
     let trimmed_reason = reason.trim();
     if gate.tiny_diff {
-        return AuditPlan {
-            tiny_diff: true,
-            planner_used_fallback: false,
+        return ValidatedPlan {
             summary: if trimmed_reason.is_empty() {
                 "Tiny-diff fast path".to_string()
             } else {
                 trimmed_reason.to_string()
             },
-            selected: Vec::new(),
+            used_fallback: false,
+            steps: Vec::new(),
             skipped: Vec::new(),
         };
     }
@@ -131,48 +142,41 @@ pub fn build_deterministic_fallback_plan(gate: &AuditGateResult, reason: &str) -
 
     let mut want = Vec::with_capacity(MAX_ACTIVE_SPECIALIST_LENSES);
     if gate.docs_only {
-        want.push(LENS_STANDARDS_SIMPLIFICATION);
+        want.push(SpecialistLens::StandardsSimplification);
         if has_infra {
-            want.push(LENS_INFRA_OPS);
+            want.push(SpecialistLens::InfraOps);
         }
     } else {
-        want.push(LENS_CORRECTNESS_SECURITY);
-        want.push(LENS_STANDARDS_SIMPLIFICATION);
+        want.push(SpecialistLens::CorrectnessSecurity);
+        want.push(SpecialistLens::StandardsSimplification);
         if has_infra {
-            want.push(LENS_INFRA_OPS);
+            want.push(SpecialistLens::InfraOps);
         }
         if has_perf && want.len() < MAX_ACTIVE_SPECIALIST_LENSES {
-            want.push(LENS_PERFORMANCE_SYSTEMS);
+            want.push(SpecialistLens::PerformanceSystems);
         }
         if want.len() < MAX_ACTIVE_SPECIALIST_LENSES {
-            want.push(LENS_TESTS_VERIFICATION);
+            want.push(SpecialistLens::TestsVerification);
         }
     }
 
-    let want_set: BTreeSet<&str> = want.iter().copied().collect();
-    let mut selected = Vec::with_capacity(want.len());
-    for lens in want {
-        if let Some(spec) = lookup_specialist_lens(lens) {
-            selected.push(AuditPlanSelected {
-                lens: spec.lens.to_string(),
-                node_key: spec.node_key.to_string(),
-                model: spec.default_model.to_string(),
-                reasoning_effort: spec.default_effort.to_string(),
-                focus_bullets: Vec::new(),
-                target_bundles: bundles.clone(),
-                assigned_skills: default_skills_for_lens(&gate.candidate_skills, spec.lens),
-            });
-        }
-    }
+    let want_set: BTreeSet<SpecialistLens> = want.iter().copied().collect();
+    let steps = want
+        .into_iter()
+        .map(|lens| PlannedSpecialist {
+            lens,
+            focus_bullets: Vec::new(),
+            target_bundles: bundles.clone(),
+            assigned_skills: default_skills_for_lens(candidate_skills, lens.as_str()),
+        })
+        .collect();
 
-    let skipped = SPECIALIST_LENS_CATALOG
-        .iter()
-        .filter(|spec| !want_set.contains(spec.lens))
-        .map(|spec| AuditPlanSkipped {
-            lens: spec.lens.to_string(),
-            node_key: spec.node_key.to_string(),
-            reason: fallback_skip_reason(spec.lens, gate.docs_only, has_infra, has_perf)
-                .to_string(),
+    let skipped = SpecialistLens::ALL
+        .into_iter()
+        .filter(|lens| !want_set.contains(lens))
+        .map(|lens| SkippedSpecialist {
+            lens,
+            reason: fallback_skip_reason(lens, gate.docs_only, has_infra, has_perf).to_string(),
         })
         .collect();
 
@@ -182,11 +186,10 @@ pub fn build_deterministic_fallback_plan(gate: &AuditGateResult, reason: &str) -
         format!("Deterministic fallback plan: {trimmed_reason}")
     };
 
-    AuditPlan {
-        tiny_diff: false,
-        planner_used_fallback: true,
+    ValidatedPlan {
         summary,
-        selected,
+        used_fallback: true,
+        steps,
         skipped,
     }
 }
@@ -201,20 +204,20 @@ pub fn format_focus_md(bullets: &[String]) -> String {
 }
 
 fn fallback_skip_reason(
-    lens: &str,
+    lens: SpecialistLens,
     docs_only: bool,
     has_infra: bool,
     has_perf: bool,
 ) -> &'static str {
     match lens {
-        LENS_TESTS_VERIFICATION => {
+        SpecialistLens::TestsVerification => {
             if docs_only {
                 "skipped on docs/config-only diff"
             } else {
                 "capped at 4 active specialist lenses"
             }
         }
-        LENS_PERFORMANCE_SYSTEMS => {
+        SpecialistLens::PerformanceSystems => {
             if docs_only {
                 "skipped on docs/config-only diff"
             } else if !has_perf {
@@ -223,14 +226,14 @@ fn fallback_skip_reason(
                 "capped at 4 active specialist lenses"
             }
         }
-        LENS_INFRA_OPS => {
+        SpecialistLens::InfraOps => {
             if !has_infra {
                 "no infra, CI, or Dockerfile files changed"
             } else {
                 "capped at 4 active specialist lenses"
             }
         }
-        LENS_CORRECTNESS_SECURITY if docs_only => "docs/config-only diff",
+        SpecialistLens::CorrectnessSecurity if docs_only => "docs/config-only diff",
         _ => "not selected",
     }
 }
@@ -293,7 +296,7 @@ fn filter_valid_lens_skills(
     seen.into_iter().collect()
 }
 
-fn default_skills_for_lens(candidates: &[AuditSkillCandidate], lens: &str) -> Vec<String> {
+fn default_skills_for_lens(candidates: &[AuditManifestSkill], lens: &str) -> Vec<String> {
     let mut seen = BTreeSet::new();
     for candidate in candidates {
         if candidate.lenses.is_empty() || candidate.lenses.iter().any(|item| item == lens) {
@@ -338,18 +341,20 @@ fn is_perf_systems_path(raw: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use krakozhia_protocol::audit::AuditPlanSelected;
+
     use super::*;
 
     #[test]
     fn validate_plan_enforces_docs_only_and_fallback_selects_rust_perf() {
-        let docs_gate = AuditGateResult {
+        let docs_gate = AuditManifestGate {
             docs_only: true,
             ..Default::default()
         };
         let raw = AuditPlan {
             selected: vec![
                 AuditPlanSelected {
-                    lens: LENS_TESTS_VERIFICATION.to_string(),
+                    lens: "tests-verification".to_string(),
                     node_key: "agy:tests-verification".to_string(),
                     model: String::new(),
                     reasoning_effort: String::new(),
@@ -358,7 +363,7 @@ mod tests {
                     assigned_skills: vec![],
                 },
                 AuditPlanSelected {
-                    lens: LENS_STANDARDS_SIMPLIFICATION.to_string(),
+                    lens: "standards-simplification".to_string(),
                     node_key: "agy:standards-simplification".to_string(),
                     model: String::new(),
                     reasoning_effort: String::new(),
@@ -369,23 +374,23 @@ mod tests {
             ],
             ..Default::default()
         };
-        let clean = validate_audit_plan(&raw, &docs_gate).unwrap();
-        assert_eq!(clean.selected.len(), 1);
-        assert_eq!(clean.selected[0].lens, LENS_STANDARDS_SIMPLIFICATION);
-        assert!(clean.selected[0].target_bundles.is_empty());
+        let clean = validate_plan_to_steps(&raw, &docs_gate, &[]).unwrap();
+        assert_eq!(clean.steps.len(), 1);
+        assert_eq!(clean.steps[0].lens, SpecialistLens::StandardsSimplification);
+        assert!(clean.steps[0].target_bundles.is_empty());
 
-        let rust_gate = AuditGateResult {
+        let rust_gate = AuditManifestGate {
             touched_paths: vec!["crates/store/src/lib.rs".to_string()],
             languages: vec!["rust".to_string()],
             ..Default::default()
         };
-        let fallback = build_deterministic_fallback_plan(&rust_gate, "planner timeout");
-        assert!(fallback.planner_used_fallback);
+        let fallback = build_deterministic_fallback_steps(&rust_gate, &[], "planner timeout");
+        assert!(fallback.used_fallback);
         assert!(
             fallback
-                .selected
+                .steps
                 .iter()
-                .any(|s| s.lens == LENS_PERFORMANCE_SYSTEMS)
+                .any(|s| s.lens == SpecialistLens::PerformanceSystems)
         );
     }
 }

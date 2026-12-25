@@ -14,6 +14,29 @@ pub const MAX_REVIEW_FILE_BYTES: usize = 256 * 1024;
 /// Maximum HTTP request and artifact body size in bytes (64 MiB).
 pub const MAX_HTTP_BODY_BYTES: usize = 64 * 1024 * 1024;
 
+/// Normalizes an `owner/repo` string (stripping trailing `.git`), returning empty on invalid input.
+pub fn normalize_repo_full_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let clean = trimmed.strip_suffix(".git").unwrap_or(trimmed);
+    let Some((owner, repo)) = clean.split_once('/') else {
+        return String::new();
+    };
+    if is_safe_repo_segment(owner) && is_safe_repo_segment(repo) {
+        format!("{owner}/{repo}")
+    } else {
+        String::new()
+    }
+}
+
+fn is_safe_repo_segment(seg: &str) -> bool {
+    !seg.is_empty()
+        && seg != "."
+        && seg != ".."
+        && seg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
 /// Health endpoint response payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HealthResponse {

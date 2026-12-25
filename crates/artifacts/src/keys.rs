@@ -33,33 +33,35 @@ impl ArtifactKey {
         Ok(Self(format!("skills/{skill}/{hash}.tar.zst")))
     }
 
-    /// Builds `audits/{audit_id}/gate.json`.
-    pub fn audit_gate(audit_id: &str) -> Result<Self, ArtifactError> {
-        let audit = validate_token("audit_id", audit_id)?;
-        Ok(Self(format!("audits/{audit}/gate.json")))
-    }
-
     /// Builds `audits/{audit_id}/manifest.json`.
     pub fn audit_manifest(audit_id: &str) -> Result<Self, ArtifactError> {
         let audit = validate_token("audit_id", audit_id)?;
         Ok(Self(format!("audits/{audit}/manifest.json")))
     }
 
-    /// Builds `audits/{audit_id}/raw_findings.json`.
-    pub fn audit_raw_findings(audit_id: &str) -> Result<Self, ArtifactError> {
+    /// Builds `audits/{audit_id}/synthesis/{token}.json`.
+    pub fn audit_synthesis(audit_id: &str, token: &str) -> Result<Self, ArtifactError> {
         let audit = validate_token("audit_id", audit_id)?;
-        Ok(Self(format!("audits/{audit}/raw_findings.json")))
+        let tok = validate_token("token", token)?;
+        Ok(Self(format!("audits/{audit}/synthesis/{tok}.json")))
     }
 
-    /// Builds `audits/{audit_id}/runs/{node_slug}/attempt-{attempt}-{token}.json`.
-    pub fn node_output(
+    /// Builds `audits/{audit_id}/existing-findings-{token}.json` for single-step retries.
+    pub fn audit_existing_findings(audit_id: &str, token: &str) -> Result<Self, ArtifactError> {
+        let audit = validate_token("audit_id", audit_id)?;
+        let tok = validate_token("token", token)?;
+        Ok(Self(format!("audits/{audit}/existing-findings-{tok}.json")))
+    }
+
+    /// Builds `audits/{audit_id}/steps/{step_slug}/attempt-{attempt}-{token}.json`.
+    pub fn step_output(
         audit_id: &str,
-        node_key: &str,
+        step_slug: &str,
         attempt: u32,
         token: &str,
     ) -> Result<Self, ArtifactError> {
         let audit = validate_token("audit_id", audit_id)?;
-        let node = sanitize_node_key(node_key)?;
+        let step = sanitize_step_slug(step_slug)?;
         let tok = validate_token("attempt token", token)?;
         if attempt == 0 {
             return Err(ArtifactError::InvalidKey(
@@ -67,19 +69,19 @@ impl ArtifactKey {
             ));
         }
         Ok(Self(format!(
-            "audits/{audit}/runs/{node}/attempt-{attempt}-{tok}.json"
+            "audits/{audit}/steps/{step}/attempt-{attempt}-{tok}.json"
         )))
     }
 
-    /// Builds `audits/{audit_id}/prompts/{node_slug}/attempt-{attempt}-{token}.json.zst`.
+    /// Builds `audits/{audit_id}/prompts/{step_slug}/attempt-{attempt}-{token}.json.zst`.
     pub fn prompt_archive(
         audit_id: &str,
-        node_key: &str,
+        step_slug: &str,
         attempt: u32,
         token: &str,
     ) -> Result<Self, ArtifactError> {
         let audit = validate_token("audit_id", audit_id)?;
-        let node = sanitize_node_key(node_key)?;
+        let step = sanitize_step_slug(step_slug)?;
         let tok = validate_token("attempt token", token)?;
         if attempt == 0 {
             return Err(ArtifactError::InvalidKey(
@@ -87,7 +89,7 @@ impl ArtifactKey {
             ));
         }
         Ok(Self(format!(
-            "audits/{audit}/prompts/{node}/attempt-{attempt}-{tok}.json.zst"
+            "audits/{audit}/prompts/{step}/attempt-{attempt}-{tok}.json.zst"
         )))
     }
 
@@ -162,9 +164,9 @@ fn validate_token(label: &str, raw: &str) -> Result<String, ArtifactError> {
     Ok(trimmed.to_string())
 }
 
-fn sanitize_node_key(raw: &str) -> Result<String, ArtifactError> {
+fn sanitize_step_slug(raw: &str) -> Result<String, ArtifactError> {
     let replaced = raw.trim().replace(':', "-");
-    validate_token("node_key", &replaced)
+    validate_token("step", &replaced)
 }
 
 fn validate_sha256_hex(raw: &str) -> Result<String, ArtifactError> {
@@ -195,10 +197,10 @@ mod tests {
             format!("skills/rust-rules/{hash}.tar.zst")
         );
         assert_eq!(
-            ArtifactKey::node_output("aud-1", "agy:correctness-security", 2, "tok9")
+            ArtifactKey::step_output("aud-1", "agy:correctness-security", 2, "tok9")
                 .unwrap()
                 .as_str(),
-            "audits/aud-1/runs/agy-correctness-security/attempt-2-tok9.json"
+            "audits/aud-1/steps/agy-correctness-security/attempt-2-tok9.json"
         );
         assert_eq!(
             ArtifactKey::prompt_archive("aud-1", "codex:full", 1, "abc123")
@@ -206,10 +208,22 @@ mod tests {
                 .as_str(),
             "audits/aud-1/prompts/codex-full/attempt-1-abc123.json.zst"
         );
+        assert_eq!(
+            ArtifactKey::audit_synthesis("aud-1", "tok")
+                .unwrap()
+                .as_str(),
+            "audits/aud-1/synthesis/tok.json"
+        );
+        assert_eq!(
+            ArtifactKey::audit_existing_findings("aud-1", "tok")
+                .unwrap()
+                .as_str(),
+            "audits/aud-1/existing-findings-tok.json"
+        );
         assert!(ArtifactKey::parse("../secret").is_err());
         assert!(ArtifactKey::parse("/abs/key").is_err());
         assert!(ArtifactKey::parse("audits/a//b").is_err());
         assert!(ArtifactKey::skill_bundle("rust", "short").is_err());
-        assert!(ArtifactKey::node_output("aud-1", "codex:full", 0, "tok").is_err());
+        assert!(ArtifactKey::step_output("aud-1", "codex:full", 0, "tok").is_err());
     }
 }

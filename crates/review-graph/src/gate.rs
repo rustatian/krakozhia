@@ -2,13 +2,12 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use krakozhia_protocol::audit::AuditPlanBundle;
 use krakozhia_protocol::lang::{infer_review_language, normalize_language};
 use krakozhia_protocol::review::{FileChangeType, ReviewFile};
-use krakozhia_protocol::skill::{ReviewSkillSummary, is_review_lockfile};
-use serde::{Deserialize, Serialize};
+use krakozhia_protocol::skill::is_review_lockfile;
+use krakozhia_protocol::temporal::AuditManifestGate;
 
-use crate::bundles::{build_review_file_bundles, bundle_id, clean_posix_path};
+use crate::bundles::{ReviewBundles, build_review_file_bundles, clean_posix_path};
 
 /// Maximum non-documentation changed files eligible for the tiny-diff fast path.
 pub const TINY_DIFF_MAX_NON_DOC_FILES: usize = 2;
@@ -16,25 +15,6 @@ pub const TINY_DIFF_MAX_NON_DOC_FILES: usize = 2;
 pub const TINY_DIFF_MAX_CHANGED_LINES: usize = 60;
 /// Edit-distance search cap for Myers O(ND) diff line counting.
 pub const MAX_MYERS_EDIT_DISTANCE: usize = 256;
-
-/// Compact metadata for one eligible database-backed review skill.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AuditSkillCandidate {
-    /// Skill slug name.
-    pub name: String,
-    /// Short skill description.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub description: String,
-    /// Normalized language filters.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub languages: Vec<String>,
-    /// Normalized path glob filters.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub path_patterns: Vec<String>,
-    /// Allowed specialist lens slugs.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub lenses: Vec<String>,
-}
 
 /// Deterministic Stage 0 diff classification result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,65 +25,38 @@ pub struct DiffClassification {
     pub tiny_diff: bool,
 }
 
-/// Stage 0 deterministic gate output stored in RustFS and passed to planning.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AuditGateResult {
-    /// Count of non-documentation changed files.
-    #[serde(default)]
-    pub non_doc_files: i32,
-    /// Total changed lines measured by Stage 0.
-    #[serde(default)]
-    pub changed_lines: i32,
-    /// True when changed files exist and all are docs or config files.
-    #[serde(default)]
-    pub docs_only: bool,
-    /// True when Stage 0 selected the tiny-diff fast path.
-    #[serde(default)]
-    pub tiny_diff: bool,
-    /// Deterministic file review bundles.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub bundles: Vec<AuditPlanBundle>,
-    /// Eligible database-backed review skills.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub candidate_skills: Vec<AuditSkillCandidate>,
-    /// Sorted unique touched repository-relative file paths.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub touched_paths: Vec<String>,
-    /// Sorted unique normalized languages.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub languages: Vec<String>,
-    /// True when the audited revision carries a non-empty `impact_md` report.
-    #[serde(default)]
-    pub impact_md_present: bool,
-}
-
 /// Evaluates Stage 0 bundles, line churn, touched paths, and languages.
 pub fn evaluate_gate(
     current_files: &[ReviewFile],
     base_files: Option<&[ReviewFile]>,
-    candidate_skills: &[ReviewSkillSummary],
-    impact_md_present: bool,
-) -> AuditGateResult {
+) -> AuditManifestGate {
+    let bundled = build_review_file_bundles(current_files);
+    evaluate_gate_with_bundles(&bundled, base_files)
+}
+
+/// Evaluates Stage 0 counts, bundles, touched paths, and languages from prebuilt bundles.
+pub fn evaluate_gate_with_bundles(
+    bundled: &ReviewBundles,
+    base_files: Option<&[ReviewFile]>,
+) -> AuditManifestGate {
     let base_map: Option<HashMap<String, &ReviewFile>> = base_files.map(|files| {
         files
             .iter()
             .map(|file| (clean_posix_path(&file.path), file))
             .collect()
     });
-    let bundled = build_review_file_bundles(current_files);
+    let file_count: usize = bundled.bundles.iter().map(|b| b.files.len()).sum();
     let mut gate_bundles = Vec::with_capacity(bundled.bundles.len());
-    let mut seen_current = HashSet::with_capacity(current_files.len());
+    let mut seen_current = HashSet::with_capacity(file_count);
     let mut touched_paths_set = BTreeSet::new();
     let mut delta_files = Vec::new();
     let mut non_doc_files = 0usize;
     let mut changed_lines = 0usize;
 
     for bundle in &bundled.bundles {
-        let mut file_paths = Vec::with_capacity(bundle.files.len());
         for file in &bundle.files {
             let clean = clean_posix_path(&file.path);
             seen_current.insert(clean.clone());
-            file_paths.push(file.path.clone());
             if is_skipped_for_gate(file, &clean) {
                 continue;
             }
@@ -130,13 +83,7 @@ pub fn evaluate_gate(
             }
             changed_lines += file_line_churn(file);
         }
-        gate_bundles.push(AuditPlanBundle {
-            id: bundle_id(bundle.index),
-            name: bundle.name.clone(),
-            files: file_paths,
-            added_lines: bundle.added_lines,
-            deleted_lines: bundle.deleted_lines,
-        });
+        gate_bundles.push(bundle.to_summary());
     }
 
     if let Some(base) = &base_map {
@@ -157,30 +104,23 @@ pub fn evaluate_gate(
     let lang_files: Vec<&ReviewFile> = if base_map.is_some() {
         delta_files
     } else {
-        current_files.iter().collect()
+        bundled
+            .bundles
+            .iter()
+            .flat_map(|b| b.files.iter())
+            .collect()
     };
     let languages = collect_languages(&lang_files);
     let class = classify_diff(non_doc_files, changed_lines, touched_paths.len());
 
-    AuditGateResult {
+    AuditManifestGate {
         non_doc_files: i32::try_from(non_doc_files).unwrap_or(i32::MAX),
         changed_lines: i32::try_from(changed_lines).unwrap_or(i32::MAX),
         docs_only: class.docs_only,
         tiny_diff: class.tiny_diff,
         bundles: gate_bundles,
-        candidate_skills: candidate_skills
-            .iter()
-            .map(|sk| AuditSkillCandidate {
-                name: sk.name.clone(),
-                description: sk.description.clone(),
-                languages: sk.languages.clone(),
-                path_patterns: sk.path_patterns.clone(),
-                lenses: sk.lenses.clone(),
-            })
-            .collect(),
         touched_paths,
         languages,
-        impact_md_present,
     }
 }
 
@@ -368,11 +308,10 @@ mod tests {
             deleted_lines: 50,
             ..ReviewFile::default()
         }];
-        let gate = evaluate_gate(&current, Some(&base), &[], true);
+        let gate = evaluate_gate(&current, Some(&base));
         assert_eq!(gate.changed_lines, 2);
         assert_eq!(gate.non_doc_files, 1);
         assert!(gate.tiny_diff);
-        assert!(gate.impact_md_present);
         assert_eq!(gate.languages, vec!["rust".to_string()]);
     }
 }

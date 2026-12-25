@@ -1,16 +1,16 @@
-//! Single canonical prompt builders for reviewer, specialist, planner, and synthesizer nodes.
+//! Single canonical prompt builders for reviewer, specialist, planner, and synthesizer steps.
 
 use std::fmt::Write as _;
 use std::path::Path;
 
-use krakozhia_protocol::audit::{AuditPlanBundle, ReviewAuditDetailResponse};
+use krakozhia_protocol::audit::{ReviewAuditDetailResponse, SpecialistLens};
 use krakozhia_protocol::finding::{ReviewFinding, ReviewFindingTriageStatus};
-use krakozhia_protocol::temporal::AuditManifestSkill;
+use krakozhia_protocol::temporal::{AuditManifestGate, AuditManifestSkill};
 
 use crate::bundles::MAX_FILES_PER_BUNDLE;
 use crate::lenses::{
     AUDIT_REVIEW_RULES, MAX_ACTIVE_SPECIALIST_LENSES, PLANNER_RULES, SPECIALIST_LENS_CATALOG,
-    SPECIALIST_REVIEW_RULES, SYNTHESIZER_RULES, lookup_specialist_lens,
+    SPECIALIST_REVIEW_RULES, SYNTHESIZER_RULES, spec_for_lens,
 };
 
 /// Shared metadata rendered into reviewer, specialist, planner, and synthesizer prompts.
@@ -36,10 +36,14 @@ pub struct AuditPromptInput {
     pub base_revision: i32,
     /// Materialized read-only snapshot directory path.
     pub snapshot_dir: String,
+    /// Fresh `review.json` materialized inside the job directory.
+    pub review_json_path: String,
     /// Optional base revision snapshot directory path.
     pub base_snapshot_dir: String,
     /// Optional bundle count label.
     pub bundle_count_label: String,
+    /// Optional `BUNDLES.md` path.
+    pub bundles_md_path: String,
     /// Optional `DESIGN_DOC.md` path.
     pub design_doc_path: String,
     /// Optional `IMPACT.md` path.
@@ -84,37 +88,42 @@ pub fn build_audit_prompt(input: &AuditPromptInput) -> String {
 /// Renders a focused specialist lens audit prompt.
 pub fn build_specialist_audit_prompt(
     input: &AuditPromptInput,
-    lens: &str,
+    lens: SpecialistLens,
     focus_md: &str,
     target_bundles: &[String],
     assigned_skills: &[String],
 ) -> String {
-    let spec = lookup_specialist_lens(lens);
-    let label = spec.map_or(lens, |item| item.label);
+    let spec = spec_for_lens(lens);
+    let label = lens.to_step().label();
     let has_impact = !input.impact_md_path.trim().is_empty();
     let mut out = String::new();
     if input.base_revision > 0 {
         let _ = writeln!(
             out,
-            "Perform a focused read-only delta code review using specialist lens {lens:?} ({label}) on krakozhia review {:?} ({}), Revision {} to Revision {}.\n",
-            input.review_id, input.title, input.base_revision, input.revision
+            "Perform a focused read-only delta code review using specialist lens {:?} ({label}) on krakozhia review {:?} ({}), Revision {} to Revision {}.\n",
+            lens.as_str(),
+            input.review_id,
+            input.title,
+            input.base_revision,
+            input.revision
         );
     } else {
         let _ = writeln!(
             out,
-            "Perform a focused read-only code review using specialist lens {lens:?} ({label}) on krakozhia review {:?} ({}), Revision {}.\n",
-            input.review_id, input.title, input.revision
+            "Perform a focused read-only code review using specialist lens {:?} ({label}) on krakozhia review {:?} ({}), Revision {}.\n",
+            lens.as_str(),
+            input.review_id,
+            input.title,
+            input.revision
         );
     }
     write_audit_metadata(&mut out, input, &[]);
-    if let Some(spec) = spec {
-        let rules = if has_impact {
-            spec.focus_rules_with_impact_md
-        } else {
-            spec.focus_rules_default
-        };
-        let _ = write!(out, "\n## Specialist Lens Scope ({label})\n\n{rules}\n");
-    }
+    let rules = if has_impact {
+        spec.focus_rules_with_impact_md
+    } else {
+        spec.focus_rules_default
+    };
+    let _ = write!(out, "\n## Specialist Lens Scope ({label})\n\n{rules}\n");
     if has_impact {
         out.push_str(
             "\nInspect IMPACT.md entries relevant to this lens before emitting final findings.\n",
@@ -138,11 +147,8 @@ pub fn build_specialist_audit_prompt(
 /// Renders the Stage 1 Planner prompt.
 pub fn build_planner_prompt(
     input: &AuditPromptInput,
-    bundles: &[AuditPlanBundle],
+    gate: &AuditManifestGate,
     candidate_skills: &[AuditManifestSkill],
-    docs_only: bool,
-    non_doc_files: i32,
-    changed_lines: i32,
 ) -> String {
     let has_impact = !input.impact_md_path.trim().is_empty();
     let mut out = String::new();
@@ -154,11 +160,12 @@ pub fn build_planner_prompt(
     write_audit_metadata(&mut out, input, &[]);
     let _ = writeln!(
         out,
-        "\n## Stage 0 Gate Summary\n\n- Non-doc changed files: {non_doc_files}\n- Changed lines: {changed_lines}\n- Docs/config-only: {docs_only}\n- Max active lenses: {MAX_ACTIVE_SPECIALIST_LENSES}"
+        "\n## Stage 0 Gate Summary\n\n- Non-doc changed files: {}\n- Changed lines: {}\n- Docs/config-only: {}\n- Max active lenses: {MAX_ACTIVE_SPECIALIST_LENSES}",
+        gate.non_doc_files, gate.changed_lines, gate.docs_only
     );
-    if !bundles.is_empty() {
+    if !gate.bundles.is_empty() {
         out.push_str("\n## Deterministic Bundles\n\n");
-        for bundle in bundles {
+        for bundle in &gate.bundles {
             let _ = writeln!(
                 out,
                 "- {} ({}): {} file(s), +{} -{} ({})",
@@ -181,7 +188,9 @@ pub fn build_planner_prompt(
         let _ = writeln!(
             out,
             "- `{}` ({}): {rules} Trigger: {}",
-            spec.lens, spec.label, spec.default_trigger
+            spec.lens.as_str(),
+            spec.lens.to_step().label(),
+            spec.default_trigger
         );
     }
     if !candidate_skills.is_empty() {
@@ -289,12 +298,19 @@ fn write_audit_metadata(out: &mut String, input: &AuditPromptInput, extra: &[Str
         "- Materialized snapshot (read-only): {}",
         input.snapshot_dir
     );
+    if !input.review_json_path.is_empty() {
+        let _ = writeln!(out, "- Review metadata JSON: {}", input.review_json_path);
+    }
     if !input.bundle_count_label.is_empty() {
+        let bundles_path = if input.bundles_md_path.is_empty() {
+            format!("{}/BUNDLES.md", input.snapshot_dir.trim_end_matches('/'))
+        } else {
+            input.bundles_md_path.clone()
+        };
         let _ = writeln!(
             out,
-            "- File review bundles ({} bundle(s), max {MAX_FILES_PER_BUNDLE} files each): {}/BUNDLES.md",
-            input.bundle_count_label,
-            input.snapshot_dir.trim_end_matches('/')
+            "- File review bundles ({} bundle(s), max {MAX_FILES_PER_BUNDLE} files each): {bundles_path}",
+            input.bundle_count_label
         );
     }
     if !input.design_doc_path.is_empty() {
@@ -390,7 +406,7 @@ mod tests {
             base_revision: 1,
             snapshot_dir: "/work/snap".to_string(),
             impact_md_path: "/work/snap/IMPACT.md".to_string(),
-            krakozhia_skill_path: "/work/snap/KRAKOZHIA_SKILL.md".to_string(),
+            krakozhia_skill_path: "/work/job/KRAKOZHIA_SKILL.md".to_string(),
             host_skills_path: "/work/HOST_SKILLS.md".to_string(),
             host_skill_count_label: "2".to_string(),
             ..Default::default()
@@ -400,7 +416,7 @@ mod tests {
         assert!(audit.contains("IMPACT.md"));
         let specialist = build_specialist_audit_prompt(
             &input,
-            "correctness-security",
+            SpecialistLens::CorrectnessSecurity,
             "- Check locks",
             &["B1".to_string()],
             &["rust-rules".to_string()],

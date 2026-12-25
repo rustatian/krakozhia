@@ -1,17 +1,16 @@
-//! Safe `tar.zst` packing and extraction for review skills and revision snapshots.
+//! Safe `tar.zst` packing and extraction for review skills and immutable revision snapshots.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
 
 use bytes::Bytes;
-use krakozhia_protocol::review::{FileChangeType, Review, ReviewDetail, ReviewRevision};
+use krakozhia_protocol::review::{FileChangeType, ReviewFile, ReviewFileInput, ReviewFileMeta};
 use krakozhia_protocol::skill::{
     MAX_SKILL_FILE_BYTES, MAX_SKILL_FILES, MAX_SKILL_TOTAL_BYTES, ReviewSkillFileDigest,
     ReviewSkillFilePayload, SKILL_MAIN_FILE, compute_skill_content_hash,
 };
-use serde::Serialize;
 use sha2::{Digest, Sha256};
 use tar::{Archive, Builder, EntryType, Header};
 
@@ -26,7 +25,8 @@ const MAX_SNAPSHOT_METADATA_BYTES: usize = 16 * 1024 * 1024;
 const MAX_SNAPSHOT_TOTAL_BYTES: usize = 64 * 1024 * 1024;
 const MAX_SNAPSHOT_ENTRIES: usize = 20_000;
 const SKILL_OVERLAY_HEADING: &str = "\n\n## Krakozhia Review Overlay\n\n";
-const TAR_STREAM_SLACK_BYTES: u64 = 16 * 1024 * 1024;
+const TAR_BYTES_PER_ENTRY_SLACK: u64 = 2048;
+const TAR_TRAILER_SLACK_BYTES: u64 = 64 * 1024;
 
 /// Size and entry limits enforced when packing or extracting `tar.zst` archives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,14 +55,31 @@ impl ArchiveLimits {
     };
 }
 
+/// Validated, single-pass packed skill bundle with digests and raw `SKILL.md` bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackedSkillBundle {
+    /// Deterministic `.tar.zst` archive bytes.
+    pub tarball: Bytes,
+    /// Sorted normalized file digests computed in the single pass.
+    pub digests: Vec<ReviewSkillFileDigest>,
+    /// Raw bytes of `SKILL.md` for frontmatter validation.
+    pub skill_md_bytes: Vec<u8>,
+    /// Entry count inside the bundle.
+    pub file_count: i32,
+    /// Total uncompressed bytes across all files in the bundle.
+    pub total_bytes: i64,
+}
+
 struct SkillEntryRef<'a> {
     rel_path: String,
     executable: bool,
     content: &'a [u8],
 }
 
-/// Packs validated raw skill files into a deterministic `.tar.zst` archive.
-pub fn pack_skill_tar_zst(files: &[ReviewSkillFilePayload]) -> Result<Bytes, ArtifactError> {
+/// Validates, hashes once, and packs raw skill files into a deterministic `.tar.zst` archive.
+pub fn pack_skill_bundle_tar_zst(
+    files: &[ReviewSkillFilePayload],
+) -> Result<PackedSkillBundle, ArtifactError> {
     if files.is_empty() {
         return Err(ArtifactError::InvalidPath(
             "skill bundle must contain at least one file".to_string(),
@@ -76,9 +93,10 @@ pub fn pack_skill_tar_zst(files: &[ReviewSkillFilePayload]) -> Result<Bytes, Art
     }
 
     let mut normalized = Vec::with_capacity(files.len());
+    let mut digests = Vec::with_capacity(files.len());
     let mut seen = BTreeSet::new();
     let mut total_bytes = 0usize;
-    let mut has_main = false;
+    let mut skill_md_bytes: Option<&[u8]> = None;
 
     for file in files {
         let rel_path = validate_relative_path(&file.rel_path)?;
@@ -100,29 +118,33 @@ pub fn pack_skill_tar_zst(files: &[ReviewSkillFilePayload]) -> Result<Bytes, Art
                 ArchiveLimits::SKILL.max_total_bytes
             )));
         }
-        if !file.sha256.trim().is_empty() {
-            let got = hex::encode(Sha256::digest(&file.content));
-            if got != file.sha256.trim().to_ascii_lowercase() {
-                return Err(ArtifactError::Integrity(format!(
-                    "skill file {rel_path:?} sha256 mismatch"
-                )));
-            }
+        let sha256 = hex::encode(Sha256::digest(&file.content));
+        if !file.sha256.trim().is_empty() && sha256 != file.sha256.trim().to_ascii_lowercase() {
+            return Err(ArtifactError::Integrity(format!(
+                "skill file {rel_path:?} sha256 mismatch"
+            )));
         }
         if rel_path == SKILL_MAIN_FILE {
-            has_main = true;
+            skill_md_bytes = Some(file.content.as_slice());
         }
+        digests.push(ReviewSkillFileDigest {
+            rel_path: rel_path.clone(),
+            executable: file.executable,
+            sha256,
+        });
         normalized.push(SkillEntryRef {
             rel_path,
             executable: file.executable,
             content: file.content.as_slice(),
         });
     }
-    if !has_main {
+    let Some(main_bytes) = skill_md_bytes else {
         return Err(ArtifactError::InvalidPath(
             "skill bundle is missing SKILL.md".to_string(),
         ));
-    }
+    };
     normalized.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+    digests.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
 
     let encoder = zstd::stream::Encoder::new(Vec::new(), ZSTD_LEVEL)?;
     let mut builder = Builder::new(encoder);
@@ -131,14 +153,32 @@ pub fn pack_skill_tar_zst(files: &[ReviewSkillFilePayload]) -> Result<Bytes, Art
         append_tar_bytes(&mut builder, &entry.rel_path, entry.content, mode)?;
     }
     let encoder = builder.into_inner()?;
-    Ok(Bytes::from(encoder.finish()?))
+    Ok(PackedSkillBundle {
+        tarball: Bytes::from(encoder.finish()?),
+        file_count: i32::try_from(digests.len()).unwrap_or(i32::MAX),
+        total_bytes: i64::try_from(total_bytes).unwrap_or(i64::MAX),
+        digests,
+        skill_md_bytes: main_bytes.to_vec(),
+    })
+}
+
+/// Async wrapper for `pack_skill_bundle_tar_zst` running on Tokio's blocking pool.
+pub async fn pack_skill_bundle_tar_zst_async(
+    files: Vec<ReviewSkillFilePayload>,
+) -> Result<PackedSkillBundle, ArtifactError> {
+    tokio::task::spawn_blocking(move || pack_skill_bundle_tar_zst(&files)).await?
+}
+
+/// Packs validated raw skill files into a deterministic `.tar.zst` archive.
+pub fn pack_skill_tar_zst(files: &[ReviewSkillFilePayload]) -> Result<Bytes, ArtifactError> {
+    Ok(pack_skill_bundle_tar_zst(files)?.tarball)
 }
 
 /// Async wrapper for `pack_skill_tar_zst` running on Tokio's blocking pool.
 pub async fn pack_skill_tar_zst_async(
     files: Vec<ReviewSkillFilePayload>,
 ) -> Result<Bytes, ArtifactError> {
-    tokio::task::spawn_blocking(move || pack_skill_tar_zst(&files)).await?
+    Ok(pack_skill_bundle_tar_zst_async(files).await?.tarball)
 }
 
 /// Unpacks a skill `.tar.zst` archive into raw payloads while preserving raw SHA-256 digests.
@@ -224,27 +264,6 @@ pub async fn extract_skill_tar_zst_async(
     .await?
 }
 
-#[derive(Serialize)]
-struct ReviewFileSummaryJson {
-    path: String,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    old_path: String,
-    change_type: FileChangeType,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    language: String,
-    added_lines: i32,
-    deleted_lines: i32,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    omitted_reason: String,
-}
-
-#[derive(Serialize)]
-struct ReviewMetaJson<'a> {
-    review: &'a Review,
-    revision: &'a ReviewRevision,
-    files: Vec<ReviewFileSummaryJson>,
-}
-
 struct SnapshotPackState {
     entries: usize,
     total_bytes: usize,
@@ -283,10 +302,11 @@ impl SnapshotPackState {
     }
 }
 
-/// Packs a review revision snapshot into a deterministic `.tar.zst` archive.
-pub fn pack_review_snapshot_tar_zst(
-    detail: &ReviewDetail,
-    design_doc_md: &str,
+/// Packs immutable revision file payloads, `manifest.md`, `BUNDLES.md`, and `IMPACT.md`.
+///
+/// Mutable review notes and `DESIGN_DOC.md` stay inside `AuditManifest` so revision tarballs stay immutable.
+pub fn pack_revision_files_tar_zst(
+    files: &[ReviewFileInput],
     bundles_md: &str,
     impact_md: &str,
 ) -> Result<Bytes, ArtifactError> {
@@ -297,34 +317,12 @@ pub fn pack_review_snapshot_tar_zst(
         total_bytes: 0,
     };
 
-    let mut file_summaries = Vec::with_capacity(detail.files.len());
-    let mut manifest = String::new();
-    let _ = write!(
-        manifest,
-        "# Review: {} ({})\n\n- Project: `{}`\n- Branch: `{}` -> `{}`\n- Revision: {}\n- Status: `{}`\n\n## Files\n\n",
-        detail.review.title,
-        detail.review.id,
-        detail.review.project,
-        detail.review.branch,
-        detail.review.base_ref,
-        detail.revision.revision,
-        detail.review.status.as_str(),
-    );
-
-    let mut sorted_files: Vec<_> = detail.files.iter().collect();
+    let mut manifest = String::from("# Revision Files\n\n");
+    let mut sorted_files: Vec<_> = files.iter().collect();
     sorted_files.sort_by(|a, b| a.path.cmp(&b.path));
 
     for file in sorted_files {
         let clean_path = validate_relative_path(&file.path)?;
-        file_summaries.push(ReviewFileSummaryJson {
-            path: clean_path.clone(),
-            old_path: file.old_path.clone(),
-            change_type: file.change_type,
-            language: file.language.clone(),
-            added_lines: file.added_lines,
-            deleted_lines: file.deleted_lines,
-            omitted_reason: file.omitted_reason.clone(),
-        });
         let _ = writeln!(
             manifest,
             "- `{clean_path}` ({}, +{} -{})",
@@ -332,7 +330,6 @@ pub fn pack_review_snapshot_tar_zst(
             file.added_lines,
             file.deleted_lines,
         );
-
         if file.change_type != FileChangeType::Deleted
             && !file.after_content.is_empty()
             && file.after_content.len() <= MAX_SNAPSHOT_SOURCE_BYTES
@@ -363,19 +360,8 @@ pub fn pack_review_snapshot_tar_zst(
         }
     }
 
-    let meta_bytes = serde_json::to_vec(&ReviewMetaJson {
-        review: &detail.review,
-        revision: &detail.revision,
-        files: file_summaries,
-    })?;
-    state.append(&mut builder, "review.json", &meta_bytes, 0o400)?;
     state.append(&mut builder, "manifest.md", manifest.as_bytes(), 0o400)?;
-
-    for (name, content) in [
-        ("DESIGN_DOC.md", design_doc_md),
-        ("BUNDLES.md", bundles_md),
-        ("IMPACT.md", impact_md),
-    ] {
+    for (name, content) in [("BUNDLES.md", bundles_md), ("IMPACT.md", impact_md)] {
         let trimmed = content.trim();
         if !trimmed.is_empty() {
             let body = format!("{trimmed}\n");
@@ -387,17 +373,75 @@ pub fn pack_review_snapshot_tar_zst(
     Ok(Bytes::from(encoder.finish()?))
 }
 
-/// Async wrapper for `pack_review_snapshot_tar_zst` running on Tokio's blocking pool.
-pub async fn pack_review_snapshot_tar_zst_async(
-    detail: ReviewDetail,
-    design_doc_md: String,
+/// Async wrapper for `pack_revision_files_tar_zst` running on Tokio's blocking pool.
+pub async fn pack_revision_files_tar_zst_async(
+    files: Vec<ReviewFileInput>,
     bundles_md: String,
     impact_md: String,
 ) -> Result<Bytes, ArtifactError> {
     tokio::task::spawn_blocking(move || {
-        pack_review_snapshot_tar_zst(&detail, &design_doc_md, &bundles_md, &impact_md)
+        pack_revision_files_tar_zst(&files, &bundles_md, &impact_md)
     })
     .await?
+}
+
+/// Hydrates full `ReviewFile` payloads from an immutable revision snapshot tarball and metadata.
+pub fn unpack_revision_files(
+    archive: &[u8],
+    files_meta: &[ReviewFileMeta],
+) -> Result<Vec<ReviewFile>, ArtifactError> {
+    let mut after_map: HashMap<String, String> = HashMap::new();
+    let mut before_map: HashMap<String, String> = HashMap::new();
+    let mut diff_map: HashMap<String, String> = HashMap::new();
+
+    visit_archive_entries(archive, ArchiveLimits::SNAPSHOT, |entry| {
+        if let Some(rel) = entry.rel_path.strip_prefix("files/") {
+            if let Ok(text) = String::from_utf8(entry.data) {
+                after_map.insert(rel.to_string(), text);
+            }
+        } else if let Some(rel) = entry.rel_path.strip_prefix("before/") {
+            if let Ok(text) = String::from_utf8(entry.data) {
+                before_map.insert(rel.to_string(), text);
+            }
+        } else if let Some(rel) = entry
+            .rel_path
+            .strip_prefix("diffs/")
+            .and_then(|s| s.strip_suffix(".patch"))
+            && let Ok(text) = String::from_utf8(entry.data)
+        {
+            diff_map.insert(rel.to_string(), text);
+        }
+        Ok(())
+    })?;
+
+    Ok(files_meta
+        .iter()
+        .map(|meta| ReviewFile {
+            id: meta.id,
+            review_id: meta.review_id.clone(),
+            revision: meta.revision,
+            path: meta.path.clone(),
+            old_path: meta.old_path.clone(),
+            change_type: meta.change_type,
+            language: meta.language.clone(),
+            added_lines: meta.added_lines,
+            deleted_lines: meta.deleted_lines,
+            before_content: before_map.remove(&meta.path).unwrap_or_default(),
+            after_content: after_map.remove(&meta.path).unwrap_or_default(),
+            before_sha: meta.before_sha.clone(),
+            after_sha: meta.after_sha.clone(),
+            unified_diff: diff_map.remove(&meta.path).unwrap_or_default(),
+            omitted_reason: meta.omitted_reason.clone(),
+        })
+        .collect())
+}
+
+/// Async wrapper for `unpack_revision_files` running on Tokio's blocking pool.
+pub async fn unpack_revision_files_async(
+    archive: Bytes,
+    files_meta: Vec<ReviewFileMeta>,
+) -> Result<Vec<ReviewFile>, ArtifactError> {
+    tokio::task::spawn_blocking(move || unpack_revision_files(&archive, &files_meta)).await?
 }
 
 /// Safely extracts a revision snapshot `.tar.zst` archive into `dest` with `mode`.
@@ -460,7 +504,10 @@ fn visit_archive_entries<F>(
 where
     F: FnMut(ArchiveEntryData) -> Result<(), ArtifactError>,
 {
-    let stream_limit = limits.max_total_bytes as u64 + TAR_STREAM_SLACK_BYTES;
+    let entry_slack = (limits.max_entries as u64).saturating_mul(TAR_BYTES_PER_ENTRY_SLACK);
+    let stream_limit = (limits.max_total_bytes as u64)
+        .saturating_add(entry_slack)
+        .saturating_add(TAR_TRAILER_SLACK_BYTES);
     let decoder = zstd::stream::Decoder::new(compressed)?;
     let mut archive = Archive::new(decoder.take(stream_limit));
     let mut count = 0usize;
@@ -527,7 +574,6 @@ mod tests {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
 
-    use krakozhia_protocol::review::ReviewFile;
     use tempfile::TempDir;
 
     use super::*;
@@ -566,23 +612,17 @@ mod tests {
             skill_file("SKILL.md", skill_md, false),
             skill_file("bin/check.sh", script, true),
         ];
-        let packed = pack_skill_tar_zst(&files).unwrap();
-        let unpacked = unpack_skill_files(&packed).unwrap();
+        let packed = pack_skill_bundle_tar_zst(&files).unwrap();
+        assert_eq!(packed.file_count, 2);
+        assert_eq!(packed.skill_md_bytes, skill_md);
+        let unpacked = unpack_skill_files(&packed.tarball).unwrap();
         assert_eq!(unpacked.len(), 2);
         assert_eq!(unpacked[0].content, skill_md);
         assert!(unpacked[1].executable);
 
-        let digests: Vec<_> = files
-            .iter()
-            .map(|f| ReviewSkillFileDigest {
-                rel_path: f.rel_path.clone(),
-                executable: f.executable,
-                sha256: f.sha256.clone(),
-            })
-            .collect();
-        let hash = compute_skill_content_hash("Extra rule", &digests);
+        let hash = compute_skill_content_hash("Extra rule", &packed.digests);
         let tmp = TempDir::new().unwrap();
-        extract_skill_tar_zst(&packed, tmp.path(), "Extra rule", Some(&hash)).unwrap();
+        extract_skill_tar_zst(&packed.tarball, tmp.path(), "Extra rule", Some(&hash)).unwrap();
         let rendered = fs::read_to_string(tmp.path().join("SKILL.md")).unwrap();
         assert!(rendered.contains("Krakozhia Review Overlay"));
         assert!(rendered.contains("Extra rule"));
@@ -595,7 +635,59 @@ mod tests {
     }
 
     #[test]
-    fn archive_rejects_traversal_symlinks_missing_skill_md_and_oversized_entry() {
+    fn revision_files_round_trip_and_skip_oversized_source_keeping_large_impact() {
+        let big_source = "x".repeat(MAX_SNAPSHOT_SOURCE_BYTES + 1);
+        let big_impact = "d".repeat(MAX_SNAPSHOT_SOURCE_BYTES + 1024);
+        let inputs = vec![
+            ReviewFileInput {
+                path: "src/small.rs".to_string(),
+                change_type: FileChangeType::Modified,
+                before_content: "fn old() {}\n".to_string(),
+                after_content: "fn main() {}\n".to_string(),
+                unified_diff: "@@ -1 +1 @@\n-fn old() {}\n+fn main() {}\n".to_string(),
+                ..Default::default()
+            },
+            ReviewFileInput {
+                path: "src/big.rs".to_string(),
+                change_type: FileChangeType::Modified,
+                after_content: big_source,
+                ..Default::default()
+            },
+        ];
+        let packed = pack_revision_files_tar_zst(&inputs, "# Bundles\n", &big_impact).unwrap();
+        let tmp = TempDir::new().unwrap();
+        extract_snapshot_tar_zst(&packed, tmp.path(), 0o400).unwrap();
+        assert!(tmp.path().join("files/src/small.rs").exists());
+        assert!(!tmp.path().join("files/src/big.rs").exists());
+        assert!(tmp.path().join("BUNDLES.md").exists());
+        assert!(tmp.path().join("IMPACT.md").exists());
+        assert!(!tmp.path().join("DESIGN_DOC.md").exists());
+
+        let hydrated = unpack_revision_files(
+            &packed,
+            &[ReviewFileMeta {
+                id: 1,
+                review_id: "rev-1".to_string(),
+                revision: 1,
+                path: "src/small.rs".to_string(),
+                old_path: String::new(),
+                change_type: FileChangeType::Modified,
+                language: "rust".to_string(),
+                added_lines: 1,
+                deleted_lines: 1,
+                before_sha: String::new(),
+                after_sha: String::new(),
+                omitted_reason: String::new(),
+            }],
+        )
+        .unwrap();
+        assert_eq!(hydrated[0].after_content, "fn main() {}\n");
+        assert_eq!(hydrated[0].before_content, "fn old() {}\n");
+        assert!(hydrated[0].unified_diff.contains("+fn main()"));
+    }
+
+    #[test]
+    fn archive_enforces_integrity_duplicates_utf8_limits_and_tar_slack() {
         let tmp = TempDir::new().unwrap();
 
         let encoder = zstd::stream::Encoder::new(Vec::new(), ZSTD_LEVEL).unwrap();
@@ -611,8 +703,10 @@ mod tests {
         assert!(extract_snapshot_tar_zst(&symlink_tar, tmp.path(), 0o400).is_err());
 
         let traversal_tar = build_raw_traversal_tar_zst(b"../escape.txt", b"no");
-        let err = extract_snapshot_tar_zst(&traversal_tar, tmp.path(), 0o400).unwrap_err();
-        assert!(matches!(err, ArtifactError::InvalidPath(_)), "got {err:?}");
+        assert!(matches!(
+            extract_snapshot_tar_zst(&traversal_tar, tmp.path(), 0o400).unwrap_err(),
+            ArtifactError::InvalidPath(_)
+        ));
 
         let no_main = build_raw_traversal_tar_zst(b"README.md", b"hi");
         assert!(matches!(
@@ -620,54 +714,91 @@ mod tests {
             ArtifactError::InvalidPath(_)
         ));
 
-        let oversized = vec![0u8; MAX_SKILL_FILE_BYTES + 1];
-        let skill_files = vec![skill_file("SKILL.md", &oversized, false)];
-        assert!(pack_skill_tar_zst(&skill_files).is_err());
-    }
+        let mut bad_sha = skill_file("SKILL.md", b"body", false);
+        bad_sha.sha256 = "0".repeat(64);
+        assert!(matches!(
+            pack_skill_bundle_tar_zst(&[bad_sha]).unwrap_err(),
+            ArtifactError::Integrity(_)
+        ));
 
-    #[test]
-    fn snapshot_skips_oversized_source_but_keeps_large_metadata() {
-        let big_source = "x".repeat(MAX_SNAPSHOT_SOURCE_BYTES + 1);
-        let big_design = "d".repeat(MAX_SNAPSHOT_SOURCE_BYTES + 1024);
-        let detail = ReviewDetail {
-            url: String::new(),
-            audit_workflow_url: String::new(),
-            temporal_ui_url: String::new(),
-            agent_online: false,
-            review: Review {
-                id: "rev-1".to_string(),
-                title: "Test".to_string(),
-                project: "krakozhia".to_string(),
-                ..Review::default()
-            },
-            revisions: Vec::new(),
-            revision: ReviewRevision {
-                revision: 1,
-                ..ReviewRevision::default()
-            },
-            files: vec![
-                ReviewFile {
-                    path: "src/small.rs".to_string(),
-                    change_type: FileChangeType::Modified,
-                    after_content: "fn main() {}\n".to_string(),
-                    ..ReviewFile::default()
-                },
-                ReviewFile {
-                    path: "src/big.rs".to_string(),
-                    change_type: FileChangeType::Modified,
-                    after_content: big_source,
-                    ..ReviewFile::default()
-                },
-            ],
-            files_meta: Vec::new(),
-            latest_audit: None,
+        let dup_files = vec![
+            skill_file("SKILL.md", b"a", false),
+            skill_file("./SKILL.md", b"b", false),
+        ];
+        assert!(matches!(
+            pack_skill_bundle_tar_zst(&dup_files).unwrap_err(),
+            ArtifactError::InvalidPath(_)
+        ));
+
+        let good_pack = pack_skill_bundle_tar_zst(&[skill_file("SKILL.md", b"ok", false)]).unwrap();
+        let err = extract_skill_tar_zst(&good_pack.tarball, tmp.path(), "", Some(&"f".repeat(64)))
+            .unwrap_err();
+        assert!(matches!(err, ArtifactError::Integrity(_)), "got {err:?}");
+
+        let dup_tar = {
+            let encoder = zstd::stream::Encoder::new(Vec::new(), ZSTD_LEVEL).unwrap();
+            let mut builder = Builder::new(encoder);
+            append_tar_bytes(&mut builder, "SKILL.md", b"a", 0o400).unwrap();
+            append_tar_bytes(&mut builder, "SKILL.md", b"b", 0o400).unwrap();
+            builder.into_inner().unwrap().finish().unwrap()
         };
-        let packed = pack_review_snapshot_tar_zst(&detail, &big_design, "", "").unwrap();
-        let tmp = TempDir::new().unwrap();
-        extract_snapshot_tar_zst(&packed, tmp.path(), 0o400).unwrap();
-        assert!(tmp.path().join("files/src/small.rs").exists());
-        assert!(!tmp.path().join("files/src/big.rs").exists());
-        assert!(tmp.path().join("DESIGN_DOC.md").exists());
-        assert!(tmp.path().join("review.json").exists());
+        assert!(matches!(
+            unpack_skill_files(&dup_tar).unwrap_err(),
+            ArtifactError::InvalidPath(_)
+        ));
+
+        let bad_utf8 = build_raw_traversal_tar_zst(&[0xff, b'.', b'm', b'd'], b"x");
+        assert!(matches!(
+            extract_snapshot_tar_zst(&bad_utf8, tmp.path(), 0o400).unwrap_err(),
+            ArtifactError::InvalidPath(_)
+        ));
+
+        let oversized = vec![0u8; MAX_SKILL_FILE_BYTES + 1];
+        assert!(pack_skill_tar_zst(&[skill_file("SKILL.md", &oversized, false)]).is_err());
+
+        let tight_limits = ArchiveLimits {
+            max_entry_bytes: 16,
+            max_total_bytes: 20,
+            max_entries: 2,
+        };
+        let two_entries = {
+            let encoder = zstd::stream::Encoder::new(Vec::new(), ZSTD_LEVEL).unwrap();
+            let mut builder = Builder::new(encoder);
+            append_tar_bytes(&mut builder, "a.txt", b"1234567890", 0o400).unwrap();
+            append_tar_bytes(&mut builder, "b.txt", b"1234567890", 0o400).unwrap();
+            builder.into_inner().unwrap().finish().unwrap()
+        };
+        let mut count = 0usize;
+        visit_archive_entries(&two_entries, tight_limits, |_| {
+            count += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(count, 2);
+
+        let too_many = {
+            let encoder = zstd::stream::Encoder::new(Vec::new(), ZSTD_LEVEL).unwrap();
+            let mut builder = Builder::new(encoder);
+            for i in 0..3 {
+                append_tar_bytes(&mut builder, &format!("f{i}.txt"), b"x", 0o400).unwrap();
+            }
+            builder.into_inner().unwrap().finish().unwrap()
+        };
+        assert!(matches!(
+            visit_archive_entries(&too_many, tight_limits, |_| Ok(())).unwrap_err(),
+            ArtifactError::ArchiveLimit(_)
+        ));
+
+        let over_total = {
+            let encoder = zstd::stream::Encoder::new(Vec::new(), ZSTD_LEVEL).unwrap();
+            let mut builder = Builder::new(encoder);
+            append_tar_bytes(&mut builder, "a.txt", b"0123456789ab", 0o400).unwrap();
+            append_tar_bytes(&mut builder, "b.txt", b"0123456789ab", 0o400).unwrap();
+            builder.into_inner().unwrap().finish().unwrap()
+        };
+        assert!(matches!(
+            visit_archive_entries(&over_total, tight_limits, |_| Ok(())).unwrap_err(),
+            ArtifactError::ArchiveLimit(_)
+        ));
     }
 }

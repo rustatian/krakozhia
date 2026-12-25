@@ -214,3 +214,87 @@ fn chmod_tree_writable(dir: &Path) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[test]
+    fn validate_relative_path_rejects_unsafe_inputs_and_normalizes_slashes() {
+        assert_eq!(validate_relative_path("a\\b\\c.rs").unwrap(), "a/b/c.rs");
+        for bad in [
+            "",
+            "   ",
+            "/abs/path",
+            "C:\\Windows\\System32",
+            "a/../b",
+            "a/./b",
+            "a//b",
+            "a\0b",
+        ] {
+            assert!(
+                matches!(
+                    validate_relative_path(bad),
+                    Err(ArtifactError::InvalidPath(_))
+                ),
+                "expected InvalidPath for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn contained_target_and_remove_tree_do_not_follow_symlinks() {
+        let tmp = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        let secret = outside.path().join("keep.txt");
+        fs::write(&secret, b"keep").unwrap();
+        symlink(&secret, tmp.path().join("link.txt")).unwrap();
+        symlink(outside.path(), tmp.path().join("linkdir")).unwrap();
+
+        assert!(matches!(
+            contained_target(tmp.path(), "link.txt"),
+            Err(ArtifactError::InvalidPath(_))
+        ));
+        assert!(matches!(
+            contained_target(tmp.path(), "linkdir/keep.txt"),
+            Err(ArtifactError::InvalidPath(_))
+        ));
+
+        let tree = tmp.path().join("ro-tree");
+        create_dir_all_private(&tree).unwrap();
+        assert_eq!(
+            fs::metadata(&tree).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        write_file_atomic(&tree.join("f.txt"), b"v1", 0o400, true).unwrap();
+        symlink(outside.path(), tree.join("ext-link")).unwrap();
+        set_mode(&tree, 0o500).unwrap();
+
+        remove_read_only_tree(&tree);
+        assert!(!tree.exists());
+        assert_eq!(fs::read(&secret).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn create_dir_all_private_keeps_existing_mode_and_atomic_write_handles_ro() {
+        let tmp = TempDir::new().unwrap();
+        let existing = tmp.path().join("existing");
+        fs::create_dir(&existing).unwrap();
+        set_mode(&existing, 0o755).unwrap();
+        create_dir_all_private(&existing).unwrap();
+        assert_eq!(
+            fs::metadata(&existing).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+
+        let target = existing.join("data.txt");
+        write_file_atomic(&target, b"one", 0o400, false).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"one");
+        write_file_atomic(&target, b"two", 0o400, true).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"two");
+    }
+}
