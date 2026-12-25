@@ -8,6 +8,7 @@ members = [
     "crates/protocol",
     "crates/review-graph",
     "crates/server",
+    "crates/store",
     "crates/worker",
     "crates/cli",
     "crates/ktui",

@@ -2028,6 +2028,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "krakozhia-store"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "hex",
+ "krakozhia-protocol",
+ "pgvector",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "sqlx",
+ "thiserror 2.0.24",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "krakozhia-worker"
 version = "0.1.0"
 dependencies = [

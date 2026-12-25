@@ -1,0 +1,127 @@
+//! Shared PostgreSQL integration test harness using isolated per-test schemas.
+
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use sqlx::{AssertSqlSafe, Executor as _, PgPool};
+use uuid::Uuid;
+
+use crate::Store;
+
+/// Ephemeral schema-isolated database handle backed by `KRAKOZHIA_TEST_DSN`.
+pub struct TestDb {
+    /// Store connected with `search_path` pinned to this test's schema.
+    pub store: Store,
+    admin_pool: PgPool,
+    schema: String,
+    cleaned: bool,
+}
+
+impl TestDb {
+    /// Connects to `KRAKOZHIA_TEST_DSN`, creates a fresh schema, and runs all migrations.
+    pub async fn new() -> Option<Self> {
+        Self::new_inner(None).await
+    }
+
+    /// Creates a fresh schema migrated strictly up to (and excluding) `stop_before`.
+    pub async fn new_before(stop_before: &str) -> Option<Self> {
+        Self::new_inner(Some(stop_before)).await
+    }
+
+    async fn new_inner(stop_before: Option<&str>) -> Option<Self> {
+        let dsn = std::env::var("KRAKOZHIA_TEST_DSN")
+            .ok()
+            .filter(|v| !v.trim().is_empty())?;
+        let base_opts: PgConnectOptions = dsn.parse().expect("parse KRAKOZHIA_TEST_DSN");
+        let admin_pool = PgPoolOptions::new()
+            .max_connections(2)
+            .connect_with(base_opts.clone())
+            .await
+            .expect("connect admin pool");
+
+        // Install shared extensions once in `public` to avoid PG parallel CREATE EXTENSION races.
+        let mut ext_tx = admin_pool.begin().await.expect("begin extension setup tx");
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext('krakozhia_test_extensions'))")
+            .execute(&mut *ext_tx)
+            .await
+            .expect("lock test extensions");
+        sqlx::query("CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA public")
+            .execute(&mut *ext_tx)
+            .await
+            .expect("create vector extension");
+        sqlx::query("CREATE EXTENSION IF NOT EXISTS pg_trgm WITH SCHEMA public")
+            .execute(&mut *ext_tx)
+            .await
+            .expect("create pg_trgm extension");
+        ext_tx.commit().await.expect("commit extension setup tx");
+
+        // `schema` contains only `test_` followed by UUID simple hex digits.
+        let schema = format!("test_{}", Uuid::new_v4().simple());
+        admin_pool
+            .execute(AssertSqlSafe(format!("CREATE SCHEMA \"{schema}\"")))
+            .await
+            .expect("create test schema");
+
+        let schema_for_hook = schema.clone();
+        let pool = PgPoolOptions::new()
+            .max_connections(8)
+            .after_connect(move |conn, _| {
+                let s = schema_for_hook.clone();
+                Box::pin(async move {
+                    sqlx::query(AssertSqlSafe(format!("SET search_path TO \"{s}\", public")))
+                        .execute(&mut *conn)
+                        .await?;
+                    Ok(())
+                })
+            })
+            .connect_with(base_opts)
+            .await
+            .expect("connect schema pool");
+
+        let store = Store::from_pool(pool);
+        match stop_before {
+            Some(version) => store
+                .migrate_before(version)
+                .await
+                .expect("migrate test schema partially"),
+            None => store.migrate().await.expect("migrate test schema"),
+        }
+        Some(Self {
+            store,
+            admin_pool,
+            schema,
+            cleaned: false,
+        })
+    }
+
+    /// Explicitly drops the temporary test schema and closes pools.
+    pub async fn drop_schema(mut self) {
+        self.cleaned = true;
+        self.store.pool().close().await;
+        let _ = self
+            .admin_pool
+            .execute(AssertSqlSafe(format!(
+                "DROP SCHEMA IF EXISTS \"{}\" CASCADE",
+                self.schema
+            )))
+            .await;
+        self.admin_pool.close().await;
+    }
+}
+
+impl Drop for TestDb {
+    fn drop(&mut self) {
+        if !self.cleaned {
+            let pool = self.admin_pool.clone();
+            let schema = self.schema.clone();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    let _ = pool
+                        .execute(AssertSqlSafe(format!(
+                            "DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"
+                        )))
+                        .await;
+                    pool.close().await;
+                });
+            }
+        }
+    }
+}
