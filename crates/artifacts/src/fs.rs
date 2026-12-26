@@ -312,9 +312,6 @@ fn chmod_tree_writable(dir: &Path) {
         if file_type.is_dir() {
             let _ = set_mode(&path, 0o700);
             chmod_tree_writable(&path);
-        } else {
-            #[cfg(not(unix))]
-            let _ = set_mode(&path, 0o600);
         }
     }
 }

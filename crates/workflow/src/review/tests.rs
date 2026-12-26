@@ -29,6 +29,7 @@ struct FakeAuditOps {
     now: DateTime<Utc>,
     memo_updates: RefCell<usize>,
     total_signals: RefCell<usize>,
+    synth_calls: RefCell<usize>,
     cancelled: bool,
     empty_plan: bool,
     plan_error: Option<AuditOpError>,
@@ -46,6 +47,7 @@ impl FakeAuditOps {
             now,
             memo_updates: RefCell::new(0),
             total_signals: RefCell::new(0),
+            synth_calls: RefCell::new(0),
             cancelled: false,
             empty_plan: false,
             plan_error: None,
@@ -151,6 +153,7 @@ impl AuditOps for FakeAuditOps {
         &self,
         _input: SynthesizeInput,
     ) -> Result<SynthesisOutcome, AuditOpError> {
+        *self.synth_calls.borrow_mut() += 1;
         if let Some(err) = &self.synth_error {
             return Err(err.clone());
         }
@@ -650,19 +653,39 @@ async fn audit_pass_handles_empty_plan_cancellation_and_synth_failure() {
         );
     }
 
-    // 2. Mid-flight cancellation marks audit Cancelled with cancel_reason and leaves baseline unset.
-    let mut cancel_ops = FakeAuditOps::new(base_wf(now, false), now);
-    cancel_ops.wf.borrow_mut().cancel_reason = "operator stop".to_string();
-    cancel_ops.cancelled = true;
-    cancel_ops.specialist_cancel = Some(SpecialistLens::CorrectnessSecurity);
-    let cancel_out = cancel_ops.run_pending().await;
-    assert!(cancel_out.cancelled);
+    // 2a. Specialist cancellation alone marks audit Cancelled, skips synthesis, and leaves baseline unset.
+    let mut spec_cancel_ops = FakeAuditOps::new(base_wf(now, false), now);
+    spec_cancel_ops.specialist_cancel = Some(SpecialistLens::StandardsSimplification);
+    spec_cancel_ops.findings_to_emit = vec![sample_finding("Unsynthesized on specialist cancel")];
+    let spec_cancel_out = spec_cancel_ops.run_pending().await;
+    assert!(spec_cancel_out.cancelled);
+    assert_eq!(*spec_cancel_ops.synth_calls.borrow(), 0);
     {
-        let wf = cancel_ops.wf.borrow();
+        let wf = spec_cancel_ops.wf.borrow();
+        let audit = wf.detail.latest_audit.as_ref().unwrap();
+        assert_eq!(audit.audit.status, ReviewAuditStatus::Cancelled);
+        assert_eq!(wf.last_audited_baseline, None);
+        assert!(audit.runs.iter().any(|r| {
+            r.node_key == "standards-simplification" && r.status == ReviewAuditRunStatus::Cancelled
+        }));
+        assert!(!audit.runs.iter().any(|r| r.node_key == "synthesizer"));
+    }
+
+    // 2b. Workflow cancellation flag alone marks audit Cancelled with cancel_reason, skips synthesis, and leaves baseline unset.
+    let mut wf_cancel_ops = FakeAuditOps::new(base_wf(now, false), now);
+    wf_cancel_ops.wf.borrow_mut().cancel_reason = "operator stop".to_string();
+    wf_cancel_ops.cancelled = true;
+    wf_cancel_ops.findings_to_emit = vec![sample_finding("Unsynthesized on workflow cancel")];
+    let wf_cancel_out = wf_cancel_ops.run_pending().await;
+    assert!(wf_cancel_out.cancelled);
+    assert_eq!(*wf_cancel_ops.synth_calls.borrow(), 0);
+    {
+        let wf = wf_cancel_ops.wf.borrow();
         let audit = wf.detail.latest_audit.as_ref().unwrap();
         assert_eq!(audit.audit.status, ReviewAuditStatus::Cancelled);
         assert_eq!(audit.audit.error_message, "operator stop");
         assert_eq!(wf.last_audited_baseline, None);
+        assert!(!audit.runs.iter().any(|r| r.node_key == "synthesizer"));
     }
 
     // 3. Synthesizer failure preserves specialist findings and marks synthesizer run Failed.
