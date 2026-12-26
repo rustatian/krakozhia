@@ -1,6 +1,3 @@
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
-
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
@@ -9,23 +6,14 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 
 use crate::state::{AppState, ModalState};
 
-use super::layout::{ModalLayout, ScrollRegion};
-use super::markdown::render_markdown;
 use super::theme::{
     BG_PANEL, FG_ACCENT, FG_ERROR, FG_SUCCESS, FG_TEXT, FG_WARNING, centered_rect,
     focused_border_style, muted_style, render_scrolled_lines, sanitize_terminal_text,
     truncate_chars, wrap_styled_lines,
 };
-use super::{DesignDocRenderKeyRef, RenderCache};
 
 /// Renders the active modal dialog over the current screen.
-pub fn render_modal(
-    frame: &mut Frame<'_>,
-    area: Rect,
-    state: &AppState,
-    layout: &mut ModalLayout,
-    cache: &mut RenderCache,
-) {
+pub fn render_modal(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     let Some(modal) = state.modal.as_ref() else {
         return;
     };
@@ -34,20 +22,16 @@ pub fn render_modal(
     }
 
     match modal {
-        ModalState::Help => render_help(frame, area, layout),
+        ModalState::Help => render_help(frame, area),
         ModalState::ConfirmDelete { review_id, title } => {
-            render_confirm_delete(frame, area, review_id, title, layout);
+            render_confirm_delete(frame, area, review_id, title);
         }
-        ModalState::Search { query } => render_search(frame, area, query, layout),
-        ModalState::DesignDoc { scroll } => {
-            render_design_doc(frame, area, state, *scroll, layout, cache);
-        }
+        ModalState::Search { query } => render_search(frame, area, query),
         ModalState::ConfirmSendConfirmed(payload) => render_confirm_send_confirmed(
             frame,
             area,
             payload.finding_ids.len(),
             payload.pending_count,
-            layout,
         ),
     }
 }
@@ -58,10 +42,8 @@ fn modal_frame(
     percent_x: u16,
     percent_y: u16,
     title: &str,
-    layout: &mut ModalLayout,
 ) -> Rect {
     let popup = centered_rect(percent_x, percent_y, area);
-    layout.popup = Some(popup);
     frame.render_widget(Clear, popup);
     let block = Block::default()
         .borders(Borders::ALL)
@@ -73,15 +55,15 @@ fn modal_frame(
     inner
 }
 
-fn render_help(frame: &mut Frame<'_>, area: Rect, layout: &mut ModalLayout) {
-    let inner = modal_frame(frame, area, 96, 92, "Keybindings", layout);
+fn render_help(frame: &mut Frame<'_>, area: Rect) {
+    let inner = modal_frame(frame, area, 96, 92, "Keybindings");
     let left = vec![
         Line::from(Span::styled(
             "Global / Detail",
             Style::new().fg(FG_ACCENT).add_modifier(Modifier::BOLD),
         )),
         Line::from("  1-3: Tab   Esc: Inbox   q: Quit"),
-        Line::from("  ?: Help"),
+        Line::from("  r: Refresh   ?: Help"),
         Line::default(),
         Line::from(Span::styled(
             "Inbox",
@@ -111,13 +93,12 @@ fn render_help(frame: &mut Frame<'_>, area: Rect, layout: &mut ModalLayout) {
             "3:Overview",
             Style::new().fg(FG_ACCENT).add_modifier(Modifier::BOLD),
         )),
-        Line::from("  j/k/Wheel: Scroll  d: Design doc"),
+        Line::from("  j/k/PgUp/PgDn: Scroll"),
         Line::default(),
         Line::from(Span::styled(
             "Modals",
             Style::new().fg(FG_ACCENT).add_modifier(Modifier::BOLD),
         )),
-        Line::from("  j/k: Move/Scroll   PgUp/PgDn: Page"),
         Line::from("  Esc: Close"),
     ];
     let cols = Layout::default()
@@ -128,17 +109,11 @@ fn render_help(frame: &mut Frame<'_>, area: Rect, layout: &mut ModalLayout) {
     frame.render_widget(Paragraph::new(right).wrap(Wrap { trim: false }), cols[1]);
 }
 
-fn render_confirm_delete(
-    frame: &mut Frame<'_>,
-    area: Rect,
-    review_id: &str,
-    title: &str,
-    layout: &mut ModalLayout,
-) {
-    let inner = modal_frame(frame, area, 60, 32, "Delete Review", layout);
+fn render_confirm_delete(frame: &mut Frame<'_>, area: Rect, review_id: &str, title: &str) {
+    let inner = modal_frame(frame, area, 64, 36, "Delete Review");
     let lines = vec![
         Line::from(Span::styled(
-            "Delete this review permanently?",
+            "Terminate this review workflow?",
             Style::new().fg(FG_ERROR).add_modifier(Modifier::BOLD),
         )),
         Line::default(),
@@ -147,17 +122,21 @@ fn render_confirm_delete(
             truncate_chars(title, 48),
             sanitize_terminal_text(review_id)
         )),
+        Line::from(Span::styled(
+            "Snapshots in RustFS expire automatically after 14 days.",
+            muted_style(),
+        )),
         Line::default(),
         Line::from(Span::styled(
-            "[y / Enter: Delete]   [n / Esc: Cancel]",
+            "[y / Enter: Terminate]   [n / Esc: Cancel]",
             muted_style(),
         )),
     ];
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }
 
-fn render_search(frame: &mut Frame<'_>, area: Rect, query: &str, layout: &mut ModalLayout) {
-    let inner = modal_frame(frame, area, 56, 26, "Filter Reviews", layout);
+fn render_search(frame: &mut Frame<'_>, area: Rect, query: &str) {
+    let inner = modal_frame(frame, area, 56, 26, "Filter Reviews");
     let lines = vec![
         Line::from(format!("/{}_", sanitize_terminal_text(query))),
         Line::default(),
@@ -169,50 +148,11 @@ fn render_search(frame: &mut Frame<'_>, area: Rect, query: &str, layout: &mut Mo
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
-fn render_design_doc(
-    frame: &mut Frame<'_>,
-    area: Rect,
-    state: &AppState,
-    scroll: usize,
-    layout: &mut ModalLayout,
-    cache: &mut RenderCache,
-) {
-    let inner = modal_frame(frame, area, 84, 80, "Design Doc", layout);
-    let (review_id, content) = state
-        .detail
-        .as_ref()
-        .and_then(|d| d.detail.as_ref())
-        .map(|d| (d.review.id.as_str(), d.review.design_doc_md.as_str()))
-        .unwrap_or(("", ""));
-    let body = if content.trim().is_empty() {
-        "No design doc attached to this review."
-    } else {
-        content
-    };
-    let mut hasher = DefaultHasher::new();
-    body.hash(&mut hasher);
-    let key = DesignDocRenderKeyRef {
-        review_id,
-        width: inner.width,
-        content_hash: hasher.finish(),
-    };
-    let cached = cache.get_or_build_design_doc(key, || {
-        wrap_styled_lines(render_markdown(body, inner.width), inner.width)
-    });
-    let max_scroll = cached.len().saturating_sub(usize::from(inner.height));
-    layout.design_doc = Some(ScrollRegion {
-        area: inner,
-        max_scroll,
-    });
-    render_scrolled_lines(frame, inner, cached, scroll.min(max_scroll));
-}
-
 fn render_confirm_send_confirmed(
     frame: &mut Frame<'_>,
     area: Rect,
     confirmed_count: usize,
     pending_count: usize,
-    layout: &mut ModalLayout,
 ) {
     let prompt_line = Line::from(Span::styled(
         format!("Send {confirmed_count} confirmed finding(s) to the agent?"),
@@ -252,7 +192,6 @@ fn render_confirm_send_confirmed(
         .y
         .saturating_add(area.height.saturating_sub(popup_h) / 2);
     let popup = Rect::new(x, y, popup_w, popup_h);
-    layout.popup = Some(popup);
     frame.render_widget(Clear, popup);
     let block = Block::default()
         .borders(Borders::ALL)

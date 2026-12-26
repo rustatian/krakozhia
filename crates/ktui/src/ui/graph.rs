@@ -7,10 +7,9 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Padding, Paragraph};
 
-use crate::api::{ReviewAuditNodeKind, ReviewAuditRunStatus, ReviewAuditStatus};
 use crate::state::{AppState, GraphLayout, GraphNodeView, build_review_graph_layout};
+use krakozhia_protocol::audit::{ReviewAuditNodeKind, ReviewAuditRunStatus, ReviewAuditStatus};
 
-use super::layout::{GraphLayoutHits, GraphNodeHit};
 use super::theme::{
     FG_ACCENT, FG_ERROR, FG_MUTED, FG_SUCCESS, FG_TEXT, FG_WARNING, audit_status_badge,
     border_style, focused_border_style, muted_style, run_status_color, sanitize_terminal_text,
@@ -117,12 +116,7 @@ pub fn flattened_nodes(layout: &GraphLayout) -> Vec<&GraphNodeView> {
 }
 
 /// Renders the `1:Graph` tab with columned node cards and animated active spinners.
-pub fn render_graph(
-    frame: &mut Frame<'_>,
-    area: Rect,
-    state: &AppState,
-    hits: &mut GraphLayoutHits,
-) {
+pub fn render_graph(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     if area.width < 8 || area.height < 6 {
         return;
     }
@@ -169,20 +163,27 @@ pub fn render_graph(
     };
 
     let layout = build_review_graph_layout(audit);
-    render_summary_line(frame, chunks[0], audit.audit.status, &layout, state);
+    let audit_error = audit.audit.error_message.trim();
+    render_summary_line(
+        frame,
+        chunks[0],
+        audit.audit.status,
+        audit_error,
+        &layout,
+        state,
+    );
 
     let canvas_block = Block::default()
         .borders(Borders::ALL)
         .border_style(focused_border_style())
         .title(" Review Graph ");
     let inner = canvas_block.inner(chunks[1]);
-    hits.canvas = Some(inner);
     frame.render_widget(canvas_block, chunks[1]);
 
     let now_secs = current_epoch_secs();
     let nodes = flattened_nodes(&layout);
     if nodes.is_empty() || inner.width < 4 || inner.height < 3 {
-        render_selected_bar(frame, chunks[2], None, now_secs);
+        render_selected_bar(frame, chunks[2], None, audit_error, now_secs);
         return;
     }
 
@@ -217,33 +218,16 @@ pub fn render_graph(
             state.anim.spinner_char(),
             now_secs,
         );
-        let top_left = node_top_left(geom, node.column, node.row);
-        let sx0 = (top_left.x - vp.scroll.x).max(0);
-        let sy0 = (top_left.y - vp.scroll.y).max(0);
-        let sx1 =
-            (top_left.x - vp.scroll.x + i32::from(geom.node_width)).min(i32::from(inner.width));
-        let sy1 =
-            (top_left.y - vp.scroll.y + i32::from(geom.node_height)).min(i32::from(inner.height));
-        if sx1 > sx0 && sy1 > sy0 {
-            hits.nodes.push(GraphNodeHit {
-                area: Rect::new(
-                    inner.x + sx0 as u16,
-                    inner.y + sy0 as u16,
-                    (sx1 - sx0) as u16,
-                    (sy1 - sy0) as u16,
-                ),
-                node_index: idx,
-            });
-        }
     }
 
-    render_selected_bar(frame, chunks[2], Some(selected_node), now_secs);
+    render_selected_bar(frame, chunks[2], Some(selected_node), audit_error, now_secs);
 }
 
 fn render_summary_line(
     frame: &mut Frame<'_>,
     area: Rect,
     status: ReviewAuditStatus,
+    audit_error: &str,
     layout: &GraphLayout,
     state: &AppState,
 ) {
@@ -283,11 +267,15 @@ fn render_summary_line(
             Style::new().fg(FG_TEXT),
         ),
     ];
-    if layout.is_legacy {
-        spans.push(Span::styled("[legacy]", muted_style()));
-    }
-    if layout.has_cycles {
-        spans.push(Span::styled(" [cycle]", Style::new().fg(FG_WARNING)));
+    if !audit_error.is_empty() {
+        let used_w: usize = spans.iter().map(Span::width).sum();
+        let avail = usize::from(area.width).saturating_sub(used_w + 2);
+        if avail >= 8 {
+            spans.push(Span::styled(
+                format!("| {}", single_line_excerpt(audit_error, avail)),
+                Style::new().fg(FG_ERROR).add_modifier(Modifier::BOLD),
+            ));
+        }
     }
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
@@ -378,13 +366,11 @@ fn shows_finding_count(node: &GraphNodeView) -> bool {
                 ReviewAuditNodeKind::Reviewer
                     | ReviewAuditNodeKind::Specialist
                     | ReviewAuditNodeKind::Synthesizer
-            )
-            && !matches!(node.node_key.as_str(), "gate" | "planner"))
+            ))
 }
 
 const fn node_kind_label(kind: ReviewAuditNodeKind) -> &'static str {
     match kind {
-        ReviewAuditNodeKind::Gate => "gate",
         ReviewAuditNodeKind::Planner => "planner",
         ReviewAuditNodeKind::Reviewer => "reviewer",
         ReviewAuditNodeKind::Specialist => "specialist",
@@ -442,7 +428,6 @@ fn draw_node_card(
         }
     }
 
-    // Reserve 1 blank space column on both left and right inside every node card.
     let text_x = top_left.x + 2;
     let text_w = geom.node_width.saturating_sub(4) as usize;
     let glyph = node_status_glyph(node.status, spinner);
@@ -471,9 +456,7 @@ fn draw_node_card(
                 if !node.assigned_skills.is_empty() {
                     rest_parts.push(format!("sk:{}", node.assigned_skills.len()));
                 }
-                if !node.reasoning_effort.is_empty() {
-                    rest_parts.push(sanitize_terminal_text(&node.reasoning_effort));
-                } else if !node.model.is_empty() {
+                if !node.model.is_empty() {
                     rest_parts.push(sanitize_terminal_text(&node.model));
                 }
                 if let Some(el) = elapsed {
@@ -508,17 +491,13 @@ fn draw_node_card(
             }
         } else {
             let mut meta_parts = Vec::new();
-            if node.node_kind == ReviewAuditNodeKind::Gate {
-                meta_parts.push("deterministic".to_string());
-            } else if let Some(note) = node.note.as_deref() {
+            if let Some(note) = node.note.as_deref() {
                 meta_parts.push(single_line_excerpt(note, text_w));
             } else {
                 if !node.assigned_skills.is_empty() {
                     meta_parts.push(format!("sk:{}", node.assigned_skills.len()));
                 }
-                if !node.reasoning_effort.is_empty() {
-                    meta_parts.push(sanitize_terminal_text(&node.reasoning_effort));
-                } else if !node.model.is_empty() {
+                if !node.model.is_empty() {
                     meta_parts.push(sanitize_terminal_text(&node.model));
                 } else if meta_parts.is_empty() {
                     meta_parts.push(node_kind_label(node.node_kind).to_string());
@@ -543,6 +522,7 @@ fn render_selected_bar(
     frame: &mut Frame<'_>,
     area: Rect,
     selected: Option<&GraphNodeView>,
+    audit_error: &str,
     now_secs: i64,
 ) {
     let padding = if area.height >= 4 {
@@ -556,35 +536,31 @@ fn render_selected_bar(
         .padding(padding);
     let inner = block.inner(area);
     let Some(node) = selected else {
-        frame.render_widget(
-            Paragraph::new("No audit runs to display.")
-                .style(Style::new().fg(FG_TEXT))
-                .block(block),
-            area,
-        );
+        let (msg, style) = if !audit_error.is_empty() {
+            (
+                format!(
+                    "Error: {}",
+                    single_line_excerpt(audit_error, inner.width.saturating_sub(7) as usize)
+                ),
+                Style::new().fg(FG_ERROR).add_modifier(Modifier::BOLD),
+            )
+        } else {
+            (
+                "No audit runs to display.".to_string(),
+                Style::new().fg(FG_TEXT),
+            )
+        };
+        frame.render_widget(Paragraph::new(msg).style(style).block(block), area);
         return;
     };
 
-    let mut line1_parts = vec![if node.node_kind == ReviewAuditNodeKind::Gate {
-        format!(
-            "{} (gate, deterministic)",
-            sanitize_terminal_text(&node.node_key)
-        )
-    } else {
-        format!(
-            "{} ({})",
-            sanitize_terminal_text(&node.node_key),
-            node_kind_label(node.node_kind)
-        )
-    }];
+    let mut line1_parts = vec![format!(
+        "{} ({})",
+        sanitize_terminal_text(&node.node_key),
+        node_kind_label(node.node_kind)
+    )];
     if !node.model.is_empty() {
         line1_parts.push(format!("model:{}", sanitize_terminal_text(&node.model)));
-    }
-    if !node.reasoning_effort.is_empty() {
-        line1_parts.push(format!(
-            "effort:{}",
-            sanitize_terminal_text(&node.reasoning_effort)
-        ));
     }
     if let Some(elapsed) = format_elapsed(node.started_at, node.finished_at, node.status, now_secs)
     {
@@ -594,7 +570,9 @@ fn render_selected_bar(
         line1_parts.push(format!("findings:{}", node.raw_finding_count));
     }
     if let Some(note) = node.note.as_deref() {
-        line1_parts.push(single_line_excerpt(note, 48));
+        line1_parts.push(single_line_excerpt(note, 64));
+    } else if !audit_error.is_empty() {
+        line1_parts.push(format!("error:{}", single_line_excerpt(audit_error, 64)));
     }
 
     let mut line2_parts = Vec::new();
@@ -605,14 +583,6 @@ fn render_selected_bar(
             .map(|s| sanitize_terminal_text(s))
             .collect();
         line2_parts.push(format!("skills:{}", skills.join(",")));
-    }
-    if !node.target_bundles.is_empty() {
-        let bundles: Vec<String> = node
-            .target_bundles
-            .iter()
-            .map(|b| sanitize_terminal_text(b))
-            .collect();
-        line2_parts.push(format!("bundles:{}", bundles.join(",")));
     }
     if node.can_filter_findings {
         line2_parts.push("Enter:Filter".to_string());

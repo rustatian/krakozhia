@@ -4,21 +4,13 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use clap::Parser;
-use krakozhia_api::url::resolve_server_url;
+use krakozhia_protocol::temporal::{DEFAULT_TEMPORAL_NAMESPACE, REVIEW_WORKER_QUEUE};
 use thiserror::Error;
 
-/// Default Temporal namespace.
-pub const DEFAULT_TEMPORAL_NAMESPACE: &str = "default";
-/// Default Temporal reviewer task queue prefix.
-pub const DEFAULT_REVIEWER_QUEUE_PREFIX: &str = "krakozhia-review";
-/// Default isolated workspace root inside worker containers.
-pub const DEFAULT_WORK_ROOT: &str = "/work";
-/// Default `agy` mode flag.
-pub const DEFAULT_AGY_MODE: &str = "plan";
-/// Default concurrency for `agy` workers.
-pub const DEFAULT_AGY_CONCURRENCY: usize = 2;
-/// Default concurrency for `codex` workers.
-pub const DEFAULT_CODEX_CONCURRENCY: usize = 1;
+const DEFAULT_WORK_ROOT: &str = "/work";
+const DEFAULT_CLI_BIN: &str = "agy";
+const DEFAULT_CLI_MODE: &str = "plan";
+const DEFAULT_CONCURRENCY: usize = 1;
 
 /// Configuration validation and parsing errors.
 #[derive(Debug, Error)]
@@ -31,124 +23,49 @@ pub enum ConfigError {
     Invalid(String),
 }
 
-/// Supported reviewer backends.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ReviewerKind {
-    /// `agy` CLI reviewer.
-    Agy,
-    /// `codex` CLI reviewer.
-    Codex,
-}
-
-impl ReviewerKind {
-    /// Returns the lowercase queue and protocol slug.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Agy => "agy",
-            Self::Codex => "codex",
-        }
-    }
-}
-
-/// Validated worker runtime configuration.
+/// Validated vendor-agnostic worker runtime configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkerConfig {
     /// Temporal frontend gRPC address.
     pub temporal_address: String,
     /// Temporal namespace.
     pub temporal_namespace: String,
-    /// Normalized Krakozhia HTTP server base URL.
-    pub server_url: String,
-    /// Prefix used to derive reviewer activity task queues.
-    pub reviewer_queue_prefix: String,
-    /// Enabled reviewer backends in deterministic order.
-    pub reviewers: Vec<ReviewerKind>,
-    /// Root directory for isolated homes, skill cache, and materialized snapshots.
+    /// Temporal activity task queue watched by this worker.
+    pub task_queue: String,
+    /// Maximum concurrent review activities executed by this worker.
+    pub concurrency: usize,
+    /// Root directory for cached skills bundle and job workspaces.
     pub work_root: PathBuf,
-    /// `agy` executable name or path.
-    pub agy_cmd: String,
-    /// `agy` `--mode` value.
-    pub agy_mode: String,
-    /// `codex` executable name or path.
-    pub codex_cmd: String,
-    /// Max concurrent activities on the `agy` queue.
-    pub agy_concurrency: usize,
-    /// Max concurrent activities on the `codex` queue.
-    pub codex_concurrency: usize,
-    /// Optional `AGY_CLI_ALLOW_AUTO_AGENT_MODE_WITHOUT_SANDBOX` forwarded to `agy`.
-    pub agy_allow_auto_agent_mode_without_sandbox: Option<String>,
-}
-
-impl WorkerConfig {
-    /// Returns the configured activity concurrency for `reviewer`.
-    pub fn concurrency_for(&self, reviewer: ReviewerKind) -> usize {
-        match reviewer {
-            ReviewerKind::Agy => self.agy_concurrency,
-            ReviewerKind::Codex => self.codex_concurrency,
-        }
-    }
-}
-
-/// Returns the Temporal activity task queue name for `reviewer` under `prefix`.
-pub fn reviewer_task_queue(prefix: &str, reviewer: ReviewerKind) -> String {
-    let clean = prefix.trim();
-    let effective = if clean.is_empty() {
-        DEFAULT_REVIEWER_QUEUE_PREFIX
-    } else {
-        clean
-    };
-    format!("{effective}-{}", reviewer.as_str())
+    /// Reviewer CLI executable name or absolute path.
+    pub cli_bin: String,
+    /// Reviewer CLI `--mode` flag value.
+    pub cli_mode: String,
+    /// Optional extra constant CLI arguments forwarded on every invocation.
+    pub cli_extra_args: Vec<String>,
 }
 
 #[derive(Debug, Parser)]
 #[command(
     name = "krakozhia-worker",
-    about = "Standalone Temporal reviewer worker for agy and codex"
+    about = "Standalone Temporal reviewer activity worker"
 )]
 struct CliArgs {
-    /// Temporal gRPC frontend address (fallback: KRAKOZHIA_TEMPORAL_ADDRESS).
     #[arg(long)]
     temporal_address: Option<String>,
-
-    /// Temporal namespace (fallback: KRAKOZHIA_TEMPORAL_NAMESPACE, default: default).
     #[arg(long)]
     temporal_namespace: Option<String>,
-
-    /// Krakozhia HTTP server base URL (fallback: KRAKOZHIA_URL).
     #[arg(long)]
-    url: Option<String>,
-
-    /// Temporal reviewer queue prefix (fallback: KRAKOZHIA_REVIEWER_QUEUE_PREFIX).
-    #[arg(long)]
-    reviewer_queue_prefix: Option<String>,
-
-    /// Comma-separated reviewer backends (`agy`, `codex`, or `agy,codex`).
-    #[arg(long, default_value = "agy,codex")]
-    reviewers: String,
-
-    /// Workspace root for isolated homes, skill cache, and snapshots.
+    task_queue: Option<String>,
+    #[arg(long, default_value_t = DEFAULT_CONCURRENCY)]
+    concurrency: usize,
     #[arg(long, default_value = DEFAULT_WORK_ROOT)]
     work_root: PathBuf,
-
-    /// Executable name or path for `agy`.
-    #[arg(long, default_value = "agy")]
-    agy_cmd: String,
-
-    /// Mode passed to `agy --mode`.
-    #[arg(long, default_value = DEFAULT_AGY_MODE)]
-    agy_mode: String,
-
-    /// Executable name or path for `codex`.
-    #[arg(long, default_value = "codex")]
-    codex_cmd: String,
-
-    /// Maximum concurrent activities for the `agy` worker queue.
-    #[arg(long, default_value_t = DEFAULT_AGY_CONCURRENCY)]
-    agy_concurrency: usize,
-
-    /// Maximum concurrent activities for the `codex` worker queue.
-    #[arg(long, default_value_t = DEFAULT_CODEX_CONCURRENCY)]
-    codex_concurrency: usize,
+    #[arg(long)]
+    cli_bin: Option<String>,
+    #[arg(long)]
+    cli_mode: Option<String>,
+    #[arg(long = "cli-arg", allow_hyphen_values = true)]
+    cli_extra_args: Vec<String>,
 }
 
 /// Outcome of parsing CLI arguments and environment variables.
@@ -198,64 +115,48 @@ pub fn parse_config_from(
         env.get("KRAKOZHIA_TEMPORAL_NAMESPACE").map(String::as_str),
         DEFAULT_TEMPORAL_NAMESPACE,
     );
-
-    let env_url = env.get("KRAKOZHIA_URL").map(String::as_str);
-    let server_url = resolve_server_url(cli.url.as_deref(), env_url, None)
-        .map_err(|err| ConfigError::Invalid(format!("invalid server url: {err}")))?;
-
-    let reviewer_queue_prefix = resolve_non_empty(
-        cli.reviewer_queue_prefix.as_deref(),
-        env.get("KRAKOZHIA_REVIEWER_QUEUE_PREFIX")
-            .map(String::as_str),
-        DEFAULT_REVIEWER_QUEUE_PREFIX,
+    let task_queue = resolve_non_empty(
+        cli.task_queue.as_deref(),
+        env.get("KRAKOZHIA_WORKER_TASK_QUEUE").map(String::as_str),
+        REVIEW_WORKER_QUEUE,
     );
-
-    let reviewers = parse_reviewers(&cli.reviewers)?;
     if cli.work_root.as_os_str().is_empty() {
         return Err(ConfigError::Invalid(
             "work-root must not be empty".to_string(),
         ));
     }
-
-    let agy_cmd = non_empty_trimmed(&cli.agy_cmd).unwrap_or("agy").to_string();
-    let agy_mode = non_empty_trimmed(&cli.agy_mode)
-        .unwrap_or(DEFAULT_AGY_MODE)
-        .to_string();
-    let codex_cmd = non_empty_trimmed(&cli.codex_cmd)
-        .unwrap_or("codex")
-        .to_string();
-
-    for &reviewer in &reviewers {
-        let concurrency = match reviewer {
-            ReviewerKind::Agy => cli.agy_concurrency,
-            ReviewerKind::Codex => cli.codex_concurrency,
-        };
-        if concurrency == 0 {
-            return Err(ConfigError::Invalid(format!(
-                "{} concurrency must be positive",
-                reviewer.as_str()
-            )));
-        }
+    if cli.concurrency == 0 {
+        return Err(ConfigError::Invalid(
+            "concurrency must be positive".to_string(),
+        ));
     }
 
-    let agy_allow_auto_agent_mode_without_sandbox = env
-        .get("AGY_CLI_ALLOW_AUTO_AGENT_MODE_WITHOUT_SANDBOX")
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty());
+    let cli_bin = resolve_non_empty(
+        cli.cli_bin.as_deref(),
+        env.get("KRAKOZHIA_CLI_BIN").map(String::as_str),
+        DEFAULT_CLI_BIN,
+    );
+    let cli_mode = resolve_non_empty(
+        cli.cli_mode.as_deref(),
+        env.get("KRAKOZHIA_CLI_MODE").map(String::as_str),
+        DEFAULT_CLI_MODE,
+    );
+    let cli_extra_args: Vec<String> = cli
+        .cli_extra_args
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
 
     Ok(ConfigOutcome::Run(Box::new(WorkerConfig {
         temporal_address,
         temporal_namespace,
-        server_url,
-        reviewer_queue_prefix,
-        reviewers,
+        task_queue,
+        concurrency: cli.concurrency,
         work_root: cli.work_root,
-        agy_cmd,
-        agy_mode,
-        codex_cmd,
-        agy_concurrency: cli.agy_concurrency,
-        codex_concurrency: cli.codex_concurrency,
-        agy_allow_auto_agent_mode_without_sandbox,
+        cli_bin,
+        cli_mode,
+        cli_extra_args,
     })))
 }
 
@@ -271,142 +172,55 @@ fn resolve_non_empty(flag: Option<&str>, env_val: Option<&str>, default: &str) -
         .to_string()
 }
 
-fn parse_reviewers(raw: &str) -> Result<Vec<ReviewerKind>, ConfigError> {
-    let mut out = Vec::new();
-    for item in raw.split(',') {
-        let clean = item.trim().to_ascii_lowercase();
-        if clean.is_empty() {
-            continue;
-        }
-        let kind = match clean.as_str() {
-            "agy" => ReviewerKind::Agy,
-            "codex" => ReviewerKind::Codex,
-            other => {
-                return Err(ConfigError::Invalid(format!(
-                    "unsupported reviewer \"{other}\" (expected agy or codex)"
-                )));
-            }
-        };
-        if !out.contains(&kind) {
-            out.push(kind);
-        }
-    }
-    if out.is_empty() {
-        return Err(ConfigError::Invalid(
-            "at least one reviewer is required".to_string(),
-        ));
-    }
-    Ok(out)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn config_env_fallbacks_and_cli_override_and_rejects_removed_flags() {
+    fn parse_config_supports_help_env_fallback_and_validation() {
+        let empty = HashMap::new();
+        assert!(matches!(
+            parse_config_from(&["krakozhia-worker", "--help"], &empty),
+            Ok(ConfigOutcome::Display(text)) if text.contains("krakozhia-worker")
+        ));
+        assert!(matches!(
+            parse_config_from(&["krakozhia-worker"], &empty),
+            Err(ConfigError::Invalid(msg)) if msg.contains("temporal address")
+        ));
+
         let env = HashMap::from([
             (
                 "KRAKOZHIA_TEMPORAL_ADDRESS".to_string(),
-                "temporal.internal:7233".to_string(),
+                "temporal.local:7233".to_string(),
             ),
             (
                 "KRAKOZHIA_TEMPORAL_NAMESPACE".to_string(),
-                "env-ns".to_string(),
+                "custom".to_string(),
             ),
             (
-                "KRAKOZHIA_URL".to_string(),
-                "http://env.local:8080/".to_string(),
+                "KRAKOZHIA_WORKER_TASK_QUEUE".to_string(),
+                "custom-worker-q".to_string(),
             ),
             (
-                "KRAKOZHIA_REVIEWER_QUEUE_PREFIX".to_string(),
-                "env-prefix".to_string(),
-            ),
-            (
-                "AGY_CLI_ALLOW_AUTO_AGENT_MODE_WITHOUT_SANDBOX".to_string(),
-                "1".to_string(),
+                "KRAKOZHIA_CLI_BIN".to_string(),
+                "/usr/local/bin/reviewer-cli".to_string(),
             ),
         ]);
-
-        let ConfigOutcome::Run(from_env) =
-            parse_config_from(&["krakozhia-worker"], &env).expect("env config")
+        let ConfigOutcome::Run(cfg) =
+            parse_config_from(&["krakozhia-worker", "--cli-arg", "--verbose"], &env).unwrap()
         else {
-            panic!("expected worker config");
+            panic!("expected ConfigOutcome::Run");
         };
-        assert_eq!(from_env.temporal_address, "temporal.internal:7233");
-        assert_eq!(from_env.temporal_namespace, "env-ns");
-        assert_eq!(from_env.server_url, "http://env.local:8080");
-        assert_eq!(from_env.reviewer_queue_prefix, "env-prefix");
-        assert_eq!(
-            from_env
-                .agy_allow_auto_agent_mode_without_sandbox
-                .as_deref(),
-            Some("1")
-        );
+        assert_eq!(cfg.temporal_address, "temporal.local:7233");
+        assert_eq!(cfg.temporal_namespace, "custom");
+        assert_eq!(cfg.task_queue, "custom-worker-q");
+        assert_eq!(cfg.concurrency, 1);
+        assert_eq!(cfg.cli_bin, "/usr/local/bin/reviewer-cli");
+        assert_eq!(cfg.cli_extra_args, vec!["--verbose"]);
 
-        let ConfigOutcome::Run(overridden) = parse_config_from(
-            &[
-                "krakozhia-worker",
-                "--temporal-address",
-                "cli.local:7233",
-                "--temporal-namespace",
-                "cli-ns",
-                "--url",
-                "https://cli.local/",
-                "--reviewer-queue-prefix",
-                "cli-prefix",
-                "--reviewers",
-                "codex,agy",
-                "--work-root",
-                "/tmp/w",
-                "--agy-concurrency",
-                "3",
-                "--codex-concurrency",
-                "2",
-            ],
-            &env,
-        )
-        .expect("override config") else {
-            panic!("expected worker config");
-        };
-        assert_eq!(overridden.temporal_address, "cli.local:7233");
-        assert_eq!(overridden.temporal_namespace, "cli-ns");
-        assert_eq!(overridden.server_url, "https://cli.local");
-        assert_eq!(overridden.reviewer_queue_prefix, "cli-prefix");
-        assert_eq!(
-            overridden.reviewers,
-            vec![ReviewerKind::Codex, ReviewerKind::Agy]
-        );
-        assert_eq!(overridden.work_root, PathBuf::from("/tmp/w"));
-        assert_eq!(overridden.agy_concurrency, 3);
-        assert_eq!(overridden.codex_concurrency, 2);
-
-        for removed in [
-            "--workflow-worker",
-            "--repo-map",
-            "--repo-root",
-            "--skills-dir",
-        ] {
-            let res = parse_config_from(&["krakozhia-worker", removed, "x"], &env);
-            assert!(res.is_err(), "expected removed flag {removed} to fail");
-        }
-    }
-
-    #[test]
-    fn parse_config_from_returns_display_text_for_help_flags() {
-        let env = HashMap::new();
-        for flag in ["--help", "-h"] {
-            let outcome = parse_config_from(&["krakozhia-worker", flag], &env)
-                .unwrap_or_else(|err| panic!("expected help outcome for {flag}: {err}"));
-            match outcome {
-                ConfigOutcome::Display(text) => {
-                    assert!(
-                        text.contains("Usage: krakozhia-worker"),
-                        "missing usage for {flag}: {text}"
-                    );
-                }
-                ConfigOutcome::Run(_) => panic!("expected display text for {flag}"),
-            }
-        }
+        assert!(matches!(
+            parse_config_from(&["krakozhia-worker", "--concurrency", "0"], &env),
+            Err(ConfigError::Invalid(msg)) if msg.contains("concurrency")
+        ));
     }
 }

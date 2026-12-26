@@ -1,0 +1,199 @@
+//! Knowledge base validation and benchmark metric delta computation.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde_json::Value;
+
+use super::types::{KB_MAX_SLUG_BYTES, KB_MAX_TAG_BYTES, KB_MAX_TAGS, KbMetricDelta};
+use crate::error::ApiError;
+
+/// Validates and normalizes a knowledge base project slug.
+pub fn validate_kb_project_slug(raw: &str) -> Result<String, ApiError> {
+    let slug = raw.trim().to_ascii_lowercase();
+    if slug.is_empty() || slug.len() > KB_MAX_SLUG_BYTES {
+        return Err(ApiError::invalid_argument(format!(
+            "project slug must be 1 to {KB_MAX_SLUG_BYTES} bytes"
+        )));
+    }
+    let bytes = slug.as_bytes();
+    if !bytes[0].is_ascii_lowercase() && !bytes[0].is_ascii_digit() {
+        return Err(ApiError::invalid_argument(
+            "project slug must start with an ASCII letter or digit",
+        ));
+    }
+    if slug.contains("..") {
+        return Err(ApiError::invalid_argument(
+            "project slug must not contain consecutive dots",
+        ));
+    }
+    if !bytes[1..]
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(ApiError::invalid_argument(
+            "project slug may contain only ASCII letters, digits, '.', '_', and '-'",
+        ));
+    }
+    Ok(slug)
+}
+
+/// Normalizes, validates, deduplicates, and sorts knowledge base tags.
+pub fn normalize_kb_tags(tags: &[String]) -> Result<Vec<String>, ApiError> {
+    let mut unique = BTreeSet::new();
+    for tag in tags {
+        let normalized = tag.trim().to_lowercase();
+        if normalized.is_empty() {
+            continue;
+        }
+        if normalized.chars().any(char::is_control) {
+            return Err(ApiError::invalid_argument(
+                "tags must not contain control characters",
+            ));
+        }
+        if normalized.contains(',') {
+            return Err(ApiError::invalid_argument("tag cannot contain ','"));
+        }
+        if normalized.len() > KB_MAX_TAG_BYTES {
+            return Err(ApiError::invalid_argument(format!(
+                "tag must not exceed {KB_MAX_TAG_BYTES} bytes"
+            )));
+        }
+        unique.insert(normalized);
+    }
+    if unique.len() > KB_MAX_TAGS {
+        return Err(ApiError::invalid_argument(format!(
+            "at most {KB_MAX_TAGS} unique tags are allowed"
+        )));
+    }
+    Ok(unique.into_iter().collect())
+}
+
+/// Validates that `value` is a JSON object and optionally checks that it is not empty.
+pub fn validate_json_object(
+    value: &Value,
+    field: &str,
+    require_non_empty: bool,
+) -> Result<(), ApiError> {
+    let Some(map) = value.as_object() else {
+        return Err(ApiError::invalid_argument(format!(
+            "{field} must be a JSON object"
+        )));
+    };
+    if require_non_empty && map.is_empty() {
+        return Err(ApiError::invalid_argument(format!(
+            "{field} must not be empty"
+        )));
+    }
+    Ok(())
+}
+
+/// Validates an optional positive query limit and clamps it to `max_limit`.
+pub fn clamp_limit(raw: Option<i64>, default_limit: i64, max_limit: i64) -> Result<i64, ApiError> {
+    let Some(limit) = raw else {
+        return Ok(default_limit);
+    };
+    if limit <= 0 {
+        return Err(ApiError::invalid_argument(
+            "limit must be greater than zero",
+        ));
+    }
+    Ok(limit.min(max_limit))
+}
+
+fn flatten_numeric_metrics(value: &Value, prefix: &str, out: &mut BTreeMap<String, f64>) {
+    match value {
+        Value::Object(map) => {
+            for (key, child) in map {
+                let next_key = if prefix.is_empty() {
+                    key.clone()
+                } else {
+                    format!("{prefix}.{key}")
+                };
+                flatten_numeric_metrics(child, &next_key, out);
+            }
+        }
+        Value::Number(num) => {
+            if !prefix.is_empty()
+                && let Some(val) = num.as_f64()
+                && val.is_finite()
+            {
+                out.insert(prefix.to_string(), val);
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::String(_) | Value::Array(_) => {}
+    }
+}
+
+/// Computes sorted numeric metric deltas for finite leaf numbers shared by two JSON values.
+pub fn compute_metric_deltas(baseline: &Value, current: &Value) -> Vec<KbMetricDelta> {
+    let mut base_map = BTreeMap::new();
+    let mut curr_map = BTreeMap::new();
+    flatten_numeric_metrics(baseline, "", &mut base_map);
+    flatten_numeric_metrics(current, "", &mut curr_map);
+
+    let mut deltas = Vec::new();
+    for (metric, baseline_val) in base_map {
+        let Some(&current_val) = curr_map.get(&metric) else {
+            continue;
+        };
+        let delta = current_val - baseline_val;
+        if !delta.is_finite() {
+            continue;
+        }
+        let delta_pct = if baseline_val == 0.0 {
+            None
+        } else {
+            let pct = (delta / baseline_val) * 100.0;
+            pct.is_finite().then_some(pct)
+        };
+        deltas.push(KbMetricDelta {
+            metric,
+            baseline: baseline_val,
+            current: current_val,
+            delta,
+            delta_pct,
+        });
+    }
+    deltas
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn kb_validation_and_metric_deltas_cover_edge_cases() {
+        assert_eq!(
+            validate_kb_project_slug(" My_Proj.1 "),
+            Ok("my_proj.1".to_string())
+        );
+        assert!(validate_kb_project_slug("a..b").is_err());
+        assert!(validate_kb_project_slug("-bad").is_err());
+        assert_eq!(
+            normalize_kb_tags(&[
+                "Rust".to_string(),
+                " ".to_string(),
+                "rust".to_string(),
+                "s3".to_string()
+            ]),
+            Ok(vec!["rust".to_string(), "s3".to_string()])
+        );
+        assert!(normalize_kb_tags(&["a,b".to_string()]).is_err());
+        assert!(validate_json_object(&json!({}), "metrics", true).is_err());
+        assert_eq!(clamp_limit(Some(999), 10, 50), Ok(50));
+        assert!(clamp_limit(Some(0), 10, 50).is_err());
+
+        let deltas = compute_metric_deltas(
+            &json!({"latency": {"p50": 100.0}, "zero": 0.0, "label": "old"}),
+            &json!({"latency": {"p50": 125.0}, "zero": 5.0, "label": "new"}),
+        );
+        assert_eq!(deltas.len(), 2);
+        assert_eq!(deltas[0].metric, "latency.p50");
+        assert_eq!(deltas[0].delta, 25.0);
+        assert_eq!(deltas[0].delta_pct, Some(25.0));
+        assert_eq!(deltas[1].metric, "zero");
+        assert_eq!(deltas[1].delta_pct, None);
+    }
+}

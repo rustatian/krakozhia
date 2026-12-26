@@ -4,15 +4,28 @@ use std::io;
 
 use anyhow::{Context as _, Result};
 use clap::Parser;
+use krakozhia_protocol::temporal::{DEFAULT_TEMPORAL_ADDRESS, DEFAULT_TEMPORAL_NAMESPACE};
 use ktui::rex::RexResumeToken;
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
 #[command(name = "ktui", about = "Terminal workbench for Krakozhia reviews")]
 struct Cli {
-    /// Optional HTTP or HTTPS server URL override.
-    #[arg(long, env = "KRAKOZHIA_URL")]
-    url: Option<String>,
+    /// Temporal Frontend gRPC endpoint URL.
+    #[arg(
+        long = "temporal-address",
+        env = "KRAKOZHIA_TEMPORAL_ADDRESS",
+        default_value = DEFAULT_TEMPORAL_ADDRESS
+    )]
+    temporal_address: String,
+
+    /// Temporal namespace name.
+    #[arg(
+        long = "temporal-namespace",
+        env = "KRAKOZHIA_TEMPORAL_NAMESPACE",
+        default_value = DEFAULT_TEMPORAL_NAMESPACE
+    )]
+    temporal_namespace: String,
 
     /// Optional review ID to open directly on startup.
     review_id: Option<String>,
@@ -36,5 +49,10 @@ fn main() -> Result<()> {
         .enable_all()
         .build()
         .context("failed to build Tokio runtime")?;
-    runtime.block_on(runtime::run(cli.url, cli.review_id, resume_token))
+    runtime.block_on(runtime::run(
+        cli.temporal_address,
+        cli.temporal_namespace,
+        cli.review_id,
+        resume_token,
+    ))
 }

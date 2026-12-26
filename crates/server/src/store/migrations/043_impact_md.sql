@@ -1,2 +1,0 @@
-ALTER TABLE review_revisions
-    ADD COLUMN IF NOT EXISTS impact_md TEXT NOT NULL DEFAULT '';

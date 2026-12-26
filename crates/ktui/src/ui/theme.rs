@@ -5,10 +5,11 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Scrollbar, ScrollbarOrientation, ScrollbarState};
 use unicode_segmentation::UnicodeSegmentation;
 
-use crate::api::{
-    ReviewAuditRunStatus, ReviewAuditStatus, ReviewFindingHumanDecision, ReviewFindingSeverity,
-    ReviewFindingTriageStatus, ReviewStatus,
+use krakozhia_protocol::audit::{ReviewAuditRunStatus, ReviewAuditStatus};
+use krakozhia_protocol::finding::{
+    ReviewFindingHumanDecision, ReviewFindingSeverity, ReviewFindingTriageStatus,
 };
+use krakozhia_protocol::review::ReviewStatus;
 
 pub const BG_SURFACE: Color = Color::Rgb(20, 23, 29);
 pub const BG_PANEL: Color = Color::Rgb(28, 32, 40);
@@ -209,14 +210,12 @@ pub const fn review_status_badge(status: ReviewStatus) -> (&'static str, Color) 
         ReviewStatus::ChangesRequested => ("CHNG", FG_WARNING),
         ReviewStatus::Approved => ("APPR", FG_SUCCESS),
         ReviewStatus::Archived => ("ARCH", FG_MUTED),
-        ReviewStatus::Draft => ("DRFT", FG_PURPLE),
     }
 }
 
 /// Returns a short display label and color for an audit status.
 pub const fn audit_status_badge(status: ReviewAuditStatus) -> (&'static str, Color) {
     match status {
-        ReviewAuditStatus::Queued => ("QUEUED", FG_WARNING),
         ReviewAuditStatus::Reviewing => ("REVIEW", FG_ACCENT),
         ReviewAuditStatus::AwaitingTriage => ("TRIAGE", FG_ACCENT),
         ReviewAuditStatus::AwaitingHuman => ("HUMAN", FG_WARNING),

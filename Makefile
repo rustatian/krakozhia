@@ -7,9 +7,9 @@ GIT_SHA = $(shell git rev-parse --short HEAD)
 TAG ?= sha-$(GIT_SHA)
 
 build-push:
-	docker buildx build --builder $(BUILDER) --platform $(PLATFORM) -f Dockerfile -t $(REGISTRY)/server:$(TAG) --push .
-	docker buildx build --builder $(BUILDER) --platform $(PLATFORM) -f deploy/docker/Dockerfile.worker-agy -t $(REGISTRY)/worker-agy:$(TAG) --push .
-	docker buildx build --builder $(BUILDER) --platform $(PLATFORM) -f deploy/docker/Dockerfile.worker-codex -t $(REGISTRY)/worker-codex:$(TAG) --push .
+	docker buildx build --builder $(BUILDER) --platform $(PLATFORM) -f Dockerfile --target kb -t $(REGISTRY)/kb:$(TAG) --push .
+	docker buildx build --builder $(BUILDER) --platform $(PLATFORM) -f Dockerfile --target workflow -t $(REGISTRY)/workflow:$(TAG) --push .
+	docker buildx build --builder $(BUILDER) --platform $(PLATFORM) -f deploy/docker/Dockerfile.worker -t $(REGISTRY)/worker:$(TAG) --push .
 
 install:
 	cargo install --path crates/cli

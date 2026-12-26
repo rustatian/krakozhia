@@ -2,10 +2,11 @@ use std::fmt::{self, Write as _};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use krakozhia_protocol::truncate_utf8;
 use sha2::{Digest as _, Sha256};
 
-pub const OSC_7501_MAX_BYTES: usize = 4096;
-pub const OSC_7577_TOKEN_ENV: &str = "OSC7577_TOKEN";
+const OSC_7501_MAX_BYTES: usize = 4096;
+const OSC_7577_TOKEN_ENV: &str = "OSC7577_TOKEN";
 
 const OSC_7501_PREFIX: &str = "\x1b]7501;";
 const OSC_7577_PREFIX: &str = "\x1b]7577;";
@@ -69,17 +70,6 @@ fn strip_control_chars(input: &str) -> String {
     input.chars().filter(|ch| !ch.is_control()).collect()
 }
 
-fn truncate_utf8_bytes(input: &str, max_bytes: usize) -> &str {
-    if input.len() <= max_bytes {
-        return input;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !input.is_char_boundary(end) {
-        end -= 1;
-    }
-    &input[..end]
-}
-
 fn sanitize_app_name(raw: &str) -> String {
     raw.chars()
         .filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
@@ -119,7 +109,7 @@ pub fn format_osc_7501(report: &RexStatusReport) -> String {
 
     if let Some(title) = &report.title {
         let stripped = strip_control_chars(title);
-        let bounded = truncate_utf8_bytes(&stripped, MAX_TITLE_DECODED_BYTES);
+        let bounded = truncate_utf8(&stripped, MAX_TITLE_DECODED_BYTES);
         if !bounded.is_empty() {
             let encoded = STANDARD.encode(bounded.as_bytes());
             let _ = write!(&mut body, ":title={encoded}");
@@ -134,7 +124,7 @@ pub fn format_osc_7501(report: &RexStatusReport) -> String {
             .min(MAX_MSG_DECODED_BYTES);
         if max_decoded > 0 {
             let stripped = strip_control_chars(msg);
-            let bounded = truncate_utf8_bytes(&stripped, max_decoded);
+            let bounded = truncate_utf8(&stripped, max_decoded);
             if !bounded.is_empty() {
                 let encoded = STANDARD.encode(bounded.as_bytes());
                 let _ = write!(&mut body, ":msg={encoded}");

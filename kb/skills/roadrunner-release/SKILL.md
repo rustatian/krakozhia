@@ -26,7 +26,7 @@ Use this procedure to prepare, publish, and verify a RoadRunner minor or patch r
 
 1. Release in order: shared libraries (`api-go` first if changed) -> core hubs (`logger`, `server`, `rpc`, `jobs`, `status`, `kv`, `metrics`) -> leaf plugins and drivers.
 2. Freeze unrelated merges to `master` while a `release-please` PR is open, because pushing to `master` triggers `release-please` to overwrite curated notes.
-3. Check out `release-please--branches--master` (after `git fetch origin`), curate `CHANGELOG.md` (Section 3), commit with `git commit -s -S -m "docs: update the <repo> v<X.Y.Z> release notes"`, and push without `--force`.
+3. After the user approves curating `release-please` PRs, check out `release-please--branches--master` (after `git fetch origin`), curate `CHANGELOG.md` (Section 3), commit with `git commit -s -S -m "docs: update the <repo> v<X.Y.Z> release notes"`, and push without `--force`.
 4. Update the `release-please` PR body with `gh pr edit <N> --repo roadrunner-server/<repo> --body-file /tmp/<repo>-body.md` and remove `/tmp/<repo>-body.md`.
 5. Verify CI check runs specifically against the **new** commit SHA before merging; never trust passing checks from the bot's earlier commit SHA:
    ```fish
@@ -36,7 +36,7 @@ Use this procedure to prepare, publish, and verify a RoadRunner minor or patch r
    - The curation commit modifies only `CHANGELOG.md`.
    - The immediately preceding commit with identical code already passed macOS CI.
    - All Linux, durability, CodeQL, and linter checks passed on the new HEAD SHA.
-7. Merge approved `release-please` PRs with `gh pr merge <N> --repo roadrunner-server/<repo> --merge --delete-branch --subject "<PR title>"`.
+7. Get explicit user approval, then merge each `release-please` PR with `gh pr merge <N> --repo roadrunner-server/<repo> --merge --delete-branch --subject "<PR title>"`.
 8. Watch the `release-please` workflow triggered by the merge and verify tag `v<X.Y.Z>` and the curated release body (`gh release view v<X.Y.Z> --repo roadrunner-server/<repo> --json tagName,body,publishedAt`) before updating `roadrunner`.
 
 ## 3. Curate `CHANGELOG.md` and `release-please` PR Bodies
@@ -50,7 +50,7 @@ Use this procedure to prepare, publish, and verify a RoadRunner minor or patch r
 
 1. Update root `go.mod` and `tests/go.mod` separately with `env GOWORK=off go get` and `env GOWORK=off go mod tidy`, then run `go work sync`. Keep Go and PHP versions aligned across `go.mod`, `go.work`, `tests/go.mod`, and `.github/workflows/e2e.yml`.
 2. Note for macOS runs: `TestCommandWorkingDir` in `internal/cli/root_test.go` can fail locally on macOS due to `/var` vs `/private/var` symlinks while passing on Linux CI (`Unit tests`). Rely on Linux CI (`Unit tests` and `E2E tests`) as the authoritative gate.
-3. Open the dependency-bump PR (`fix(deps): ...`), assign `@rustatian`, set labels and milestone `vX.Y.Z`, and merge after CI passes. Skip `krakozhia` pre-push reviews on small routine release or dependency PRs unless requested.
+3. Open the dependency-bump PR (`fix(deps): ...`), assign `@rustatian`, set labels and milestone `vX.Y.Z`, get explicit user approval, and merge after CI passes. Skip `krakozhia` pre-push reviews on small routine release or dependency PRs unless requested.
 4. Wait for `release-please.yml` to open or update `chore(master): release X.Y.Z`, curate `CHANGELOG.md` and the PR body (Section 3), and verify every check on the new HEAD SHA, including the separate `CodeQL` check run (not only `Analyze (go)`).
 5. Get explicit user approval and merge with `gh pr merge <N> --repo roadrunner-server/roadrunner --merge --delete-branch --subject "chore(master): release X.Y.Z"`.
 
@@ -73,13 +73,3 @@ Use this procedure to prepare, publish, and verify a RoadRunner minor or patch r
 
 1. Switch every touched local repository back to `master`, run `git pull --ff-only`, delete merged local branches, and remove temporary files from `/tmp`.
 2. Audit open Dependabot alerts across `roadrunner`, `docs`, `velox`, and bundled plugin repositories, and list any deferred PRs or stale plugin tags for follow-up.
-
-## Common Pitfalls
-
-| Pitfall | Correct Action |
-| :--- | :--- |
-| Stale green checks after pushing `CHANGELOG.md` | Query `commits/<NEW_SHA>/check-runs` and wait for every check on the new HEAD SHA. |
-| Merging to `master` while a `release-please` PR is open | Freeze `master` merges until the release PR merges, or re-apply curation afterward. |
-| Broken `---` delimiters in a `release-please` PR body | Keep header, both `---` lines, `## X.Y.Z`, footer, and `autorelease: pending` intact. |
-| `macos-latest` cancelled with `runner_id: 0` and `steps: []` | On a `CHANGELOG.md`-only commit, verify the 3 facts in Section 2.6 instead of re-running macOS. |
-| Mixing root and `tests/` module updates | Run `env GOWORK=off go get` and `go mod tidy` separately in root and `tests/`, then `go work sync`. |

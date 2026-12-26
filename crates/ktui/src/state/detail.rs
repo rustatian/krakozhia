@@ -1,9 +1,8 @@
-use crate::api::{
-    AgentStatus, ReviewAuditDetailResponse, ReviewDetail, ReviewFinding, ReviewSummary,
-    finding_matches_node_filter, run_effective_node_key,
-};
+use krakozhia_protocol::finding::ReviewFinding;
+use krakozhia_protocol::review::ReviewDetail;
 
 use super::guards::is_finding_visible_by_default;
+use super::helpers::finding_matches_node_filter;
 
 /// Tabs available on the review detail screen.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -58,12 +57,6 @@ pub struct DetailState {
     pub show_hidden_findings: bool,
     pub detail_scroll: usize,
     pub overview_scroll: usize,
-    pub agent_status: Option<AgentStatus>,
-    pub watchers: i32,
-    pub(crate) stream_disconnected: bool,
-    pub loading: bool,
-    pub busy: bool,
-    pub error: Option<String>,
 }
 
 impl DetailState {
@@ -80,12 +73,6 @@ impl DetailState {
             show_hidden_findings: false,
             detail_scroll: 0,
             overview_scroll: 0,
-            agent_status: None,
-            watchers: 0,
-            stream_disconnected: false,
-            loading: false,
-            busy: false,
-            error: None,
         }
     }
 
@@ -105,22 +92,6 @@ impl DetailState {
         self.detail = Some(detail);
         self.prune_stale_findings_node_filter();
         self.sync_finding_selection_after_update();
-    }
-
-    /// Applies an audit detail delta when it matches this review and viewed revision.
-    pub fn apply_audit_detail(&mut self, audit_detail: ReviewAuditDetailResponse) -> bool {
-        let Some(detail) = &mut self.detail else {
-            return false;
-        };
-        let matches_review = audit_detail.audit.review_id == detail.review.id;
-        let matches_revision = audit_detail.audit.revision == detail.revision.revision;
-        if !matches_review || !matches_revision {
-            return false;
-        }
-        detail.latest_audit = Some(audit_detail);
-        self.prune_stale_findings_node_filter();
-        self.sync_finding_selection_after_update();
-        true
     }
 
     /// Iterates findings visible under the active audit status, node filter, and hidden toggle.
@@ -153,21 +124,6 @@ impl DetailState {
         }
     }
 
-    /// Applies a review summary delta when it matches this review and current revision.
-    pub fn apply_review_summary_delta(&mut self, summary: ReviewSummary) -> bool {
-        let Some(detail) = &mut self.detail else {
-            return false;
-        };
-        if summary.review.id != detail.review.id
-            || (summary.review.current_revision > 0
-                && summary.review.current_revision != detail.review.current_revision)
-        {
-            return false;
-        }
-        detail.review = summary.review;
-        true
-    }
-
     fn prune_stale_findings_node_filter(&mut self) {
         let Some(filter_key) = self.findings_node_filter.as_deref() else {
             return;
@@ -180,7 +136,7 @@ impl DetailState {
                 audit
                     .runs
                     .iter()
-                    .any(|run| run_effective_node_key(run) == filter_key)
+                    .any(|run| run.node_key.trim() == filter_key)
             });
         if !exists {
             self.findings_node_filter = None;
@@ -190,292 +146,60 @@ impl DetailState {
 
 #[cfg(test)]
 mod tests {
-    use chrono::{DateTime, Utc};
-
     use super::*;
-    use crate::api::{
-        Review, ReviewAudit, ReviewAuditMode, ReviewAuditStatus, ReviewFindingCategory,
-        ReviewFindingHumanDecision, ReviewFindingLikelihood, ReviewFindingSeverity,
-        ReviewFindingSide, ReviewFindingTriageStatus, ReviewRevision, ReviewStatus, RevisionStatus,
-        SnapshotOrigin,
-    };
+    use krakozhia_protocol::audit::{ReviewAudit, ReviewAuditDetailResponse, ReviewAuditStatus};
+    use krakozhia_protocol::finding::ReviewFindingTriageStatus;
+    use krakozhia_protocol::review::Review;
 
-    fn ts() -> DateTime<Utc> {
-        DateTime::from_timestamp(1_000, 0).expect("ts")
-    }
-
-    fn make_detail(current_revision: i32, viewed_revision: i32) -> ReviewDetail {
+    fn detail_with_findings(status: ReviewAuditStatus, count: i64) -> ReviewDetail {
         ReviewDetail {
-            url: String::new(),
-            audit_workflow_url: String::new(),
-            temporal_ui_url: String::new(),
-            agent_online: false,
             review: Review {
                 id: "rev_1".to_string(),
-                project: "krakozhia".to_string(),
-                repo_full_name: String::new(),
-                title: "Demo".to_string(),
-                branch: String::new(),
-                base_ref: String::new(),
-                base_sha: String::new(),
-                design_doc_md: String::new(),
-                status: ReviewStatus::Open,
-                current_revision,
-                created_at: ts(),
-                updated_at: ts(),
+                current_revision: 2,
+                ..Default::default()
             },
-            revisions: Vec::new(),
-            revision: ReviewRevision {
-                review_id: "rev_1".to_string(),
-                revision: viewed_revision,
-                base_sha: String::new(),
-                head_sha: String::new(),
-                summary_md: String::new(),
-                step_summary_md: String::new(),
-                impact_md: String::new(),
-                tests: Vec::new(),
-                diagram: None,
-                diagram_mermaid: String::new(),
-                guidance_from_revision: 0,
-                snapshot_origin: SnapshotOrigin::Commit,
-                status: RevisionStatus::Ready,
-                source_agent: String::new(),
-                created_at: ts(),
-            },
-            files: Vec::new(),
-            files_meta: Vec::new(),
-            latest_audit: None,
-        }
-    }
-
-    fn make_audit_detail(
-        id: &str,
-        review_id: &str,
-        revision: i32,
-        status: ReviewAuditStatus,
-    ) -> ReviewAuditDetailResponse {
-        ReviewAuditDetailResponse {
-            audit: ReviewAudit {
-                id: id.to_string(),
-                review_id: review_id.to_string(),
-                revision,
-                mode: ReviewAuditMode::Full,
-                base_revision: 0,
-                workflow_id: String::new(),
-                workflow_run_id: String::new(),
-                status,
-                triage_summary_md: String::new(),
-                error_message: String::new(),
-                graph_edges: Vec::new(),
-                created_at: ts(),
-                updated_at: ts(),
-            },
-            runs: Vec::new(),
-            findings: Vec::new(),
-            workflow_url: String::new(),
+            latest_audit: Some(ReviewAuditDetailResponse {
+                audit: ReviewAudit {
+                    id: "aud_1".to_string(),
+                    review_id: "rev_1".to_string(),
+                    revision: 2,
+                    status,
+                    ..Default::default()
+                },
+                runs: Vec::new(),
+                findings: (1..=count)
+                    .map(|id| ReviewFinding {
+                        id,
+                        node_key: "general".to_string(),
+                        triage_status: ReviewFindingTriageStatus::Confirmed,
+                        ..Default::default()
+                    })
+                    .collect(),
+            }),
+            ..Default::default()
         }
     }
 
     #[test]
-    fn new_detail_defaults_to_graph() {
-        let state = DetailState::new("rev_1");
-        assert_eq!(state.active_tab, DetailTab::Graph);
-        assert_eq!(DetailTab::ALL.len(), 3);
-    }
-
-    #[test]
-    fn apply_detail_updates_review_id_and_stores_detail() {
+    fn apply_detail_clamps_and_clears_selection_when_findings_change() {
         let mut state = DetailState::new("pending");
-        state.apply_detail(make_detail(3, 3));
+        state.apply_detail(detail_with_findings(ReviewAuditStatus::AwaitingHuman, 3));
         assert_eq!(state.review_id, "rev_1");
-        assert_eq!(state.detail.as_ref().map(|d| d.revision.revision), Some(3));
-    }
-
-    #[test]
-    fn apply_audit_detail_rejects_mismatched_review_id_or_revision() {
-        let mut state = DetailState::new("rev_1");
-        state.apply_detail(make_detail(2, 2));
-
-        assert!(!state.apply_audit_detail(make_audit_detail(
-            "aud_other",
-            "rev_2",
-            2,
-            ReviewAuditStatus::Reviewing,
-        )));
-        assert!(
-            state
-                .detail
-                .as_ref()
-                .and_then(|d| d.latest_audit.as_ref())
-                .is_none()
-        );
-
-        assert!(!state.apply_audit_detail(make_audit_detail(
-            "aud_old",
-            "rev_1",
-            1,
-            ReviewAuditStatus::Reviewing,
-        )));
-
-        assert!(state.apply_audit_detail(make_audit_detail(
-            "aud_ok",
-            "rev_1",
-            2,
-            ReviewAuditStatus::Completed,
-        )));
-        assert_eq!(
-            state
-                .detail
-                .as_ref()
-                .and_then(|d| d.latest_audit.as_ref())
-                .map(|a| a.audit.id.as_str()),
-            Some("aud_ok")
-        );
-    }
-
-    fn make_actionable_finding(id: i64) -> ReviewFinding {
-        ReviewFinding {
-            id,
-            audit_id: "aud_1".to_string(),
-            review_id: "rev_1".to_string(),
-            revision: 2,
-            reviewer: "agy".to_string(),
-            node_key: "agy".to_string(),
-            found_by_nodes: Vec::new(),
-            anchor_verified: None,
-            duplicate_of_id: None,
-            severity: ReviewFindingSeverity::Medium,
-            likelihood: ReviewFindingLikelihood::Medium,
-            category: ReviewFindingCategory::Other,
-            file_path: "src/lib.rs".to_string(),
-            side: ReviewFindingSide::After,
-            start_line: 1,
-            end_line: 1,
-            code_snippet: String::new(),
-            title: format!("Finding {id}"),
-            body_md: String::new(),
-            trigger_md: String::new(),
-            suggested_fix_md: String::new(),
-            references: Vec::new(),
-            triage_status: ReviewFindingTriageStatus::Confirmed,
-            main_agent_note: String::new(),
-            human_decision: ReviewFindingHumanDecision::Pending,
-            fixed_in_revision: 0,
-            created_at: ts(),
-            updated_at: ts(),
-        }
-    }
-
-    #[test]
-    fn apply_audit_detail_resets_selection_and_scroll_when_findings_clear() {
-        for cleared_status in [
-            ReviewAuditStatus::FixesApproved,
-            ReviewAuditStatus::Completed,
-        ] {
-            let mut state = DetailState::new("rev_1");
-            let mut initial = make_detail(2, 2);
-            let mut initial_audit =
-                make_audit_detail("aud_1", "rev_1", 2, ReviewAuditStatus::AwaitingHuman);
-            initial_audit.findings = (1..=3).map(make_actionable_finding).collect();
-            initial.latest_audit = Some(initial_audit);
-            state.apply_detail(initial);
-            assert_eq!(state.visible_findings_iter().count(), 3);
-            state.selected_finding_index = 2;
-            state.detail_scroll = 14;
-
-            let mut cleared_audit = make_audit_detail("aud_1", "rev_1", 2, cleared_status);
-            cleared_audit.findings = (1..=3).map(make_actionable_finding).collect();
-            assert!(state.apply_audit_detail(cleared_audit));
-            assert_eq!(state.visible_findings_iter().count(), 0);
-            assert_eq!(state.selected_finding_index, 0);
-            assert_eq!(state.detail_scroll, 0);
-        }
-    }
-
-    #[test]
-    fn apply_detail_resets_selection_and_scroll_when_findings_clear() {
-        for cleared_status in [
-            ReviewAuditStatus::FixesApproved,
-            ReviewAuditStatus::Completed,
-        ] {
-            let mut state = DetailState::new("rev_1");
-            let mut initial = make_detail(2, 2);
-            let mut initial_audit =
-                make_audit_detail("aud_1", "rev_1", 2, ReviewAuditStatus::AwaitingHuman);
-            initial_audit.findings = (1..=3).map(make_actionable_finding).collect();
-            initial.latest_audit = Some(initial_audit);
-            state.apply_detail(initial);
-            assert_eq!(state.visible_findings_iter().count(), 3);
-            state.selected_finding_index = 2;
-            state.detail_scroll = 11;
-
-            let mut cleared = make_detail(2, 2);
-            let mut cleared_audit = make_audit_detail("aud_1", "rev_1", 2, cleared_status);
-            cleared_audit.findings = (1..=3).map(make_actionable_finding).collect();
-            cleared.latest_audit = Some(cleared_audit);
-            state.apply_detail(cleared);
-            assert_eq!(state.visible_findings_iter().count(), 0);
-            assert_eq!(state.selected_finding_index, 0);
-            assert_eq!(state.detail_scroll, 0);
-        }
-    }
-
-    #[test]
-    fn sync_finding_selection_clamps_on_shrink_in_default_and_hidden_modes() {
-        // Default mode: shrinking from 3 to 1 clamps index 2 -> 0 and resets scroll.
-        let mut state = DetailState::new("rev_1");
-        let mut initial = make_detail(2, 2);
-        let mut audit = make_audit_detail("aud_1", "rev_1", 2, ReviewAuditStatus::AwaitingHuman);
-        audit.findings = (1..=3).map(make_actionable_finding).collect();
-        initial.latest_audit = Some(audit);
-        state.apply_detail(initial);
+        assert_eq!(state.visible_findings_iter().count(), 3);
         state.selected_finding_index = 2;
-        state.detail_scroll = 9;
+        state.detail_scroll = 11;
 
-        let mut shrunk = make_audit_detail("aud_1", "rev_1", 2, ReviewAuditStatus::AwaitingHuman);
-        shrunk.findings = vec![make_actionable_finding(1)];
-        assert!(state.apply_audit_detail(shrunk));
+        state.apply_detail(detail_with_findings(ReviewAuditStatus::FixesApproved, 3));
+        assert_eq!(state.visible_findings_iter().count(), 0);
         assert_eq!(state.selected_finding_index, 0);
         assert_eq!(state.detail_scroll, 0);
 
-        // Hidden mode: clearing status with same 3 findings keeps index and scroll.
-        let mut hidden = DetailState::new("rev_1");
-        hidden.show_hidden_findings = true;
-        let mut hidden_initial = make_detail(2, 2);
-        let mut hidden_audit =
-            make_audit_detail("aud_1", "rev_1", 2, ReviewAuditStatus::AwaitingHuman);
-        hidden_audit.findings = (1..=3).map(make_actionable_finding).collect();
-        hidden_initial.latest_audit = Some(hidden_audit);
-        hidden.apply_detail(hidden_initial);
-        hidden.selected_finding_index = 2;
-        hidden.detail_scroll = 7;
-
-        let mut hidden_cleared =
-            make_audit_detail("aud_1", "rev_1", 2, ReviewAuditStatus::FixesApproved);
-        hidden_cleared.findings = (1..=3).map(make_actionable_finding).collect();
-        assert!(hidden.apply_audit_detail(hidden_cleared));
-        assert_eq!(hidden.selected_finding_index, 2);
-        assert_eq!(hidden.detail_scroll, 7);
-
-        // Hidden mode: shrinking from 4 to 2 clamps index 3 -> 1 and resets scroll.
-        let mut four_audit =
-            make_audit_detail("aud_1", "rev_1", 2, ReviewAuditStatus::AwaitingHuman);
-        four_audit.findings = (1..=4).map(make_actionable_finding).collect();
-        assert!(hidden.apply_audit_detail(four_audit));
-        hidden.selected_finding_index = 3;
-        hidden.detail_scroll = 12;
-
-        let mut two_audit =
-            make_audit_detail("aud_1", "rev_1", 2, ReviewAuditStatus::AwaitingHuman);
-        two_audit.findings = (1..=2).map(make_actionable_finding).collect();
-        assert!(hidden.apply_audit_detail(two_audit));
-        assert_eq!(hidden.selected_finding_index, 1);
-        assert_eq!(hidden.detail_scroll, 0);
-
-        // Hidden mode: shrinking from 2 to 0 resets index and scroll to 0.
-        let empty_audit = make_audit_detail("aud_1", "rev_1", 2, ReviewAuditStatus::AwaitingHuman);
-        assert!(hidden.apply_audit_detail(empty_audit));
-        assert_eq!(hidden.selected_finding_index, 0);
-        assert_eq!(hidden.detail_scroll, 0);
+        state.show_hidden_findings = true;
+        state.apply_detail(detail_with_findings(ReviewAuditStatus::AwaitingHuman, 4));
+        state.selected_finding_index = 3;
+        state.detail_scroll = 9;
+        state.apply_detail(detail_with_findings(ReviewAuditStatus::AwaitingHuman, 2));
+        assert_eq!(state.selected_finding_index, 1);
+        assert_eq!(state.detail_scroll, 0);
     }
 }

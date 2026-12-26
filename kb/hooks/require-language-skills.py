@@ -6,20 +6,18 @@ import os
 import sys
 from pathlib import Path
 
-RUST_EXTENSIONS = frozenset({".rs", ".c", ".h"})
+RUST_EXTENSIONS = frozenset({".rs", ".c", ".h", ".cc", ".cpp", ".cxx", ".hh", ".hpp", ".hxx"})
 RUST_FILENAMES = frozenset({"Cargo.toml"})
 GO_EXTENSIONS = frozenset({".go"})
-GO_FILENAMES = frozenset({"go.mod"})
+GO_FILENAMES = frozenset({"go.mod", "go.work"})
 SWIFT_EXTENSIONS = frozenset({".swift", ".xcconfig", ".pbxproj"})
 
-READ_TOOLS = frozenset({"read_file", "view_file"})
+READ_TOOLS = frozenset({"read_file"})
 SUBAGENT_TOOLS = frozenset({"invoke_subagent", "run_workflow"})
 PATH_ARG_KEYS = ("Path", "path", "TargetFile", "target_file")
 
 SWIFT_DOMAIN_PREFIXES = (
-    ".agents/skills/swiftui-pro/",
     ".agents/skills/swift-concurrency-pro/",
-    ".agents/skills/swift-testing-pro/",
     ".agents/skills/swiftdata-pro/",
     ".agents/skills/xcode-skills/",
 )
@@ -169,8 +167,6 @@ def find_missing(lang: str, reads: set[str], has_swift_skill: bool, has_modern_g
     if lang == "rust":
         if not has_read_suffix(reads, "rust-c-rules/SKILL.md"):
             missing.append("~/.agents/skills/rust-c-rules/SKILL.md")
-        if not has_read_suffix(reads, "rust-best-practices/SKILL.md"):
-            missing.append("~/.agents/skills/rust-best-practices/SKILL.md")
     elif lang == "go":
         if not has_read_suffix(reads, "go-rules/SKILL.md"):
             missing.append("~/.agents/skills/go-rules/SKILL.md")

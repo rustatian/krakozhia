@@ -3,7 +3,7 @@
 [![CI](https://github.com/rustatian/krakozhia/actions/workflows/ci.yaml/badge.svg)](https://github.com/rustatian/krakozhia/actions/workflows/ci.yaml)
 ![Rust 2024](https://img.shields.io/badge/Rust-2024-000000?logo=rust&logoColor=white)
 
-Self-hosted pre-push code review server and hybrid knowledge base with bounded multi-agent Temporal audits, database-backed review skills, a Rust `ratatui` terminal client (`ktui`) for Rex, and plain Markdown rules and skills under `kb/`. Runs as a 5-crate Rust workspace (`edition = "2024"`) deployed to the `wodka` Kubernetes cluster with Zot images, PostgreSQL 19 (`pgvector` and `pg_trgm`), and one HTTP/JSON + SSE listener on port `8080`.
+Self-hosted Temporal-native code review system and hybrid knowledge base. Runs as a 7-crate Rust workspace (`edition = "2024"`) deployed to the `wodka` Kubernetes cluster with Fedora 45 Zot images, Temporal Server, RustFS S3 storage, and PostgreSQL 19 (`pgvector` and `pg_trgm`) for the 4 knowledge base tables.
 
 ## Architecture
 
@@ -11,44 +11,40 @@ Self-hosted pre-push code review server and hybrid knowledge base with bounded m
 
 | Crate | Package / Binary | Purpose |
 | :--- | :--- | :--- |
-| `crates/api` | `krakozhia-api` (lib) | Shared `serde` DTOs, event envelopes, error types, URL normalization, review ID validation, and secret scanner |
-| `crates/server` | `krakozhia-server` | `axum` HTTP/JSON + SSE server on `:8080`, stateless `rmcp` `/mcp` server (13 tools), `sqlx` PostgreSQL store (`pgvector`, `pg_trgm`, `schema_migrations`), Gemini Embedding 2 client, Prometheus metrics, and bounded `temporalio-sdk` workflow worker |
-| `crates/worker` | `krakozhia-worker` | Standalone `temporalio-sdk` activity worker for isolated `agy` and `codex` reviewer pods (`krakozhia-review-agy`, `krakozhia-review-codex`) |
-| `crates/cli` | `krakozhia` | CLI for pushing review snapshots with deterministic `IMPACT.md` analysis, watching SSE events, triggering audits, checking health, syncing review skills, and managing the knowledge base |
-| `crates/ktui` | `ktui` | `ratatui` terminal workbench for Rex over HTTP/JSON and SSE |
+| `crates/protocol` | `krakozhia-protocol` (lib) | Shared `serde` DTOs, `ReviewStep`, `SpecialistLens`, `AuditPlan`, and `ReviewModelConfig` contracts, UTF-8 text helpers, Temporal workflow and activity definitions, and optional `temporal-client` gRPC client (`ReviewTemporalClient`) |
+| `crates/artifacts` | `krakozhia-artifacts` (lib) | RustFS S3 client with env and file-backed credentials, typed keys (`reviews/{id}/rev-{n}-{attempt}.tar.zst`, `skills/bundle.tar.zst`), safe path helpers, and `tar.zst` archive codecs |
+| `crates/kb` | `krakozhia-kb` | Standalone `axum` HTTP server on `:8080` serving `/mcp` (8 KB tools via stateless `rmcp`), `/healthz`, and `/metrics`, backed by PostgreSQL 19 (4 KB tables) and Gemini Embedding 2 with zero Temporal dependencies |
+| `crates/workflow` | `krakozhia-workflow` | Standalone always-on Temporal workflow worker hosting `ReviewWorkflow` and `AuditPassWorkflow` on `krakozhia-review-workflow` with zero SQL, HTTP, or S3 dependencies |
+| `crates/worker` | `krakozhia-worker` | Standalone vendor-agnostic `temporalio-sdk` activity worker serving 8 deterministic review activities on `krakozhia-review-worker`, with worker-owned prompts, strict JSON schemas, disk anchor verification, ETag-cached `skills/bundle.tar.zst`, and inline Temporal outcomes |
+| `crates/cli` | `krakozhia` | CLI for packing full-repo snapshots, uploading them to RustFS, driving `ReviewWorkflow` over Temporal gRPC (`review push`, `triage`, `watch`, `list`), and uploading `skills/bundle.tar.zst` (`skills upload`) |
+| `crates/ktui` | `ktui` | Keyboard-only `ratatui` terminal workbench for Rex connected directly to Temporal Frontend gRPC |
 
-## Interactive Code Reviews
+## Temporal-Native Code Reviews
 
-`krakozhia` hosts interactive pre-push code reviews over plain HTTP/JSON and SSE with zero auth tokens on a private LAN endpoint (`https://kb.lab.rustatian.me`). Each audit runs a one-way multi-agent pipeline orchestrated on Temporal: `Gate -> Planner + Codex -> Specialists -> Synthesizer -> Main Agent Triage -> Human Fix Queue -> Approve`.
+Temporal `ReviewWorkflow` (`review-{review_id}`) is the single source of truth for code reviews. Each revision audit pass runs as a child workflow `AuditPassWorkflow` (`audit-{review_id}-{audit_id}`) that signals live run snapshots back to `ReviewWorkflow`. Open reviews remain active until approved or archived, and closed reviews follow the Temporal namespace 7-day retention window (`168h0m0s`).
 
-1. Run `krakozhia review push` on a feature branch to upload Git diffs, full before/after file snapshots, and a deterministic tree-sitter `IMPACT.md` graph into `review_files` and `review_revisions.impact_md` as a draft revision over HTTP/JSON (responses accept gzip compression, and the server decompresses gzip requests). Pass `--json` to read `affected_tests` in the JSON response, or run `krakozhia review impact [--json]` offline to inspect untouched callers and tests before pushing. Pass `--design-doc <file.md>` to store a secret-scanned inline design document in `reviews.design_doc_md`.
-2. Call MCP `save_review_notes` to attach `summary_md` for `Base -> HEAD`, `step_summary_md` for `Rev N -> Rev N+1` on revision 2 and later, test results, optional inline `design_doc_md`, and an optional structured `diagram`. Promoting Revision 1 marks the revision ready, returns its `https://kb.lab.rustatian.me/reviews/<id>` link, and starts a bounded Temporal `ReviewAuditWorkflow` when `KRAKOZHIA_TEMPORAL_ADDRESS` is set. Promoting Revision 2 or later starts a delta audit against the latest audited prior revision when one exists. Pass `skip_audit: true` to opt out.
-3. Run `krakozhia review watch --timeout 0 <id>` to receive AI triage wakeups, approved fix lists, and status changes over the SSE event stream.
-4. Read findings with MCP `get_review_findings`, verify each claim against the real code, and submit a deduplicated triage shortlist via `triage_review_findings`. After you apply approved fixes, push revision N+1, call `save_review_notes` with `step_summary_md`, and call `mark_findings_fixed`.
+- **Queries, updates, and signals**: `ReviewWorkflow` exposes `#[query] get_state` for the full `ReviewWorkflowState`, 5 validated `#[update]` handlers (`push_revision`, `submit_triage`, `submit_fix_plan`, `update_status`, `cancel_audit`), and the `audit_progress` signal used by `AuditPassWorkflow` to stream live graph updates.
+- **Visibility memos**: `ReviewWorkflow` updates memo key `summary` (`ReviewSummary`) on initialization, plan completion, each step completion, and updates so `ktui` and `krakozhia review list` read all reviews in one `list_workflows` RPC.
+- **Inline activity results and timeouts**: All 8 worker activities (`plan_review`, `review_general`, 5 typed specialists, and `synthesize_findings`) return `PlanOutcome`, `StepOutcome`, and `SynthesisOutcome` directly through Temporal with `ScheduleAndStartToClose` timeouts (`15m`/`5m` for planner and synthesizer, `45m`/`20m` for reviewers) and non-retryable `AuthExpired` and `InvalidInput` errors.
+- **Model configuration**: Every review step defaults to `gemini-4-neon-high`, configurable per review through `ReviewModelConfig` (`--model` on `krakozhia review push`).
+- **Two RustFS object patterns with automatic expiry**: RustFS bucket `krakozhia` stores only `reviews/{review_id}/rev-{revision}-{attempt}.tar.zst` (containing `meta.json`, `diff.patch`, full tracked `repo/`, and pre-change `before/`) and `skills/bundle.tar.zst` (containing `manifest.json` and review skills). An S3 lifecycle rule automatically expires `reviews/` objects after 14 days while keeping `skills/` permanent.
 
-Use `lazygit` or local git tools to view line-by-line diffs outside `ktui`.
+Workflow sequence:
 
-The database uses 13 PostgreSQL 19 tables: 9 review and skill tables (`reviews`, `review_revisions`, `review_files`, `review_audits`, `review_audit_runs`, `review_findings`, `review_audit_prompt_history`, `review_skills`, `review_skill_files`) and 4 knowledge base tables (`kb_projects`, `kb_documents`, `kb_chunks`, `kb_benchmarks`). `review_revisions.impact_md` stores optional impact context materialized as `IMPACT.md` inside worker snapshots. The migrator uses `schema_migrations` with a session-level `pg_advisory_lock`.
+1. Run `krakozhia review push` on a feature branch. The CLI collects the full tracked repository (`git cat-file --batch` for commits, direct filesystem reads for `--working-tree`), `before/` contents for changed files, and `diff.patch`, evaluates the Stage 0 diff gate locally, uploads `reviews/{id}/rev-{n}-{attempt}.tar.zst` to RustFS, starts or updates `ReviewWorkflow`, and polls every 2 seconds until the audit finishes (`awaiting_triage`, `awaiting_human`, `failed`, or closed).
+2. `ReviewWorkflow` spawns `AuditPassWorkflow` for the active revision. Tiny diffs run `review_general` directly on `krakozhia-review-worker`. Larger diffs run `plan_review` to select 1 to 4 typed specialist activities (`review_correctness_security`, `review_standards_simplification`, `review_tests_verification`, `review_performance_systems`, `review_infra_ops`), verify anchors directly against `repo/` and `before/`, and run `synthesize_findings` when findings exist.
+3. Inspect the returned findings against real code, then run `krakozhia review triage <id> --file triage.json` (or `--stdin`) to submit verdicts and wait for the human decision in `ktui`.
+4. Approve findings in `ktui` (`S:Send Confirmed`), apply only the approved fixes, push Revision `N+1` with `krakozhia review push --review <id> --fixed <ids>`, and repeat until the human approves (`a:Approve`) or archives (`A:Archive`) the review in `ktui`.
 
-When `KRAKOZHIA_TEMPORAL_ADDRESS` is set on `krakozhia-server`, the server runs the `krakozhia-review-workflow` worker in-process. `ReviewAuditWorkflow` (`review-audit-{audit_id}`) exits immediately after finalization. Node retries run as a separate bounded `RetryAuditNodeWorkflow` (`review-audit-{audit_id}-retry`).
-
-- **Stage 0 (Gate)**: The `gate` server activity counts non-doc changed files and lines, builds deterministic file bundles (`B1`, `B2`, ...), and matches database-backed review skills. Small diffs skip the planner and run `codex:full` and `agy:general` in parallel.
-- **Stage 1 (Plan and Specialists)**: On larger diffs, `planner` runs in parallel with `codex:full` and selects 1 to 4 specialist lenses from the fixed 5-lens catalog (`agy:correctness-security`, `agy:standards-simplification`, `agy:tests-verification`, `agy:performance-systems`, `agy:infra-ops`), or falls back deterministically when planning fails.
-- **Stage 2 (Verify and Synthesize)**: The `validate_anchors` server activity verifies anchors deterministically in Rust. When a finding reports a broken untouched file, it must anchor on the causing diff line inside `files/<path>` (`anchor_verified = true`) and cite the broken untouched `file:line` in `references[]`. When raw findings are non-zero and `agy` is enabled, `synthesizer` clusters duplicates (`duplicate_of_id`, `found_by_nodes`) and auto-dismisses unrecoverable or previously dismissed findings while preserving valid untouched-file regressions.
-- **Isolated Kubernetes workers**: `krakozhia-worker` runs pinned `agy` (`1.6.1-5833254750781440`) and `codex` (`rust-v0.179.0`) CLIs inside `debian:bookworm-slim` containers as UID/GID `65532:65532` with `tini` as PID 1. Workers create isolated home directories under `--work-root`, symlink only required auth files, pass an allowlisted environment to child CLIs, sync back rotated auth files atomically, and materialize snapshots plus `IMPACT.md` from `GET /api/v1/audits/{audit_id}/context`. Workers receive no database DSN, API token, or GitHub token.
-- **Graceful shutdown**: On `SIGTERM`, `krakozhia-server` and `krakozhia-worker` stop accepting new work and drain cleanly.
+Isolated Kubernetes workers run inside `registry.fedoraproject.org/fedora-minimal:45` containers as UID/GID `65532:65532` with `/usr/bin/tini` as PID 1, `--concurrency 1`, and KEDA autoscaling on `krakozhia-review-worker`. Workers cache `skills/bundle.tar.zst` by RustFS ETag, read S3 credentials from mounted secret files (`KRAKOZHIA_S3_ACCESS_KEY_FILE` and `KRAKOZHIA_S3_SECRET_KEY_FILE`), extract each snapshot into an ephemeral job directory with `cwd = repo/`, run `rg` and `git` directly against the full repository, and receive no database DSN, API token, or GitHub token.
 
 ## Hybrid Knowledge Base
 
-`krakozhia` stores project metadata, parent and child project hierarchies, prose documents and notes, and benchmark records in PostgreSQL 19 (`044_kb_schema.sql`). `AGENTS.md`, rules, learnings, and skills remain plain Git-tracked Markdown under `kb/`.
+`krakozhia-kb` serves only the hybrid knowledge base on `:8080` (`/mcp`, `/healthz`, `/metrics`) with zero Temporal dependencies. PostgreSQL 19 keeps only the 4 knowledge base tables (`kb_projects`, `kb_documents`, `kb_chunks`, `kb_benchmarks`) defined in `crates/kb/src/store/migrations/044_kb_schema.sql`.
 
-- **Chunking and embeddings**: Documents split on heading boundaries (about 1,500 chars with 200-char overlap within one heading section, keeping fenced code blocks intact). When `GEMINI_API_KEY` is set on `krakozhia-server`, each chunk embeds individually with `gemini-embedding-2` (`outputDimensionality: 1536`, max 8 concurrent requests, 10 s timeout). Unchanged `(project_slug, source_ref, content_sha256, title)` documents with `embedding_model = "gemini-embedding-2"` skip re-embedding.
-- **Hybrid retrieval and fallback**: `search_kb` runs one SQL query inside a transaction combining `pgvector` HNSW cosine search (`SET LOCAL hnsw.iterative_scan = relaxed_order`), PostgreSQL `tsvector` FTS (`websearch_to_tsquery`), and `pg_trgm` word-similarity fallback (`c.content %> $q` with `SET LOCAL pg_trgm.word_similarity_threshold = 0.3` when FTS returns fewer than 10 hits). Results fuse with Reciprocal Rank Fusion (`1 / (60 + rank)`) and deduplicate per document. When `GEMINI_API_KEY` is unset or an embedding call fails, writes and searches fall back automatically to FTS and `pg_trgm` and return a warning.
+- **Chunking and embeddings**: Documents split on heading boundaries (about 1,500 chars with 200-char overlap within one heading section, keeping fenced code blocks intact). When `GEMINI_API_KEY` is set on `krakozhia-kb`, each chunk embeds individually with `gemini-embedding-2` (`outputDimensionality: 1536`, max 8 concurrent requests, 10 s timeout). Unchanged `(project_slug, source_ref, content_sha256, title)` documents with `embedding_model = "gemini-embedding-2"` skip re-embedding.
+- **Hybrid retrieval and fallback**: `kb_search` runs one SQL query inside a transaction combining `pgvector` HNSW cosine search (`SET LOCAL hnsw.iterative_scan = relaxed_order`), PostgreSQL `tsvector` FTS (`websearch_to_tsquery`), and `pg_trgm` word-similarity fallback (`c.content %> $q` with `SET LOCAL pg_trgm.word_similarity_threshold = 0.3` when FTS returns fewer than 10 hits). Results fuse with Reciprocal Rank Fusion (`1 / (60 + rank)`) and deduplicate per document. When `GEMINI_API_KEY` is unset or an embedding call fails, writes and searches fall back automatically to FTS and `pg_trgm` and return a warning.
 - **Benchmark tracking**: Record structured JSON metrics with commit, branch, environment, and parameters. Query and compare results against a `baseline_id` or `baseline_commit_sha` to compute numeric deltas and percent changes.
-
-## Database-Backed Review Skills
-
-Multi-file review skills live in PostgreSQL (`review_skills` and `review_skill_files`) so workers receive the exact skill set for each audit. Use `krakozhia skills sync` to validate `SKILL.md` YAML frontmatter, upload skill directories with optional per-skill `overlay_md`, and scope skills by project, language, path pattern, and lens. `GET /api/v1/audits/{audit_id}/context` returns only enabled skills matching the reviewed diff and lens. Workers cache synced skills on disk by SHA-256 content hash and remove stale directories after active workspaces close.
 
 ## Plain Markdown Rules and Skills (`kb/`)
 
@@ -57,103 +53,102 @@ Personal engineering rules and domain skills live as plain Git-tracked Markdown 
 - `kb/AGENTS.md`: compact always-on global rules (symlink to `~/.gemini/AGENTS.md`).
 - `kb/rules/language-skills.md`: compact always-on rule for loading Rust, Go, and Swift skills and passing exact paths to subagents (symlink to `~/.gemini/config/rules/language-skills.md`).
 - `kb/hooks/require-language-skills.py`: `PreToolUse` hook that blocks Rust, Go, and Swift edits until the required skills are loaded in the current context (symlink to `~/.gemini/config/hooks/require-language-skills.py`).
-- `kb/skills/<name>/SKILL.md`: focused on-demand skills for Go, Rust/C, Python, Swift, docs/PR rules, Rapira, Redlamp, and RoadRunner (symlink into `~/.agents/skills/<name>`).
-- `kb/overlays/<name>.md`: per-skill overlay notes appended to database-backed review skills during sync.
-- `kb/sync-review-skills.sh`: POSIX shell script that deletes obsolete review skills and syncs 35 curated personal, domain, and Xcode review skills into PostgreSQL.
-- `skills/krakozhia/SKILL.md`: lean MCP and CLI workflow skill for pre-push code reviews.
+- `kb/skills/<name>/SKILL.md`: focused on-demand skills for Go, Rust/C, Python, Swift, docs/PR rules, Rapira, Rapira releases, Redlamp, RoadRunner, and RoadRunner releases (symlink into `~/.agents/skills/<name>`).
+- `kb/review-skills.json`: manifest describing packaged skills for `krakozhia skills upload`.
+- `kb/sync-review-skills.sh`: minimal POSIX shell wrapper invoking `krakozhia skills upload --manifest kb/review-skills.json "$@"`.
+- `skills/krakozhia/SKILL.md`: lean workflow skill for Temporal-native code reviews and the KB MCP server.
 
-## Interfaces
+## LAN Endpoints
 
-All traffic uses one HTTP/JSON + SSE listener on container port `8080`, exposed over LAN TLS at `https://kb.lab.rustatian.me` with no auth tokens.
+All traffic uses private LAN TLS routes. KB HTTP/MCP and Temporal gRPC require no auth tokens; RustFS S3 requests use SigV4 credentials (`KRAKOZHIA_S3_ACCESS_KEY` / `KRAKOZHIA_S3_SECRET_KEY` or their `*_FILE` paths).
 
-| Endpoint | Auth | Purpose |
+| Endpoint | Target | Purpose |
 | :--- | :--- | :--- |
-| `https://kb.lab.rustatian.me/mcp` | None | Stateless Streamable HTTP MCP server exposing 13 tools: 5 review tools (`save_review_notes`, `get_review`, `get_review_findings`, `triage_review_findings`, `mark_findings_fixed`) and 8 knowledge base tools (`kb_list_projects`, `kb_upsert_project`, `kb_save_doc`, `kb_get_doc`, `kb_list_docs`, `kb_search`, `kb_record_benchmark`, `kb_query_benchmarks`) |
-| `https://kb.lab.rustatian.me/api/v1/*` | None | REST JSON endpoints and SSE streams (`/api/v1/workspace/events`, `/api/v1/reviews/{id}/events`, `/api/v1/kb/*`) for `ktui`, `krakozhia`, and `krakozhia-worker` |
-| `https://kb.lab.rustatian.me/reviews/{id}` | None | Plain-text review link that prints `Open this review in Rex: ktui <id>` |
-| `https://kb.lab.rustatian.me/healthz`, `/metrics` | None | Health probe and Prometheus metrics (`krakozhia_http_requests_total`, `krakozhia_records_total` for `reviews`, `kb_documents`, and `kb_benchmarks`) |
+| `https://kb.lab.rustatian.me/mcp` | `krakozhia-kb` (`svc krakozhia:8080`) | Stateless Streamable HTTP MCP server exposing 8 KB tools (`kb_list_projects`, `kb_upsert_project`, `kb_save_doc`, `kb_get_doc`, `kb_list_docs`, `kb_search`, `kb_record_benchmark`, `kb_query_benchmarks`) |
+| `https://kb.lab.rustatian.me/healthz` | `krakozhia-kb` (`svc krakozhia:8080`) | PostgreSQL readiness check and Prometheus `/metrics` |
+| `https://temporal-grpc.lab.rustatian.me` | `temporal-frontend-h2c:7233` | Temporal Frontend gRPC (`HTTPRoute` over `h2c`) used by `krakozhia` CLI and `ktui` |
+| `https://s3.lab.rustatian.me` | `rustfs:9000` | RustFS S3 (`HTTPRoute`, SigV4 credentials) used by `krakozhia` CLI (`review push`, `skills upload`) |
 
 ## Build, Install, and Test (`Makefile`)
 
-Images build for `linux/amd64` on the `wodka` remote BuildKit builder and push to Zot (`registry.lab.rustatian.me/krakozhia/{server,worker-agy,worker-codex}:sha-<short>`). Only `krakozhia` and `ktui` install on macOS.
+Images build from `registry.fedoraproject.org/fedora-minimal:45` for `linux/amd64` on the `wodka` remote BuildKit builder and push to Zot (`registry.lab.rustatian.me/krakozhia/{kb,workflow,worker}:sha-<short>`). Only `krakozhia` and `ktui` install on macOS.
 
 | Target | Purpose |
 | :--- | :--- |
-| `make build-push` | Build and push `server`, `worker-agy`, and `worker-codex` images to Zot via `docker buildx build --builder wodka --platform linux/amd64 --push` |
+| `make build-push` | Build and push `kb` (`Dockerfile --target kb`), `workflow` (`Dockerfile --target workflow`), and `worker` (`deploy/docker/Dockerfile.worker`) images to Zot via `docker buildx build --builder wodka --platform linux/amd64 --push` |
 | `make install` | Install `krakozhia` (`crates/cli`) and `ktui` (`crates/ktui`) with `cargo install --path` |
-| `make sync-skills` | Run `sh kb/sync-review-skills.sh` to sync the 35 review skills into PostgreSQL |
+| `make sync-skills` | Run `sh kb/sync-review-skills.sh` to pack and upload `skills/bundle.tar.zst` to RustFS |
 | `make test` | Run `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, and `kb/hooks` Python unit tests |
 
-To run PostgreSQL integration tests locally, start a `pgvector/pgvector:pg19` instance and pass `KRAKOZHIA_TEST_DSN`:
+To run PostgreSQL integration tests locally, start a `pgvector/pgvector:pg19` instance on a free localhost port and pass `KRAKOZHIA_TEST_DSN`:
 
 ```sh
-env KRAKOZHIA_TEST_DSN=postgres://postgres:test@127.0.0.1:5432/krakozhia_test?sslmode=disable make test
-```
-
-## CLI and Client Configuration
-
-`krakozhia` and `ktui` resolve the server URL in this order:
-
-1. `--url` flag
-2. `KRAKOZHIA_URL` environment variable
-3. Config file (`KRAKOZHIA_CONFIG`, else `~/Library/Application Support/krakozhia/config.json`, else `~/.config/krakozhia/config.json`)
-4. Default: `https://kb.lab.rustatian.me`
-
-Both clients accept `https://` and `http://` base URLs and ignore legacy `token` and `grpc_url` keys in existing config files.
-
-```json
-{
-  "url": "https://kb.lab.rustatian.me",
-  "source_agent": "antigravity"
-}
+env KRAKOZHIA_TEST_DSN=postgres://postgres:postgres@127.0.0.1:15439/krakozhia make test
 ```
 
 ## Terminal UI (`ktui` for Rex)
 
-`ktui` connects to HTTP/JSON and SSE endpoints at `https://kb.lab.rustatian.me`. The inbox groups active reviews (`Open`, `ChangesRequested`, `Draft`) above `Approved` and `Archived` reviews and holds all lifecycle controls (`a:Approve`, `A:Archive`, `x:Cancel`, `D:Del`). The detail view opens the latest ready revision with 3 tabs (`Graph`, `Findings`, and `Overview`) plus modal overlays.
+`ktui` connects directly to Temporal Frontend gRPC (`https://temporal-grpc.lab.rustatian.me` by default) with no HTTP server or SSE dependency. It starts immediately even when Temporal is unreachable and reconnects lazily on poll ticks or `r:Refresh`. It polls `list_workflows` every 3 seconds on the inbox (and every 10 seconds while on a review detail screen to surface newly pushed reviews), plus `get_state` every 1.5 seconds during active audits and 5 seconds when idle.
 
-Key controls and live refresh behavior:
-
-- `1:Graph` is read-only and displays node cards in columns without connector lines or arrows; press `Enter` or double-click an eligible node to filter `2:Findings`.
-- `2:Findings` provides `S:Send Confirmed` to submit all confirmed primary unfixed findings in one call (`use_queued: false`), then hides sent and completed findings by default until you press `h`.
-- `Finding Detail` displays syntax-highlighted framed code cards, section dividers, line numbers, scrollbars, and a reusable render cache for smooth scrolling and spinner ticks.
-- `3:Overview` displays the scrollable revision summary without a `Tests` table, supports vertical keyboard (`j`/`k`, arrows, `PgUp`/`PgDn`, `Home`/`End`, `g`/`G`) and mouse-wheel scrolling with `[N%]` progress indicators, and opens the Design Doc modal with `d`.
-- Live SSE streams refresh the inbox and detail views automatically when a review or revision arrives.
-
-`ktui` integrates directly with Rex:
-
-- Emits `OSC 7501` status sequences bounded to 4096 bytes for `idle`, `working`, `blocked`, `done`, `error`, and `clear` states.
-- Captures and removes `OSC7577_TOKEN` from the process environment at single-threaded startup before creating threads or child processes, and emits signed `OSC 7577` resume records with `mac=<sha256>` appended last.
+- `Inbox` shows a full-height reviews table with 6 status tabs (`Active`, `Open`, `Changes`, `Approved`, `Archived`, `All`) and keyboard controls (`a:Approve`, `A:Archive`, `x:Cancel`, `D:Del`, `/:Filter`, `r:Refresh`).
+- `1:Graph` groups runs into 3 fixed columns (`Planner`, `Specialists`/`Reviewers`, `Synthesizer`), shows failed audit `error_message` details, and filters `2:Findings` when you press `Enter` on a completed reviewer or specialist node.
+- `2:Findings` provides `S:Send Confirmed` to call `submit_fix_plan` with all confirmed primary unfixed findings when the audit is `awaiting_human`, then hides sent and completed findings until you press `h`.
+- `3:Overview` displays the scrollable step and revision summaries.
+- Rex integration emits `OSC 7501` status updates and signed `OSC 7577` resume records.
 
 ```sh
 cargo install --path crates/ktui
-ktui --url https://kb.lab.rustatian.me
+ktui --temporal-address https://temporal-grpc.lab.rustatian.me
 ```
 
 ## CLI Reference
 
 | Command | Purpose |
 | :--- | :--- |
-| `krakozhia [--url URL] help [command...]` | Show grouped CLI help or command details without requiring config |
-| `krakozhia healthcheck [--url URL]` | Send a GET request to `--url` (or `<server>/healthz`) and exit `0` only on HTTP `200` |
-| `krakozhia review <push\|impact\|list\|watch\|audit\|delete> [options]` | Push pre-push snapshots with `IMPACT.md` (optional `--design-doc <file.md>`), inspect impacted untouched callers and tests offline (`impact [--json]`), list reviews, watch live SSE events, trigger audits, or delete a review |
-| `krakozhia skills <sync\|list\|show\|delete> [options]` | Validate and sync multi-file review skills to PostgreSQL with optional overlays and scope metadata, or list, inspect, and delete stored skills |
-| `krakozhia kb <projects\|docs\|search\|bench> [options]` | Manage knowledge base project hierarchies, save/get/list/delete docs and notes, run hybrid search, and record/list/compare benchmarks |
+| `krakozhia [--temporal-address URL] [--temporal-namespace NS] [--temporal-task-queue Q] [--s3-endpoint URL] help [command...]` | Show grouped CLI help or command details |
+| `krakozhia review push [--review ID] [--project P] [--base REF] [--range A..B] [--working-tree] [--title TEXT] [--summary TEXT \| --summary-file FILE] [--step-summary TEXT] [--model MODEL] [--fixed IDS] [--no-wait] [--timeout DUR] [--json]` | Pack full-repo snapshot, upload to RustFS, start or update `ReviewWorkflow`, and wait for audit completion |
+| `krakozhia review triage <id> [--audit-id ID] (--file PATH \| --stdin) [--no-wait] [--timeout DUR] [--json]` | Submit verified triage verdicts and wait for the human decision |
+| `krakozhia review watch <id> [--timeout DUR] [--ignore-approved]` | Poll `get_state` until the next actionable phase or status change |
+| `krakozhia review list [--project P] [--status S] [-k N] [--json]` | List reviews from Temporal Visibility memos |
+| `krakozhia skills upload [--manifest kb/review-skills.json] [--dry-run] [--json]` | Validate and upload `skills/bundle.tar.zst` to RustFS |
 
 <details>
-<summary><strong>Server environment variables (<code>krakozhia-server</code>)</strong></summary>
+<summary><strong>CLI environment variables (<code>krakozhia</code>)</strong></summary>
 
 | Variable | Default | Purpose |
 | :--- | :--- | :--- |
-| `KRAKOZHIA_DB_DSN` | required | PostgreSQL connection string (direct session for `pg_advisory_lock`) |
+| `KRAKOZHIA_TEMPORAL_ADDRESS` | `https://temporal-grpc.lab.rustatian.me` | Temporal Frontend gRPC endpoint (`--temporal-address` overrides) |
+| `KRAKOZHIA_TEMPORAL_NAMESPACE` | `default` | Temporal namespace (`--temporal-namespace` overrides) |
+| `KRAKOZHIA_TEMPORAL_TASK_QUEUE` | `krakozhia-review-workflow` | Temporal workflow task queue (`--temporal-task-queue` overrides) |
+| `KRAKOZHIA_S3_ENDPOINT` | `https://s3.lab.rustatian.me` | RustFS S3 endpoint (`--s3-endpoint` overrides) |
+| `KRAKOZHIA_S3_BUCKET` | `krakozhia` | RustFS bucket name |
+| `KRAKOZHIA_S3_REGION` | `us-east-1` | S3 signing region for RustFS requests |
+| `KRAKOZHIA_S3_ACCESS_KEY` / `KRAKOZHIA_S3_ACCESS_KEY_FILE` | required for S3 commands | RustFS SigV4 access key (or path to file containing it) for `review push` and `skills upload` |
+| `KRAKOZHIA_S3_SECRET_KEY` / `KRAKOZHIA_S3_SECRET_KEY_FILE` | required for S3 commands | RustFS SigV4 secret key (or path to file containing it) for `review push` and `skills upload` |
+| `AGENTS_SKILLS` | `~/.agents/skills` | Local skills root referenced by `$AGENTS_SKILLS` entries in `kb/review-skills.json` |
+
+</details>
+
+<details>
+<summary><strong>Knowledge Base server environment variables (<code>krakozhia-kb</code>)</strong></summary>
+
+| Variable | Default | Purpose |
+| :--- | :--- | :--- |
+| `KRAKOZHIA_DB_DSN` | required | PostgreSQL connection string for the 4 KB tables |
 | `KRAKOZHIA_LISTEN` | `127.0.0.1:8080` (`0.0.0.0:8080` in container) | HTTP listen address |
-| `KRAKOZHIA_PUBLIC_URL` | `https://kb.lab.rustatian.me` | Canonical base URL for review links |
-| `KRAKOZHIA_TEMPORAL_ADDRESS` | empty | Optional Temporal frontend `host:port` for bounded review audit workflows |
-| `KRAKOZHIA_TEMPORAL_NAMESPACE` | `default` | Temporal namespace for review audit workflows |
-| `KRAKOZHIA_TEMPORAL_TASK_QUEUE` | `krakozhia-review-workflow` | Temporal workflow task queue name |
-| `KRAKOZHIA_TEMPORAL_UI_URL` | empty | Optional Temporal Web UI base URL for workflow deep links |
 | `GEMINI_API_KEY` | empty | Optional Gemini API key for `gemini-embedding-2` knowledge base embeddings (unset uses FTS and `pg_trgm` fallback) |
 | `KRAKOZHIA_GEMINI_BASE_URL` | `https://generativelanguage.googleapis.com` | Optional override for the Gemini Embedding REST endpoint |
+
+</details>
+
+<details>
+<summary><strong>Workflow host environment variables (<code>krakozhia-workflow</code>)</strong></summary>
+
+| Variable | Default | Purpose |
+| :--- | :--- | :--- |
+| `KRAKOZHIA_TEMPORAL_ADDRESS` | required | Temporal frontend gRPC URL for hosting `ReviewWorkflow` and `AuditPassWorkflow` |
+| `KRAKOZHIA_TEMPORAL_NAMESPACE` | `default` | Temporal namespace for workflows |
+| `KRAKOZHIA_TEMPORAL_TASK_QUEUE` | `krakozhia-review-workflow` | Temporal workflow task queue name |
 
 </details>
 
@@ -162,21 +157,25 @@ ktui --url https://kb.lab.rustatian.me
 
 | Flag / Variable | Default | Purpose |
 | :--- | :--- | :--- |
-| `--temporal-address` / `KRAKOZHIA_TEMPORAL_ADDRESS` | required | Temporal frontend `host:port` |
+| `--temporal-address` / `KRAKOZHIA_TEMPORAL_ADDRESS` | required | Temporal frontend gRPC URL (enables native-root TLS for `https://`) |
 | `--temporal-namespace` / `KRAKOZHIA_TEMPORAL_NAMESPACE` | `default` | Temporal namespace |
-| `--url` / `KRAKOZHIA_URL` | `https://kb.lab.rustatian.me` | Krakozhia HTTP server base URL |
-| `--reviewer-queue-prefix` / `KRAKOZHIA_REVIEWER_QUEUE_PREFIX` | `krakozhia-review` | Prefix for reviewer activity queues (`<prefix>-agy`, `<prefix>-codex`) |
-| `--reviewers` | `agy,codex` | Comma-separated reviewer backends (`agy`, `codex`, or `agy,codex`) |
-| `--work-root` | `/work` | Root directory for isolated homes, skill cache, and materialized snapshots |
-| `--agy-cmd`, `--agy-mode`, `--agy-concurrency` | `agy`, `plan`, `2` | `agy` executable path, mode flag, and activity concurrency |
-| `--codex-cmd`, `--codex-concurrency` | `codex`, `1` | `codex` executable path and activity concurrency (keep `1` for `auth.json` rotation) |
-| `AGY_CLI_ALLOW_AUTO_AGENT_MODE_WITHOUT_SANDBOX` | unset | Forwarded to `agy` when set |
+| `--task-queue` / `KRAKOZHIA_WORKER_TASK_QUEUE` | `krakozhia-review-worker` | Temporal activity task queue name |
+| `--concurrency` | `1` | Maximum concurrent review activities per worker pod |
+| `--work-root` | `/work` | Root directory for cached skills bundle and ephemeral full-repo jobs |
+| `--cli-bin` / `KRAKOZHIA_CLI_BIN` | `agy` | Reviewer CLI executable name or path |
+| `--cli-mode` / `KRAKOZHIA_CLI_MODE` | `plan` | Reviewer CLI mode flag passed to the binary |
+| `--cli-arg` | empty | Additional constant argument passed to every CLI invocation (repeatable) |
+| `KRAKOZHIA_S3_ENDPOINT` | required | RustFS S3 endpoint URL (for example `http://rustfs.krakozhia.svc.cluster.local:9000`) |
+| `KRAKOZHIA_S3_BUCKET` | `krakozhia` | RustFS bucket name for full-repo snapshots and `skills/bundle.tar.zst` |
+| `KRAKOZHIA_S3_REGION` | `us-east-1` | S3 signing region for RustFS requests |
+| `KRAKOZHIA_S3_ACCESS_KEY_FILE` / `KRAKOZHIA_S3_ACCESS_KEY` | required | Path to mounted RustFS access key file (or direct value) |
+| `KRAKOZHIA_S3_SECRET_KEY_FILE` / `KRAKOZHIA_S3_SECRET_KEY` | required | Path to mounted RustFS secret key file (or direct value) |
 
 </details>
 
 ## MCP Client Setup
 
-All MCP clients connect to `https://kb.lab.rustatian.me/mcp` with no authorization header.
+All MCP clients connect to `https://kb.lab.rustatian.me/mcp` with no authorization header for the 8 knowledge base tools.
 
 <details open>
 <summary><strong>Claude Code</strong></summary>

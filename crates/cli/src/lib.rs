@@ -1,32 +1,35 @@
-//! Command-line client for Krakozhia code reviews, review skills, and knowledge base.
+//! Command-line client for Krakozhia Temporal-native code reviews and skills bundle uploads.
 
-pub mod client;
 pub mod gitdiff;
-pub mod impact;
-pub mod kb;
 pub mod review;
 pub mod skills;
 
-use std::fs;
 use std::io::Write;
-use std::path::Path;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use krakozhia_api::url::{default_config_candidates, resolve_server_url};
-use serde::Deserialize;
+use krakozhia_artifacts::{ArtifactStore, S3Config};
+use krakozhia_protocol::temporal::{
+    DEFAULT_TEMPORAL_ADDRESS, DEFAULT_TEMPORAL_NAMESPACE, WORKFLOW_QUEUE,
+};
+use krakozhia_protocol::temporal_client::ReviewTemporalClient;
 
-use crate::client::CliClient;
-use crate::kb::KbCommand;
 use crate::review::ReviewCommand;
 use crate::skills::SkillsCommand;
 
+/// Default RustFS S3 endpoint on the `wodka` LAN.
+pub const DEFAULT_S3_ENDPOINT: &str = "https://s3.lab.rustatian.me";
+
 /// Execution context injected by `main` or integration tests.
 pub struct RunEnv<'a> {
-    /// Optional `KRAKOZHIA_URL` environment variable value.
-    pub env_url: Option<&'a str>,
-    /// Optional explicit config file path overriding default discovery.
-    pub config_path: Option<&'a Path>,
+    /// Optional `KRAKOZHIA_TEMPORAL_ADDRESS` environment variable value.
+    pub temporal_address: Option<&'a str>,
+    /// Optional `KRAKOZHIA_TEMPORAL_NAMESPACE` environment variable value.
+    pub temporal_namespace: Option<&'a str>,
+    /// Optional `KRAKOZHIA_TEMPORAL_TASK_QUEUE` environment variable value.
+    pub temporal_task_queue: Option<&'a str>,
+    /// Optional `KRAKOZHIA_S3_ENDPOINT` environment variable value.
+    pub s3_endpoint: Option<&'a str>,
     /// Standard output writer.
     pub stdout: &'a mut (dyn Write + Send),
     /// Standard error writer.
@@ -36,13 +39,25 @@ pub struct RunEnv<'a> {
 #[derive(Debug, Parser)]
 #[command(
     name = "krakozhia",
-    about = "Code review, review skills, and knowledge base CLI",
+    about = "Temporal-native code review and skills bundle CLI",
     disable_help_subcommand = false
 )]
 struct Cli {
-    /// Krakozhia server URL override (or health endpoint URL for healthcheck).
-    #[arg(long, global = true)]
-    url: Option<String>,
+    /// Temporal Frontend gRPC endpoint override.
+    #[arg(long = "temporal-address", global = true)]
+    temporal_address: Option<String>,
+
+    /// Temporal namespace override.
+    #[arg(long = "temporal-namespace", global = true)]
+    temporal_namespace: Option<String>,
+
+    /// Temporal workflow task queue override.
+    #[arg(long = "temporal-task-queue", global = true)]
+    temporal_task_queue: Option<String>,
+
+    /// RustFS S3 endpoint override.
+    #[arg(long = "s3-endpoint", global = true)]
+    s3_endpoint: Option<String>,
 
     #[command(subcommand)]
     command: Command,
@@ -50,29 +65,16 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Check the HTTP health endpoint of the krakozhia server.
-    Healthcheck,
-    /// Publish, list, watch, audit, and delete interactive code reviews.
+    /// Push, triage, watch, and list code reviews backed by Temporal workflows.
     Review {
         #[command(subcommand)]
         command: ReviewCommand,
     },
-    /// Sync and manage database-backed code review skills.
+    /// Package and upload the single review skills bundle to RustFS.
     Skills {
         #[command(subcommand)]
         command: SkillsCommand,
     },
-    /// Manage knowledge base projects, documents, search, and benchmarks.
-    Kb {
-        #[command(subcommand)]
-        command: KbCommand,
-    },
-}
-
-#[derive(Debug, Deserialize)]
-struct ClientFileConfig {
-    #[serde(default)]
-    source_agent: Option<String>,
 }
 
 /// Parses `args` (excluding argv[0]) and runs the requested CLI command.
@@ -87,94 +89,122 @@ pub async fn run(args: &[String], env: &mut RunEnv<'_>) -> Result<()> {
         Err(err) => return Err(err.into()),
     };
 
+    let temporal_addr = resolve_value(
+        cli.temporal_address.as_deref(),
+        env.temporal_address,
+        DEFAULT_TEMPORAL_ADDRESS,
+    );
+    let temporal_ns = resolve_value(
+        cli.temporal_namespace.as_deref(),
+        env.temporal_namespace,
+        DEFAULT_TEMPORAL_NAMESPACE,
+    );
+    let temporal_task_queue = resolve_value(
+        cli.temporal_task_queue.as_deref(),
+        env.temporal_task_queue,
+        WORKFLOW_QUEUE,
+    );
+    let s3_override = resolve_optional(cli.s3_endpoint.as_deref(), env.s3_endpoint);
+
     match cli.command {
-        Command::Healthcheck => {
-            let target =
-                client::resolve_healthcheck_url(cli.url.as_deref(), env.env_url, env.config_path)?;
-            client::healthcheck(&target).await?;
-            Ok(())
-        }
+        Command::Skills { command } => match command {
+            SkillsCommand::Upload(upload_args) if upload_args.dry_run => {
+                skills::execute_upload_dry_run(&upload_args, env.stdout)
+            }
+            SkillsCommand::Upload(upload_args) => {
+                let artifacts = load_artifact_store(s3_override)?;
+                skills::execute_upload(&upload_args, &artifacts, env.stdout).await
+            }
+        },
         Command::Review { command } => {
-            if let ReviewCommand::Impact(impact_args) = command {
-                return review::execute_impact(impact_args, env.stdout).await;
-            }
-            let base_url = resolve_server_url(cli.url.as_deref(), env.env_url, env.config_path)?;
-            let api = CliClient::new(base_url)?;
-            let default_agent = read_default_source_agent(env.config_path);
-            review::execute(command, &api, default_agent.as_deref(), env.stdout).await
-        }
-        Command::Skills { command } => {
-            if let SkillsCommand::Sync(sync_args) = &command
-                && sync_args.dry_run
-            {
-                return skills::execute_dry_run_sync(sync_args, env.stdout);
-            }
-            let base_url = resolve_server_url(cli.url.as_deref(), env.env_url, env.config_path)?;
-            let api = CliClient::new(base_url)?;
-            skills::execute(command, &api, env.stdout).await
-        }
-        Command::Kb { command } => {
-            let base_url = resolve_server_url(cli.url.as_deref(), env.env_url, env.config_path)?;
-            let api = CliClient::new(base_url)?;
-            kb::execute(command, &api, env.stdout).await
+            let temporal = ReviewTemporalClient::connect(&temporal_addr, &temporal_ns)
+                .await
+                .with_context(|| format!("connect temporal {temporal_addr}"))?;
+            let artifacts = if review::command_needs_s3(&command) {
+                Some(load_artifact_store(s3_override)?)
+            } else {
+                None
+            };
+            review::execute(
+                command,
+                &temporal,
+                &temporal_task_queue,
+                artifacts.as_ref(),
+                env.stdout,
+            )
+            .await
         }
     }
 }
 
-fn read_default_source_agent(config_path: Option<&Path>) -> Option<String> {
-    let candidates = match config_path {
-        Some(path) => vec![path.to_path_buf()],
-        None => default_config_candidates(),
-    };
-    for candidate in candidates {
-        let Ok(raw) = fs::read_to_string(candidate) else {
-            continue;
-        };
-        let Ok(parsed) = serde_json::from_str::<ClientFileConfig>(&raw) else {
-            continue;
-        };
-        if let Some(agent) = parsed
-            .source_agent
-            .as_deref()
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-        {
-            return Some(agent.to_string());
-        }
-    }
-    None
+/// Initializes the RustFS S3 store with CLI flag > env var > `DEFAULT_S3_ENDPOINT` precedence.
+pub fn load_artifact_store(s3_endpoint_override: Option<&str>) -> Result<ArtifactStore> {
+    let cfg = resolve_s3_config(s3_endpoint_override, |name| std::env::var(name).ok())?;
+    ArtifactStore::from_s3(&cfg).context("initialize RustFS store")
+}
+
+/// Resolves `S3Config` using explicit override > `KRAKOZHIA_S3_ENDPOINT` > `DEFAULT_S3_ENDPOINT`.
+pub fn resolve_s3_config(
+    s3_endpoint_override: Option<&str>,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<S3Config> {
+    let explicit = s3_endpoint_override
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string);
+    S3Config::from_lookup(|name| match name {
+        "KRAKOZHIA_S3_ENDPOINT" => explicit
+            .clone()
+            .or_else(|| lookup(name).filter(|v| !v.trim().is_empty()))
+            .or_else(|| Some(DEFAULT_S3_ENDPOINT.to_string())),
+        _ => lookup(name),
+    })
+    .context("invalid KRAKOZHIA_S3_* configuration")
+}
+
+fn resolve_optional<'a>(flag: Option<&'a str>, env_val: Option<&'a str>) -> Option<&'a str> {
+    flag.map(str::trim)
+        .filter(|v| !v.is_empty())
+        .or_else(|| env_val.map(str::trim).filter(|v| !v.is_empty()))
+}
+
+fn resolve_value(flag: Option<&str>, env_val: Option<&str>, default: &str) -> String {
+    resolve_optional(flag, env_val)
+        .unwrap_or(default)
+        .to_string()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn run_writes_help_to_stdout_and_returns_ok() {
-        for flag in ["--help", "-h", "help"] {
-            let args = vec![flag.to_string()];
-            let mut stdout = Vec::new();
-            let mut stderr = Vec::new();
-            let res = {
-                let mut env = RunEnv {
-                    env_url: None,
-                    config_path: None,
-                    stdout: &mut stdout,
-                    stderr: &mut stderr,
-                };
-                run(&args, &mut env).await
-            };
-            assert!(res.is_ok(), "flag {flag} failed: {res:?}");
-            let out = String::from_utf8_lossy(&stdout);
-            assert!(
-                out.contains("Usage: krakozhia"),
-                "flag {flag} missing usage in stdout: {out}"
-            );
-            assert!(
-                stderr.is_empty(),
-                "flag {flag} wrote unexpected stderr: {}",
-                String::from_utf8_lossy(&stderr)
-            );
-        }
+    #[test]
+    fn resolve_s3_config_prefers_flag_over_env_over_default() {
+        let base_lookup = |env_ep: Option<&str>| {
+            let owned = env_ep.map(str::to_string);
+            move |key: &str| match key {
+                "KRAKOZHIA_S3_ENDPOINT" => owned.clone(),
+                "KRAKOZHIA_S3_ACCESS_KEY" => Some("ak".to_string()),
+                "KRAKOZHIA_S3_SECRET_KEY" => Some("sk".to_string()),
+                _ => None,
+            }
+        };
+
+        let flag_wins = resolve_s3_config(
+            resolve_optional(Some("https://flag.example"), Some("https://env.example")),
+            base_lookup(Some("https://env.example")),
+        )
+        .unwrap();
+        assert_eq!(flag_wins.endpoint, "https://flag.example");
+
+        let empty_flag_falls_back_to_env = resolve_s3_config(
+            resolve_optional(Some("   "), Some("https://env.example")),
+            base_lookup(Some("https://env.example")),
+        )
+        .unwrap();
+        assert_eq!(empty_flag_falls_back_to_env.endpoint, "https://env.example");
+
+        let default_used = resolve_s3_config(None, base_lookup(None)).unwrap();
+        assert_eq!(default_used.endpoint, DEFAULT_S3_ENDPOINT);
     }
 }
