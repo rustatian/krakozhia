@@ -75,7 +75,7 @@ impl ReviewWorkflow {
             self.next_finding_id = self.next_finding_id.max(max_id + 1);
         }
 
-        let is_cancelled = output.cancelled || self.detail.review.status == ReviewStatus::Archived;
+        let is_cancelled = output.cancelled;
         if let Some(latest) = &mut self.detail.latest_audit {
             if !output.runs.is_empty() {
                 latest.runs = output.runs;
@@ -88,8 +88,6 @@ impl ReviewWorkflow {
             if is_cancelled {
                 let reason = if !self.cancel_reason.trim().is_empty() {
                     self.cancel_reason.as_str()
-                } else if self.detail.review.status == ReviewStatus::Archived {
-                    "review archived"
                 } else {
                     "audit cancelled"
                 };
@@ -152,9 +150,6 @@ impl ReviewWorkflow {
         now: DateTime<Utc>,
         input: UpdateReviewStatusInput,
     ) {
-        if input.status == ReviewStatus::Archived {
-            self.cancel_active_or_pending_audit("review archived", now);
-        }
         self.detail.review.status = input.status;
         self.detail.review.updated_at = now;
     }
@@ -174,7 +169,6 @@ impl ReviewWorkflow {
     pub(crate) fn derive_phase(&self) -> ReviewPhase {
         match self.detail.review.status {
             ReviewStatus::Approved => return ReviewPhase::Approved,
-            ReviewStatus::Archived => return ReviewPhase::Archived,
             ReviewStatus::Open | ReviewStatus::ChangesRequested => {}
         }
         if self.pending_audit.is_some() {

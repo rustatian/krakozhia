@@ -40,21 +40,18 @@ pub enum ReviewStatus {
     ChangesRequested,
     /// Human approved the review.
     Approved,
-    /// Review is archived.
-    Archived,
 }
 
 impl_str_enum!(ReviewStatus, "review status", {
     Open => "open",
     ChangesRequested => "changes_requested",
     Approved => "approved",
-    Archived => "archived",
 });
 
 impl ReviewStatus {
-    /// Returns true when the review is approved or archived.
+    /// Returns true when the review is approved.
     pub const fn is_closed(self) -> bool {
-        matches!(self, Self::Approved | Self::Archived)
+        matches!(self, Self::Approved)
     }
 }
 
@@ -212,7 +209,6 @@ mod tests {
             (ReviewStatus::Open, false),
             (ReviewStatus::ChangesRequested, false),
             (ReviewStatus::Approved, true),
-            (ReviewStatus::Archived, true),
         ];
         for (status, expected) in cases {
             assert_eq!(status.is_closed(), expected, "{status}");

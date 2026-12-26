@@ -50,7 +50,6 @@ pub struct ConfirmSendConfirmedModal {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModalState {
     Help,
-    ConfirmDelete { review_id: String, title: String },
     Search { query: String },
     ConfirmSendConfirmed(Box<ConfirmSendConfirmedModal>),
 }
@@ -157,7 +156,6 @@ fn derive_detail_rex_status(detail: &ReviewDetail) -> RexStatusReport {
     let title = (!detail.review.title.is_empty()).then(|| detail.review.title.clone());
     match detail.review.status {
         ReviewStatus::Approved => return rex_report(RexStatusState::Done, title, None),
-        ReviewStatus::Archived => return rex_report(RexStatusState::Idle, title, None),
         ReviewStatus::Open | ReviewStatus::ChangesRequested => {}
     }
 
@@ -284,30 +282,6 @@ impl AppState {
             level,
             message: message.into(),
         });
-    }
-
-    /// Removes `deleted_id` from inbox state and clears active detail state if it matches.
-    pub fn clear_deleted_review(&mut self, deleted_id: &str) -> bool {
-        if !deleted_id.is_empty() {
-            self.inbox.remove_review(deleted_id);
-        }
-        let matches_active = self
-            .detail
-            .as_ref()
-            .is_some_and(|d| d.review_id == deleted_id)
-            || matches!(&self.route, Route::Detail { review_id } if review_id == deleted_id);
-        if !matches_active {
-            return false;
-        }
-        self.detail = None;
-        self.route = Route::Inbox;
-        if matches!(
-            self.modal,
-            Some(ModalState::ConfirmDelete { .. } | ModalState::ConfirmSendConfirmed(_))
-        ) {
-            self.modal = None;
-        }
-        true
     }
 
     pub fn apply_review_detail(&mut self, detail: ReviewDetail) {
@@ -550,15 +524,6 @@ mod tests {
             inbox_approved.derive_rex_status().state,
             RexStatusState::Done
         );
-
-        inbox_approved
-            .inbox
-            .reviews
-            .push(make_summary("rev_13", ReviewStatus::Archived, None));
-        assert_eq!(
-            inbox_approved.derive_rex_status().state,
-            RexStatusState::Idle
-        );
     }
 
     #[test]
@@ -587,8 +552,8 @@ mod tests {
     fn closed_review_with_stale_blocking_audit_never_locks_active_or_working_state() {
         let mut inbox_app = AppState::new();
         inbox_app.inbox.reviews.push(make_summary(
-            "rev_arch",
-            ReviewStatus::Archived,
+            "rev_appr",
+            ReviewStatus::Approved,
             Some(ReviewAuditSummary {
                 status: ReviewAuditStatus::AwaitingTriage,
                 total_reviewers: 3,
@@ -597,22 +562,13 @@ mod tests {
             }),
         ));
         assert!(!inbox_app.has_active_audit());
-        assert_eq!(inbox_app.derive_rex_status().state, RexStatusState::Idle);
+        assert_eq!(inbox_app.derive_rex_status().state, RexStatusState::Done);
 
         inbox_app.route = Route::Detail {
-            review_id: "rev_arch".to_string(),
+            review_id: "rev_appr".to_string(),
         };
-        inbox_app.detail = Some(DetailState::new("rev_arch"));
+        inbox_app.detail = Some(DetailState::new("rev_appr"));
         assert!(!inbox_app.has_active_audit_for_current_review());
-
-        inbox_app.apply_review_detail(detail_with_audit(
-            ReviewStatus::Archived,
-            Some(ReviewAuditStatus::AwaitingTriage),
-            vec![make_run(ReviewAuditRunStatus::Completed)],
-        ));
-        assert!(!inbox_app.has_active_audit());
-        assert!(!inbox_app.has_active_audit_for_current_review());
-        assert_eq!(inbox_app.derive_rex_status().state, RexStatusState::Idle);
 
         inbox_app.apply_review_detail(detail_with_audit(
             ReviewStatus::Approved,
@@ -620,6 +576,7 @@ mod tests {
             vec![make_run(ReviewAuditRunStatus::Completed)],
         ));
         assert!(!inbox_app.has_active_audit());
+        assert!(!inbox_app.has_active_audit_for_current_review());
         assert_eq!(inbox_app.derive_rex_status().state, RexStatusState::Done);
     }
 }

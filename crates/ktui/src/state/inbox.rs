@@ -24,17 +24,15 @@ pub enum InboxStatusFilter {
     Open,
     Changes,
     Approved,
-    Archived,
     All,
 }
 
 impl InboxStatusFilter {
-    pub(crate) const ALL: [Self; 6] = [
+    pub(crate) const ALL: [Self; 5] = [
         Self::Active,
         Self::Open,
         Self::Changes,
         Self::Approved,
-        Self::Archived,
         Self::All,
     ];
 
@@ -44,7 +42,6 @@ impl InboxStatusFilter {
             Self::Open => "Open",
             Self::Changes => "Changes",
             Self::Approved => "Approved",
-            Self::Archived => "Archived",
             Self::All => "All",
         }
     }
@@ -55,18 +52,16 @@ impl InboxStatusFilter {
             Self::Open => 1,
             Self::Changes => 2,
             Self::Approved => 3,
-            Self::Archived => 4,
-            Self::All => 5,
+            Self::All => 4,
         }
     }
 
     fn matches(self, summary: &ReviewSummary) -> bool {
         match self {
-            Self::Active => summary.review.status != ReviewStatus::Archived,
+            Self::Active => !summary.review.status.is_closed(),
             Self::Open => summary.review.status == ReviewStatus::Open,
             Self::Changes => summary.review.status == ReviewStatus::ChangesRequested,
             Self::Approved => summary.review.status == ReviewStatus::Approved,
-            Self::Archived => summary.review.status == ReviewStatus::Archived,
             Self::All => true,
         }
     }
@@ -80,10 +75,7 @@ impl InboxStatusFilter {
     }
 
     pub const fn includes_completed(self) -> bool {
-        matches!(
-            self,
-            Self::Active | Self::Approved | Self::Archived | Self::All
-        )
+        matches!(self, Self::Approved | Self::All)
     }
 }
 
@@ -104,7 +96,6 @@ const fn review_status_sort_rank(status: ReviewStatus) -> u8 {
     match status {
         ReviewStatus::Open | ReviewStatus::ChangesRequested => 0,
         ReviewStatus::Approved => 1,
-        ReviewStatus::Archived => 2,
     }
 }
 
@@ -229,7 +220,7 @@ impl InboxState {
             let positive_ts = is_positive_timestamp(review.created_at);
             if had_snapshot
                 && positive_ts
-                && review.status != ReviewStatus::Archived
+                && !review.status.is_closed()
                 && !review.id.is_empty()
                 && !seen_ids.contains(review.id.as_str())
                 && prev_max_created.is_none_or(|max| review.created_at > max)
@@ -262,13 +253,6 @@ impl InboxState {
         let prev_id = self.selected_review_id();
         self.completed_reviews = reviews;
         self.rebuild_merged_reviews(prev_id.as_deref());
-    }
-
-    pub(super) fn remove_review(&mut self, review_id: &str) {
-        self.running_reviews.retain(|r| r.review.id != review_id);
-        self.completed_reviews.retain(|r| r.review.id != review_id);
-        self.reviews.retain(|r| r.review.id != review_id);
-        self.clamp_selection();
     }
 
     fn filtered_reviews_iter(&self) -> impl Iterator<Item = &ReviewSummary> + '_ {
@@ -328,31 +312,35 @@ mod tests {
     }
 
     #[test]
-    fn status_filter_matches_six_tabs() {
+    fn status_filter_matches_five_tabs() {
         let reviews = [
             make_summary("open", "p", ReviewStatus::Open, 1),
             make_summary("changes", "p", ReviewStatus::ChangesRequested, 2),
             make_summary("approved", "p", ReviewStatus::Approved, 3),
-            make_summary("archived", "p", ReviewStatus::Archived, 4),
         ];
-        let cases: [(InboxStatusFilter, &[&str]); 6] = [
-            (InboxStatusFilter::Active, &["open", "changes", "approved"]),
-            (InboxStatusFilter::Open, &["open"]),
-            (InboxStatusFilter::Changes, &["changes"]),
-            (InboxStatusFilter::Approved, &["approved"]),
-            (InboxStatusFilter::Archived, &["archived"]),
+        let cases: [(InboxStatusFilter, &[&str], bool); 5] = [
+            (InboxStatusFilter::Active, &["open", "changes"], false),
+            (InboxStatusFilter::Open, &["open"], false),
+            (InboxStatusFilter::Changes, &["changes"], false),
+            (InboxStatusFilter::Approved, &["approved"], true),
             (
                 InboxStatusFilter::All,
-                &["open", "changes", "approved", "archived"],
+                &["open", "changes", "approved"],
+                true,
             ),
         ];
-        for (filter, expected) in cases {
+        for (filter, expected, includes_completed) in cases {
             let actual: Vec<&str> = reviews
                 .iter()
                 .filter(|r| filter.matches(r))
                 .map(|r| r.review.id.as_str())
                 .collect();
             assert_eq!(actual, expected, "{filter:?}");
+            assert_eq!(
+                filter.includes_completed(),
+                includes_completed,
+                "{filter:?}"
+            );
         }
         assert_eq!(InboxStatusFilter::All.next(), InboxStatusFilter::Active);
         assert_eq!(InboxStatusFilter::Active.prev(), InboxStatusFilter::All);
@@ -423,7 +411,6 @@ mod tests {
     #[test]
     fn cmp_review_summary_desc_orders_tiers_and_timestamps() {
         let mut rows = [
-            make_summary("arch", "p", ReviewStatus::Archived, 900),
             make_summary("appr", "p", ReviewStatus::Approved, 800),
             make_summary("open_old", "p", ReviewStatus::Open, 100),
             make_summary("open_b", "p", ReviewStatus::Open, 200),
@@ -431,6 +418,6 @@ mod tests {
         ];
         rows.sort_by(cmp_review_summary_desc);
         let ids: Vec<&str> = rows.iter().map(|r| r.review.id.as_str()).collect();
-        assert_eq!(ids, vec!["open_a", "open_b", "open_old", "appr", "arch"]);
+        assert_eq!(ids, vec!["open_a", "open_b", "open_old", "appr"]);
     }
 }

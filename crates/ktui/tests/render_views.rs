@@ -18,6 +18,7 @@ use ktui::ui::{UiLayout, render};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
+use ratatui::style::Modifier;
 
 fn ts(secs: i64) -> DateTime<Utc> {
     DateTime::from_timestamp(secs, 0).expect("valid timestamp")
@@ -100,6 +101,27 @@ fn sample_inbox_state() -> AppState {
             },
             added_lines: 10,
             deleted_lines: 5,
+            ..Default::default()
+        },
+        ReviewSummary {
+            review: Review {
+                id: "rev_3".to_string(),
+                project: "krakozhia".to_string(),
+                title: "Ship auth audit logs".to_string(),
+                branch: "feat/auth-logs".to_string(),
+                status: ReviewStatus::Approved,
+                current_revision: 1,
+                updated_at: ts(1_759_998_000),
+                ..Default::default()
+            },
+            added_lines: 18,
+            deleted_lines: 4,
+            audit_summary: Some(ReviewAuditSummary {
+                audit_id: "aud_3".to_string(),
+                revision: 1,
+                status: ReviewAuditStatus::Completed,
+                ..Default::default()
+            }),
             ..Default::default()
         },
     ];
@@ -232,24 +254,116 @@ fn sample_detail_state() -> AppState {
     state
 }
 
+#[derive(Clone, Copy)]
+struct TextPos {
+    x: u16,
+    y: u16,
+}
+
+fn find_text_pos(buf: &Buffer, needle: &str) -> Option<TextPos> {
+    for y in 0..buf.area.height {
+        let mut line = String::new();
+        for x in 0..buf.area.width {
+            if let Some(cell) = buf.cell((x, y)) {
+                line.push_str(cell.symbol());
+            }
+        }
+        if let Some(byte_col) = line.find(needle) {
+            let x = line[..byte_col].chars().count() as u16;
+            return Some(TextPos { x, y });
+        }
+    }
+    None
+}
+
 #[test]
-fn inbox_renders_six_tabs_and_full_table_without_projects_or_activity() {
+fn inbox_renders_five_tabs_and_separates_in_work_from_approved() {
     let state = sample_inbox_state();
     for (w, h) in [(80, 24), (160, 45)] {
         let text = buffer_text(&render_frame(&state, w, h).buf);
-        for label in ["Active", "Open", "Changes", "Approved", "Archived", "All"] {
+        for label in ["Active", "Open", "Changes", "Approved", "All"] {
             assert!(text.contains(label), "missing tab '{label}' at {w}x{h}");
         }
+        assert!(
+            text.contains("(2 in work, 1 approved)"),
+            "at {w}x{h}:\n{text}"
+        );
+        assert!(text.contains("In Work (2)"), "at {w}x{h}:\n{text}");
+        assert!(text.contains("Add auth token check"), "at {w}x{h}:\n{text}");
+        assert!(
+            text.contains("Refactor auth middleware"),
+            "at {w}x{h}:\n{text}"
+        );
         assert!(text.contains(SPINNER_FRAMES[0]));
         assert!(text.contains("f:2"));
         assert!(text.contains("auth"));
-        for removed in ["Draft", "Projects", "Activity"] {
+        for removed in [
+            "Archived",
+            "A:Archive",
+            "D:Del",
+            "Ship auth audit logs",
+            "Draft",
+            "Projects",
+            "Activity",
+        ] {
             assert!(
                 !text.contains(removed),
-                "removed '{removed}' rendered at {w}x{h}:\n{text}"
+                "unexpected '{removed}' rendered in Active tab at {w}x{h}:\n{text}"
             );
         }
     }
+
+    let mut approved_tab = sample_inbox_state();
+    approved_tab
+        .inbox
+        .set_status_filter(InboxStatusFilter::Approved);
+    let approved_text = buffer_text(&render_frame(&approved_tab, 120, 24).buf);
+    assert!(approved_text.contains("Approved (1)"), "\n{approved_text}");
+    assert!(
+        approved_text.contains("Ship auth audit logs"),
+        "\n{approved_text}"
+    );
+    assert!(!approved_text.contains("Add auth token check"));
+    assert!(!approved_text.contains("Refactor auth middleware"));
+
+    let mut all_tab = sample_inbox_state();
+    all_tab.inbox.set_status_filter(InboxStatusFilter::All);
+    all_tab.inbox.selected_index = 0;
+    let all_rendered = render_frame(&all_tab, 120, 24);
+    let all_text = buffer_text(&all_rendered.buf);
+    let in_work_hdr = find_text_pos(&all_rendered.buf, "In Work (2)")
+        .expect("In Work section header missing in All tab");
+    let open_pos = find_text_pos(&all_rendered.buf, "Add auth token check")
+        .expect("in-work row missing in All tab");
+    let approved_hdr = find_text_pos(&all_rendered.buf, "Approved (1)")
+        .expect("Approved section header missing in All tab");
+    let appr_pos = find_text_pos(&all_rendered.buf, "Ship auth audit logs")
+        .expect("approved row missing in All tab");
+    assert!(
+        in_work_hdr.y < open_pos.y && open_pos.y < approved_hdr.y && approved_hdr.y < appr_pos.y,
+        "unexpected section order in All tab:\n{all_text}"
+    );
+    let unselected_appr_cell = all_rendered
+        .buf
+        .cell((appr_pos.x, appr_pos.y))
+        .expect("approved cell");
+    assert!(
+        unselected_appr_cell.modifier.contains(Modifier::DIM),
+        "unselected approved row must render dimmed"
+    );
+
+    all_tab.inbox.selected_index = 2;
+    let selected_rendered = render_frame(&all_tab, 120, 10);
+    let sel_pos = find_text_pos(&selected_rendered.buf, "Ship auth audit logs")
+        .expect("selected approved row must stay visible when scrolled in short viewport");
+    let selected_appr_cell = selected_rendered
+        .buf
+        .cell((sel_pos.x, sel_pos.y))
+        .expect("selected approved cell");
+    assert!(
+        !selected_appr_cell.modifier.contains(Modifier::DIM),
+        "selected approved row must not be dimmed"
+    );
 
     let mut offline = AppState::new();
     offline.connected = false;
@@ -354,14 +468,6 @@ fn modals_and_escape_sanitization_render_cleanly() {
     let cases = [
         ("help", ModalState::Help, "Keybindings"),
         (
-            "delete",
-            ModalState::ConfirmDelete {
-                review_id: "rev_1".to_string(),
-                title: "Audit graph demo".to_string(),
-            },
-            "expire automatically after 14 days",
-        ),
-        (
             "send confirmed",
             ModalState::ConfirmSendConfirmed(Box::new(ConfirmSendConfirmedModal {
                 review_id: "rev_1".to_string(),
@@ -379,10 +485,9 @@ fn modals_and_escape_sanitization_render_cleanly() {
             text.contains(expected),
             "modal '{name}' missing '{expected}':\n{text}"
         );
-        if name == "delete" {
-            assert!(!text.contains("krakozhia review delete"));
-        }
         if name == "help" {
+            assert!(!text.contains("Archive"));
+            assert!(!text.contains("D: Del"));
             assert!(!text.contains("Design doc"));
             assert!(!text.contains("Wheel"));
         }

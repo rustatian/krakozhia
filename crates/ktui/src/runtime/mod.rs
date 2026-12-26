@@ -52,9 +52,6 @@ pub(super) enum RuntimeEffect {
         status: ReviewStatus,
         expected_revision: i32,
     },
-    DeleteReview {
-        review_id: String,
-    },
     CancelAudit {
         review_id: String,
         audit_id: String,
@@ -85,10 +82,6 @@ pub(super) enum ActionResult {
     UpdatedState {
         message: &'static str,
         result: Result<Box<ReviewWorkflowState>, String>,
-    },
-    DeletedReview {
-        review_id: String,
-        result: Result<(), String>,
     },
 }
 

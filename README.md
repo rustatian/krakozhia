@@ -21,7 +21,7 @@ Self-hosted Temporal-native code review system and hybrid knowledge base. Runs a
 
 ## Temporal-Native Code Reviews
 
-Temporal `ReviewWorkflow` (`review-{review_id}`) is the single source of truth for code reviews. Each revision audit pass runs as a child workflow `AuditPassWorkflow` (`audit-{review_id}-{audit_id}`) that signals live run snapshots back to `ReviewWorkflow`. Open reviews remain active until approved or archived, and closed reviews follow the Temporal namespace 7-day retention window (`168h0m0s`).
+Temporal `ReviewWorkflow` (`review-{review_id}`) is the single source of truth for code reviews. Each revision audit pass runs as a child workflow `AuditPassWorkflow` (`audit-{review_id}-{audit_id}`) that signals live run snapshots back to `ReviewWorkflow`. Open reviews remain active until approved, and approved reviews follow the Temporal namespace 7-day retention window (`168h0m0s`).
 
 - **Queries, updates, and signals**: `ReviewWorkflow` exposes `#[query] get_state` for the full `ReviewWorkflowState`, 5 validated `#[update]` handlers (`push_revision`, `submit_triage`, `submit_fix_plan`, `update_status`, `cancel_audit`), and the `audit_progress` signal used by `AuditPassWorkflow` to stream live graph updates.
 - **Visibility memos**: `ReviewWorkflow` updates memo key `summary` (`ReviewSummary`) on initialization, plan completion, each step completion, and updates so `ktui` and `krakozhia review list` read all reviews in one `list_workflows` RPC.
@@ -34,7 +34,7 @@ Workflow sequence:
 1. Run `krakozhia review push` on a feature branch. The CLI collects the full tracked repository (`git cat-file --batch` for commits, direct filesystem reads for `--working-tree`), `before/` contents for changed files, and `diff.patch`, evaluates the Stage 0 diff gate locally, uploads `reviews/{id}/rev-{n}-{attempt}.tar.zst` to RustFS, starts or updates `ReviewWorkflow`, and polls every 2 seconds until the audit finishes (`awaiting_triage`, `awaiting_human`, `failed`, or closed).
 2. `ReviewWorkflow` spawns `AuditPassWorkflow` for the active revision. Tiny diffs run `review_general` directly on `krakozhia-review-worker`. Larger diffs run `plan_review` to select 1 to 4 typed specialist activities (`review_correctness_security`, `review_standards_simplification`, `review_tests_verification`, `review_performance_systems`, `review_infra_ops`), verify anchors directly against `repo/` and `before/`, and run `synthesize_findings` when findings exist.
 3. Inspect the returned findings against real code, then run `krakozhia review triage <id> --file triage.json` (or `--stdin`) to submit verdicts and wait for the human decision in `ktui`.
-4. Approve findings in `ktui` (`S:Send Confirmed`), apply only the approved fixes, push Revision `N+1` with `krakozhia review push --review <id> --fixed <ids>`, and repeat until the human approves (`a:Approve`) or archives (`A:Archive`) the review in `ktui`.
+4. Approve findings in `ktui` (`S:Send Confirmed`), apply only the approved fixes, push Revision `N+1` with `krakozhia review push --review <id> --fixed <ids>`, and repeat until the human approves (`a:Approve`) the review in `ktui`.
 
 Isolated Kubernetes workers run inside `registry.fedoraproject.org/fedora-minimal:45` containers as UID/GID `65532:65532` with `/usr/bin/tini` as PID 1, `--concurrency 1`, and KEDA autoscaling on `krakozhia-review-worker`. Workers cache `skills/bundle.tar.zst` by RustFS ETag, read S3 credentials from mounted secret files (`KRAKOZHIA_S3_ACCESS_KEY_FILE` and `KRAKOZHIA_S3_SECRET_KEY_FILE`), extract each snapshot into an ephemeral job directory with `cwd = repo/`, run `rg` and `git` directly against the full repository, and receive no database DSN, API token, or GitHub token.
 
@@ -90,7 +90,7 @@ env KRAKOZHIA_TEST_DSN=postgres://postgres:postgres@127.0.0.1:15439/krakozhia ma
 
 `ktui` connects directly to Temporal Frontend gRPC (`https://temporal-grpc.lab.rustatian.me` by default) with no HTTP server or SSE dependency. It starts immediately even when Temporal is unreachable and reconnects lazily on poll ticks or `r:Refresh`. It polls `list_workflows` every 3 seconds on the inbox (and every 10 seconds while on a review detail screen to surface newly pushed reviews), plus `get_state` every 1.5 seconds during active audits and 5 seconds when idle.
 
-- `Inbox` shows a full-height reviews table with 6 status tabs (`Active`, `Open`, `Changes`, `Approved`, `Archived`, `All`) and keyboard controls (`a:Approve`, `A:Archive`, `x:Cancel`, `D:Del`, `/:Filter`, `r:Refresh`).
+- `Inbox` shows a full-height reviews table with 5 status tabs (`Active`, `Open`, `Changes`, `Approved`, `All`), separate `In Work` and dimmed `Approved` sections in `All`, and keyboard controls (`a:Approve`, `x:Cancel`, `/:Filter`, `r:Refresh`).
 - `1:Graph` groups runs into 3 fixed columns (`Planner`, `Specialists`/`Reviewers`, `Synthesizer`), shows failed audit `error_message` details, and filters `2:Findings` when you press `Enter` on a completed reviewer or specialist node.
 - `2:Findings` provides `S:Send Confirmed` to call `submit_fix_plan` with all confirmed primary unfixed findings when the audit is `awaiting_human`, then hides sent and completed findings until you press `h`.
 - `3:Overview` displays the scrollable step and revision summaries.

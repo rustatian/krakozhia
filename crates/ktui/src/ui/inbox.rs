@@ -5,12 +5,12 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Padding, Paragraph, Row, Table};
 
 use crate::state::{AppState, InboxStatusFilter, can_approve_summary, is_blocking_audit_status};
-use krakozhia_protocol::review::ReviewSummary;
+use krakozhia_protocol::review::{ReviewStatus, ReviewSummary};
 
 use super::theme::{
-    FG_ACCENT, FG_MUTED, FG_WARNING, active_pill_style, audit_status_badge, bar_pad, border_style,
-    focused_border_style, list_scroll_offset, muted_style, panel_style, review_status_badge,
-    sanitize_terminal_text, selected_style, truncate_chars,
+    FG_ACCENT, FG_MUTED, FG_SUCCESS, FG_WARNING, active_pill_style, audit_status_badge, bar_pad,
+    border_style, focused_border_style, list_scroll_offset, muted_style, panel_style,
+    review_status_badge, sanitize_terminal_text, selected_style, truncate_chars,
 };
 
 pub(super) fn render_inbox(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
@@ -39,8 +39,15 @@ fn render_top_bar(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         Style::new().fg(FG_ACCENT).add_modifier(Modifier::BOLD),
     )];
     if state.inbox.has_snapshot {
+        let in_work_count = state
+            .inbox
+            .reviews
+            .iter()
+            .filter(|r| !r.review.status.is_closed())
+            .count();
+        let approved_count = state.inbox.reviews.len().saturating_sub(in_work_count);
         spans.push(Span::styled(
-            format!("({} total) ", state.inbox.reviews.len()),
+            format!("({in_work_count} in work, {approved_count} approved) "),
             muted_style(),
         ));
     }
@@ -97,13 +104,220 @@ fn audit_cell<'a>(summary: &ReviewSummary, state: &AppState) -> Span<'a> {
     audit_status_badge(audit.status).span()
 }
 
+#[derive(Clone, Copy)]
+struct InboxTableColumns {
+    wide: bool,
+    title_w: u16,
+    branch_w: u16,
+}
+
+enum InboxDisplayRow<'a> {
+    Section {
+        label: String,
+        approved: bool,
+    },
+    Review {
+        review_idx: usize,
+        summary: &'a ReviewSummary,
+    },
+}
+
+fn build_display_rows<'a>(
+    status_filter: InboxStatusFilter,
+    rows: &[&'a ReviewSummary],
+) -> Vec<InboxDisplayRow<'a>> {
+    if status_filter != InboxStatusFilter::All {
+        return rows
+            .iter()
+            .enumerate()
+            .map(|(review_idx, summary)| InboxDisplayRow::Review {
+                review_idx,
+                summary,
+            })
+            .collect();
+    }
+
+    let mut in_work = Vec::new();
+    let mut approved = Vec::new();
+    for (review_idx, &summary) in rows.iter().enumerate() {
+        let item = InboxDisplayRow::Review {
+            review_idx,
+            summary,
+        };
+        if summary.review.status.is_closed() {
+            approved.push(item);
+        } else {
+            in_work.push(item);
+        }
+    }
+
+    let mut display_rows = Vec::with_capacity(rows.len() + 2);
+    if !in_work.is_empty() {
+        display_rows.push(InboxDisplayRow::Section {
+            label: format!("In Work ({})", in_work.len()),
+            approved: false,
+        });
+        display_rows.extend(in_work);
+    }
+    if !approved.is_empty() {
+        display_rows.push(InboxDisplayRow::Section {
+            label: format!("Approved ({})", approved.len()),
+            approved: true,
+        });
+        display_rows.extend(approved);
+    }
+    display_rows
+}
+
+fn render_section_row(label: &str, approved: bool, cols: InboxTableColumns) -> Row<'static> {
+    let rule_style = border_style();
+    let label_style = if approved {
+        Style::new().fg(FG_SUCCESS).add_modifier(Modifier::DIM)
+    } else {
+        Style::new().fg(FG_ACCENT).add_modifier(Modifier::BOLD)
+    };
+    let title_max = usize::from(cols.title_w.max(1));
+    let shown_label = truncate_chars(label, title_max);
+    let label_chars = shown_label.chars().count();
+    let mut title_spans = vec![Span::styled(shown_label, label_style)];
+    if title_max > label_chars + 1 {
+        title_spans.push(Span::raw(" "));
+        title_spans.push(Span::styled(
+            "─".repeat(title_max - label_chars - 1),
+            rule_style,
+        ));
+    }
+
+    let mut cells = Vec::with_capacity(if cols.wide { 6 } else { 5 });
+    cells.push(Line::from(Span::styled("─────", rule_style)));
+    cells.push(Line::from(title_spans));
+    cells.push(Line::from(Span::styled(
+        "─".repeat(usize::from(cols.branch_w)),
+        rule_style,
+    )));
+    cells.push(Line::from(Span::styled(
+        "─".repeat(if cols.wide { 9 } else { 8 }),
+        rule_style,
+    )));
+    if cols.wide {
+        cells.push(Line::from(Span::styled("─".repeat(12), rule_style)));
+    }
+    cells.push(Line::from(Span::styled(
+        "─".repeat(if cols.wide { 8 } else { 11 }),
+        rule_style,
+    )));
+    Row::new(cells)
+}
+
+fn render_review_row<'a>(
+    summary: &ReviewSummary,
+    is_selected: bool,
+    cols: InboxTableColumns,
+    state: &AppState,
+) -> Row<'a> {
+    let title_max = cols.title_w.max(8) as usize;
+    let branch_max = cols.branch_w.max(6) as usize;
+    let is_approved = summary.review.status == ReviewStatus::Approved;
+    let dim_approved = is_approved && !is_selected;
+    let dim_style = muted_style().add_modifier(Modifier::DIM);
+    let secondary_style = if dim_approved {
+        dim_style
+    } else {
+        muted_style()
+    };
+
+    let title_prefix = if can_approve_summary(summary) {
+        "✓ "
+    } else {
+        ""
+    };
+    let title = format!(
+        "{title_prefix}{}",
+        truncate_chars(&summary.review.title, title_max)
+    );
+    let branch = truncate_chars(&summary.review.branch, branch_max);
+    let confirmed_count = summary
+        .audit_summary
+        .as_ref()
+        .map_or(0, |a| a.confirmed_count.max(0));
+    let mut info_parts = Vec::new();
+    if confirmed_count > 0 {
+        let count_style = if dim_approved {
+            dim_style
+        } else {
+            Style::new().fg(FG_ACCENT).add_modifier(Modifier::BOLD)
+        };
+        info_parts.push(Span::styled(format!("f:{confirmed_count}"), count_style));
+    }
+    if !cols.wide && (summary.added_lines > 0 || summary.deleted_lines > 0) {
+        if !info_parts.is_empty() {
+            info_parts.push(Span::raw(" "));
+        }
+        info_parts.push(Span::styled(
+            format!("+{}", summary.added_lines),
+            secondary_style,
+        ));
+    }
+
+    let status_badge = review_status_badge(summary.review.status);
+    let status_span = if dim_approved {
+        Span::styled(
+            status_badge.label,
+            Style::new()
+                .fg(status_badge.color)
+                .add_modifier(Modifier::DIM),
+        )
+    } else {
+        status_badge.span()
+    };
+    let title_span = if dim_approved {
+        Span::styled(title, dim_style)
+    } else {
+        Span::raw(title)
+    };
+    let audit_span = if dim_approved {
+        Span::styled(audit_cell(summary, state).content.into_owned(), dim_style)
+    } else {
+        audit_cell(summary, state)
+    };
+
+    let mut cells = Vec::with_capacity(if cols.wide { 6 } else { 5 });
+    cells.push(Line::from(status_span));
+    cells.push(Line::from(title_span));
+    cells.push(Line::from(Span::styled(branch, secondary_style)));
+    cells.push(Line::from(audit_span));
+    if cols.wide {
+        cells.push(Line::from(Span::styled(
+            format!("+{}/-{}", summary.added_lines, summary.deleted_lines),
+            secondary_style,
+        )));
+    }
+    cells.push(Line::from(info_parts));
+
+    let style = if is_selected {
+        selected_style()
+    } else if is_approved {
+        dim_style
+    } else {
+        Style::default()
+    };
+    Row::new(cells).style(style)
+}
+
 fn render_reviews_table(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     let rows = state.inbox.filtered_reviews();
+    let table_title = match state.inbox.status_filter {
+        InboxStatusFilter::Active => format!(" In Work ({}) ", rows.len()),
+        InboxStatusFilter::Open => format!(" Open ({}) ", rows.len()),
+        InboxStatusFilter::Changes => format!(" Changes ({}) ", rows.len()),
+        InboxStatusFilter::Approved => format!(" Approved ({}) ", rows.len()),
+        InboxStatusFilter::All => format!(" All Reviews ({}) ", rows.len()),
+    };
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(focused_border_style())
         .padding(Padding::horizontal(1))
-        .title(format!(" Reviews ({}) ", rows.len()));
+        .title(table_title);
     let inner = block.inner(area);
 
     if rows.is_empty() {
@@ -137,8 +351,11 @@ fn render_reviews_table(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         .min(max_branch_allowed)
         .max(10u16.min(max_branch_allowed));
     let title_w = flex.saturating_sub(branch_w);
-    let title_max = title_w.max(8) as usize;
-    let branch_max = branch_w.max(6) as usize;
+    let cols = InboxTableColumns {
+        wide,
+        title_w,
+        branch_w,
+    };
 
     let header_cells: &[&str] = if wide {
         &["St", "Title", "Branch", "Audit", "Diff", "Info"]
@@ -149,68 +366,32 @@ fn render_reviews_table(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         .style(Style::new().fg(FG_MUTED).add_modifier(Modifier::BOLD))
         .bottom_margin(0);
 
+    let display_rows = build_display_rows(state.inbox.status_filter, &rows);
     let max_visible = area.height.saturating_sub(3) as usize;
     let selected = state.inbox.selected_index.min(rows.len().saturating_sub(1));
-    let scroll = list_scroll_offset(selected, max_visible);
-
-    let table_rows: Vec<Row<'_>> = rows
+    let selected_display_idx = display_rows
         .iter()
-        .enumerate()
+        .position(|row| {
+            matches!(
+                row,
+                InboxDisplayRow::Review { review_idx, .. } if *review_idx == selected
+            )
+        })
+        .unwrap_or(0);
+    let scroll = list_scroll_offset(selected_display_idx, max_visible);
+
+    let table_rows: Vec<Row<'_>> = display_rows
+        .iter()
         .skip(scroll)
         .take(max_visible.max(1))
-        .map(|(idx, summary)| {
-            let title_prefix = if can_approve_summary(summary) {
-                "✓ "
-            } else {
-                ""
-            };
-            let title = format!(
-                "{title_prefix}{}",
-                truncate_chars(&summary.review.title, title_max)
-            );
-            let branch = truncate_chars(&summary.review.branch, branch_max);
-            let confirmed_count = summary
-                .audit_summary
-                .as_ref()
-                .map_or(0, |a| a.confirmed_count.max(0));
-            let mut info_parts = Vec::new();
-            if confirmed_count > 0 {
-                info_parts.push(Span::styled(
-                    format!("f:{confirmed_count}"),
-                    Style::new().fg(FG_ACCENT).add_modifier(Modifier::BOLD),
-                ));
+        .map(|row| match row {
+            InboxDisplayRow::Section { label, approved } => {
+                render_section_row(label, *approved, cols)
             }
-            if !wide && (summary.added_lines > 0 || summary.deleted_lines > 0) {
-                if !info_parts.is_empty() {
-                    info_parts.push(Span::raw(" "));
-                }
-                info_parts.push(Span::styled(
-                    format!("+{}", summary.added_lines),
-                    muted_style(),
-                ));
-            }
-
-            let mut cells = Vec::with_capacity(if wide { 6 } else { 5 });
-            cells.push(Line::from(
-                review_status_badge(summary.review.status).span(),
-            ));
-            cells.push(Line::from(Span::raw(title)));
-            cells.push(Line::from(Span::styled(branch, muted_style())));
-            cells.push(Line::from(audit_cell(summary, state)));
-            if wide {
-                cells.push(Line::from(Span::styled(
-                    format!("+{}/-{}", summary.added_lines, summary.deleted_lines),
-                    muted_style(),
-                )));
-            }
-            cells.push(Line::from(info_parts));
-
-            let style = if idx == selected {
-                selected_style()
-            } else {
-                Style::default()
-            };
-            Row::new(cells).style(style)
+            InboxDisplayRow::Review {
+                review_idx,
+                summary,
+            } => render_review_row(summary, *review_idx == selected, cols, state),
         })
         .collect();
 

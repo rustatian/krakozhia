@@ -124,7 +124,7 @@ pub(crate) struct ListArgs {
     /// Filter to project slug.
     #[arg(long)]
     project: Option<String>,
-    /// Filter by status: active (default), open, changes_requested, approved, archived, or all.
+    /// Filter by status: active (default), open, changes_requested, approved, or all.
     #[arg(long)]
     status: Option<String>,
     /// Maximum number of reviews to fetch from Temporal.
@@ -360,7 +360,7 @@ impl StatusFilter {
             Some("all") => Ok(Self::All),
             Some(other) => other.parse::<ReviewStatus>().map(Self::Exact).map_err(|_| {
                 anyhow::anyhow!(
-                    "invalid --status {other:?}: expected active, open, changes_requested, approved, archived, or all"
+                    "invalid --status {other:?}: expected active, open, changes_requested, approved, or all"
                 )
             }),
         }
@@ -377,7 +377,7 @@ impl StatusFilter {
     fn matches(self, status: ReviewStatus) -> bool {
         match self {
             Self::All => true,
-            Self::Active => status != ReviewStatus::Archived,
+            Self::Active => !status.is_closed(),
             Self::Exact(want) => status == want,
         }
     }
@@ -425,6 +425,9 @@ mod tests {
             StatusFilter::Active.list_scope(),
             ReviewListScope::RunningOnly
         );
+        assert!(StatusFilter::Active.matches(ReviewStatus::Open));
+        assert!(StatusFilter::Active.matches(ReviewStatus::ChangesRequested));
+        assert!(!StatusFilter::Active.matches(ReviewStatus::Approved));
         assert_eq!(
             StatusFilter::parse(Some("OPEN")).unwrap(),
             StatusFilter::Exact(ReviewStatus::Open)
@@ -437,6 +440,7 @@ mod tests {
             StatusFilter::parse(Some("all")).unwrap().list_scope(),
             ReviewListScope::RunningAndCompleted
         );
+        assert!(StatusFilter::parse(Some("archived")).is_err());
         assert!(StatusFilter::parse(Some("draft")).is_err());
         assert!(StatusFilter::parse(Some("bogus")).is_err());
 
