@@ -200,13 +200,6 @@ fn derive_detail_rex_status(detail: &ReviewDetail) -> RexStatusReport {
             Some("Ready for approval".to_string()),
         );
     }
-    if detail
-        .latest_audit
-        .as_ref()
-        .is_some_and(|audit| audit.audit.status == ReviewAuditStatus::Completed)
-    {
-        return rex_report(RexStatusState::Done, title, None);
-    }
     rex_report(RexStatusState::Idle, title, None)
 }
 
@@ -255,14 +248,9 @@ fn derive_inbox_rex_status(reviews: &[ReviewSummary]) -> RexStatusReport {
         );
     }
     if !reviews.is_empty()
-        && reviews.iter().all(|summary| {
-            summary.review.status == ReviewStatus::Approved
-                || (summary.review.status != ReviewStatus::Archived
-                    && summary
-                        .audit_summary
-                        .as_ref()
-                        .is_some_and(|audit| audit.status == ReviewAuditStatus::Completed))
-        })
+        && reviews
+            .iter()
+            .all(|summary| summary.review.status == ReviewStatus::Approved)
     {
         return rex_report(RexStatusState::Done, None, None);
     }
@@ -484,6 +472,20 @@ mod tests {
         assert_eq!(app.derive_rex_status().state, RexStatusState::Blocked);
 
         app.apply_review_detail(detail_with_audit(
+            ReviewStatus::Open,
+            Some(ReviewAuditStatus::Completed),
+            vec![make_run(ReviewAuditRunStatus::Completed)],
+        ));
+        assert_eq!(app.derive_rex_status().state, RexStatusState::Blocked);
+
+        app.apply_review_detail(detail_with_audit(
+            ReviewStatus::Open,
+            Some(ReviewAuditStatus::FixesApproved),
+            vec![make_run(ReviewAuditRunStatus::Completed)],
+        ));
+        assert_eq!(app.derive_rex_status().state, RexStatusState::Idle);
+
+        app.apply_review_detail(detail_with_audit(
             ReviewStatus::Approved,
             Some(ReviewAuditStatus::Completed),
             Vec::new(),
@@ -505,6 +507,57 @@ mod tests {
         assert_eq!(
             inbox_app.derive_rex_status().state,
             RexStatusState::Working { progress: Some(50) }
+        );
+
+        let mut inbox_completed = AppState::new();
+        inbox_completed.inbox.reviews.push(make_summary(
+            "rev_10",
+            ReviewStatus::Open,
+            Some(ReviewAuditSummary {
+                revision: 1,
+                status: ReviewAuditStatus::Completed,
+                ..Default::default()
+            }),
+        ));
+        assert_eq!(
+            inbox_completed.derive_rex_status().state,
+            RexStatusState::Blocked
+        );
+
+        let mut inbox_fixes = AppState::new();
+        inbox_fixes.inbox.reviews.push(make_summary(
+            "rev_11",
+            ReviewStatus::Open,
+            Some(ReviewAuditSummary {
+                revision: 1,
+                status: ReviewAuditStatus::FixesApproved,
+                ..Default::default()
+            }),
+        ));
+        assert_eq!(inbox_fixes.derive_rex_status().state, RexStatusState::Idle);
+
+        let mut inbox_approved = AppState::new();
+        inbox_approved.inbox.reviews.push(make_summary(
+            "rev_12",
+            ReviewStatus::Approved,
+            Some(ReviewAuditSummary {
+                revision: 1,
+                status: ReviewAuditStatus::Completed,
+                ..Default::default()
+            }),
+        ));
+        assert_eq!(
+            inbox_approved.derive_rex_status().state,
+            RexStatusState::Done
+        );
+
+        inbox_approved
+            .inbox
+            .reviews
+            .push(make_summary("rev_13", ReviewStatus::Archived, None));
+        assert_eq!(
+            inbox_approved.derive_rex_status().state,
+            RexStatusState::Idle
         );
     }
 

@@ -105,7 +105,7 @@ fn current_rev_audit_approve_block(
 }
 
 pub(super) fn can_approve_detail(detail: &ReviewDetail) -> bool {
-    detail.review.status != ReviewStatus::Archived
+    !detail.review.status.is_closed()
         && detail
             .latest_audit
             .as_ref()
@@ -310,10 +310,42 @@ mod tests {
                 true,
             ),
             (
-                "archived review blocks approve",
+                "archived review beats blocking audit",
                 ReviewStatus::Archived,
                 2,
                 Some((2, ReviewAuditStatus::Reviewing)),
+                Some("Review is already closed."),
+                false,
+            ),
+            (
+                "archived review with completed audit blocks approve",
+                ReviewStatus::Archived,
+                2,
+                Some((2, ReviewAuditStatus::Completed)),
+                Some("Review is already closed."),
+                false,
+            ),
+            (
+                "archived review without audit blocks approve",
+                ReviewStatus::Archived,
+                2,
+                None,
+                Some("Review is already closed."),
+                false,
+            ),
+            (
+                "approved review with completed audit blocks approve",
+                ReviewStatus::Approved,
+                2,
+                Some((2, ReviewAuditStatus::Completed)),
+                Some("Review is already closed."),
+                false,
+            ),
+            (
+                "approved review without audit blocks approve",
+                ReviewStatus::Approved,
+                2,
+                None,
                 Some("Review is already closed."),
                 false,
             ),
