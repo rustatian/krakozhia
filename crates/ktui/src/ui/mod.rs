@@ -158,12 +158,10 @@ impl RenderCache {
 }
 
 pub(super) fn inset_body(area: Rect) -> Rect {
-    let horizontal = if area.width >= 100 {
-        2
-    } else if area.width >= 84 {
-        1
-    } else {
-        0
+    let horizontal = match area.width {
+        100.. => 2,
+        84..100 => 1,
+        _ => 0,
     };
     let vertical = u16::from(area.height >= 26);
     area.inner(Margin {

@@ -30,13 +30,11 @@ fn format_elapsed(
         (None, _) => return None,
     };
     let secs = end.saturating_sub(start).max(0);
-    if secs < 60 {
-        Some(format!("{secs}s"))
-    } else if secs < 3600 {
-        Some(format!("{}m{:02}s", secs / 60, secs % 60))
-    } else {
-        Some(format!("{}h{:02}m", secs / 3600, (secs % 3600) / 60))
-    }
+    Some(match secs {
+        ..60 => format!("{secs}s"),
+        60..3600 => format!("{}m{:02}s", secs / 60, secs % 60),
+        _ => format!("{}h{:02}m", secs / 3600, (secs % 3600) / 60),
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -130,12 +128,10 @@ pub(super) fn render_graph(frame: &mut Frame<'_>, area: Rect, state: &AppState) 
         return;
     }
 
-    let selected_height = if area.height >= 18 {
-        4
-    } else if area.height >= 12 {
-        3
-    } else {
-        2
+    let selected_height = match area.height {
+        18.. => 4,
+        12..18 => 3,
+        _ => 2,
     };
     let spacing = u16::from(area.height >= 16);
     let chunks = Layout::default()
@@ -290,14 +286,11 @@ fn render_summary_line(
 }
 
 fn compute_geometry(viewport_width: u16, viewport_height: u16) -> GraphGeometry {
-    let node_width = if viewport_width >= 140 {
-        30
-    } else if viewport_width >= 110 {
-        26
-    } else if viewport_width >= 88 {
-        24
-    } else {
-        20
+    let node_width = match viewport_width {
+        140.. => 30,
+        110..140 => 26,
+        88..110 => 24,
+        _ => 20,
     };
     let col_gap = if viewport_width >= 88 { 3 } else { 2 };
     let row_gap = if viewport_height >= 14 { 2 } else { 1 };
@@ -376,12 +369,10 @@ fn shows_finding_count(node: &GraphNodeView) -> bool {
 }
 
 fn format_finding_badge(count: i32, compact: bool) -> String {
-    if compact {
-        format!("{count}f")
-    } else if count == 1 {
-        "1 finding".to_string()
-    } else {
-        format!("{count} findings")
+    match (compact, count) {
+        (true, _) => format!("{count}f"),
+        (false, 1) => "1 finding".to_string(),
+        (false, _) => format!("{count} findings"),
     }
 }
 

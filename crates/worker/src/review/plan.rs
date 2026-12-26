@@ -186,29 +186,14 @@ fn fallback_skip_reason(
     has_perf: bool,
 ) -> &'static str {
     match lens {
-        SpecialistLens::TestsVerification => {
-            if docs_only {
-                "skipped on docs/config-only diff"
-            } else {
-                "capped at 4 active specialist lenses"
-            }
+        SpecialistLens::TestsVerification | SpecialistLens::PerformanceSystems if docs_only => {
+            "skipped on docs/config-only diff"
         }
-        SpecialistLens::PerformanceSystems => {
-            if docs_only {
-                "skipped on docs/config-only diff"
-            } else if !has_perf {
-                "no C/Rust/SQL or store files changed"
-            } else {
-                "capped at 4 active specialist lenses"
-            }
-        }
-        SpecialistLens::InfraOps => {
-            if !has_infra {
-                "no infra, CI, or Dockerfile files changed"
-            } else {
-                "capped at 4 active specialist lenses"
-            }
-        }
+        SpecialistLens::PerformanceSystems if !has_perf => "no C/Rust/SQL or store files changed",
+        SpecialistLens::InfraOps if !has_infra => "no infra, CI, or Dockerfile files changed",
+        SpecialistLens::TestsVerification
+        | SpecialistLens::PerformanceSystems
+        | SpecialistLens::InfraOps => "capped at 4 active specialist lenses",
         SpecialistLens::CorrectnessSecurity if docs_only => "docs/config-only diff",
         _ => "not selected",
     }

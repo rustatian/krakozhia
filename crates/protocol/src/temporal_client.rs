@@ -404,16 +404,16 @@ fn map_query_error(wf_id: &str, err: WorkflowQueryError) -> TemporalClientError 
 }
 
 fn map_grpc_status(wf_id: &str, code: i32, message: &str, display: String) -> TemporalClientError {
-    if code == GRPC_CODE_NOT_FOUND {
-        TemporalClientError::NotFound(wf_id.to_string())
-    } else if code == GRPC_CODE_FAILED_PRECONDITION
-        && message
-            .to_ascii_lowercase()
-            .contains("workflow execution already completed")
-    {
-        TemporalClientError::AlreadyCompleted(wf_id.to_string())
-    } else {
-        TemporalClientError::Rpc(display)
+    match code {
+        GRPC_CODE_NOT_FOUND => TemporalClientError::NotFound(wf_id.to_string()),
+        GRPC_CODE_FAILED_PRECONDITION
+            if message
+                .to_ascii_lowercase()
+                .contains("workflow execution already completed") =>
+        {
+            TemporalClientError::AlreadyCompleted(wf_id.to_string())
+        }
+        _ => TemporalClientError::Rpc(display),
     }
 }
 

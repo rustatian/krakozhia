@@ -73,14 +73,11 @@ pub fn infer_review_language(repo_path: &str) -> &'static str {
         .next()
         .unwrap_or(trimmed)
         .to_ascii_lowercase();
-    if base == "dockerfile" || base.starts_with("dockerfile.") {
-        return "docker";
-    }
-    if base == "go.mod" || base == "go.work" {
-        return "go";
-    }
-    if base == "cargo.toml" {
-        return "rust";
+    match base.as_str() {
+        b if b == "dockerfile" || b.starts_with("dockerfile.") => return "docker",
+        "go.mod" | "go.work" => return "go",
+        "cargo.toml" => return "rust",
+        _ => {}
     }
     let ext = base.rsplit_once('.').map_or("", |(_, extension)| extension);
     match ext {

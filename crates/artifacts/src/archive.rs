@@ -168,26 +168,28 @@ fn extract_repo_snapshot_with_limits(
                 entry.rel_path
             )));
         }
-        if entry.rel_path == "meta.json" {
-            let parsed: RevisionSnapshotMeta = serde_json::from_slice(&entry.bytes)?;
-            meta = Some(parsed);
-            extractor.write_new_validated(&entry.rel_path, &entry.bytes, 0o400)?;
-        } else if entry.rel_path == "diff.patch" {
-            extractor.write_new_validated(&entry.rel_path, &entry.bytes, 0o400)?;
-        } else if entry.rel_path.starts_with("repo/") || entry.rel_path.starts_with("before/") {
-            if entry.bytes.len() > max_file_bytes {
-                return Err(ArtifactError::ArchiveLimit(format!(
-                    "snapshot file {:?} exceeds {max_file_bytes} bytes",
+        match entry.rel_path.as_str() {
+            "meta.json" => {
+                let parsed: RevisionSnapshotMeta = serde_json::from_slice(&entry.bytes)?;
+                meta = Some(parsed);
+            }
+            "diff.patch" => {}
+            path if path.starts_with("repo/") || path.starts_with("before/") => {
+                if entry.bytes.len() > max_file_bytes {
+                    return Err(ArtifactError::ArchiveLimit(format!(
+                        "snapshot file {:?} exceeds {max_file_bytes} bytes",
+                        entry.rel_path
+                    )));
+                }
+            }
+            _ => {
+                return Err(ArtifactError::InvalidPath(format!(
+                    "unexpected snapshot entry {:?}",
                     entry.rel_path
                 )));
             }
-            extractor.write_new_validated(&entry.rel_path, &entry.bytes, 0o400)?;
-        } else {
-            return Err(ArtifactError::InvalidPath(format!(
-                "unexpected snapshot entry {:?}",
-                entry.rel_path
-            )));
         }
+        extractor.write_new_validated(&entry.rel_path, &entry.bytes, 0o400)?;
         seen.insert(entry.rel_path);
         Ok(())
     })?;

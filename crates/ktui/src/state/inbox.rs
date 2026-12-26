@@ -166,13 +166,11 @@ impl InboxState {
             }
             len += 1;
         }
-        if let Some(pos) = found {
-            self.selected_index = pos;
-        } else if len == 0 {
-            self.selected_index = 0;
-        } else if self.selected_index >= len {
-            self.selected_index = len - 1;
-        }
+        self.selected_index = match (found, len) {
+            (Some(pos), _) => pos,
+            (None, 0) => 0,
+            (None, n) => self.selected_index.min(n - 1),
+        };
     }
 
     pub fn select_review_by_id(&mut self, review_id: &str) -> bool {

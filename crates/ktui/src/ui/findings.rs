@@ -490,12 +490,10 @@ fn build_finding_detail_lines(
         lines.push(section_rule("References", FG_ACCENT, width));
         for r in &finding.references {
             let ref_path = sanitize_terminal_text(&r.file_path);
-            let ref_loc = if r.start_line > 0 && r.end_line > r.start_line {
-                format!("{ref_path}:{}-{}", r.start_line, r.end_line)
-            } else if r.start_line > 0 {
-                format!("{ref_path}:{}", r.start_line)
-            } else {
-                ref_path
+            let ref_loc = match (r.start_line, r.end_line) {
+                (start @ 1.., end) if end > start => format!("{ref_path}:{start}-{end}"),
+                (start @ 1.., _) => format!("{ref_path}:{start}"),
+                _ => ref_path,
             };
             let label = if r.symbol.trim().is_empty() {
                 format!("  • {ref_loc}")
@@ -616,12 +614,10 @@ fn render_queue_bar(
     sent: bool,
     interactive: bool,
 ) {
-    let mode_note = if sent {
-        "sent"
-    } else if interactive {
-        "ready"
-    } else {
-        "read-only"
+    let mode_note = match (sent, interactive) {
+        (true, _) => "sent",
+        (false, true) => "ready",
+        (false, false) => "read-only",
     };
     let line1 = Line::from(vec![
         Span::styled(

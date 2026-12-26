@@ -440,10 +440,14 @@ mod tests {
         let mut api_key_header = None;
         for line in lines {
             if let Some((name, value)) = line.split_once(':') {
-                if name.eq_ignore_ascii_case("content-length") {
-                    content_length = value.trim().parse().expect("content-length");
-                } else if name.eq_ignore_ascii_case("x-goog-api-key") {
-                    api_key_header = Some(value.trim().to_string());
+                match name.to_ascii_lowercase().as_str() {
+                    "content-length" => {
+                        content_length = value.trim().parse().expect("content-length");
+                    }
+                    "x-goog-api-key" => {
+                        api_key_header = Some(value.trim().to_string());
+                    }
+                    _ => {}
                 }
             }
         }

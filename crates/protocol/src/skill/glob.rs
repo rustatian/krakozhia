@@ -116,19 +116,22 @@ fn match_tokens(tokens: &[SegmentToken], text: &[char]) -> bool {
     let mut star_ti: Option<usize> = None;
     let mut star_ci = 0;
     while ci < text.len() {
-        if ti < tokens.len() && matches!(tokens[ti], SegmentToken::AnySeq) {
-            star_ti = Some(ti);
-            star_ci = ci;
-            ti += 1;
-        } else if ti < tokens.len() && token_matches(&tokens[ti], text[ci]) {
-            ti += 1;
-            ci += 1;
-        } else if let Some(saved_ti) = star_ti {
-            ti = saved_ti + 1;
-            star_ci += 1;
-            ci = star_ci;
-        } else {
-            return false;
+        match (tokens.get(ti), star_ti) {
+            (Some(SegmentToken::AnySeq), _) => {
+                star_ti = Some(ti);
+                star_ci = ci;
+                ti += 1;
+            }
+            (Some(token), _) if token_matches(token, text[ci]) => {
+                ti += 1;
+                ci += 1;
+            }
+            (_, Some(saved_ti)) => {
+                ti = saved_ti + 1;
+                star_ci += 1;
+                ci = star_ci;
+            }
+            (_, None) => return false,
         }
     }
     while ti < tokens.len() && matches!(tokens[ti], SegmentToken::AnySeq) {

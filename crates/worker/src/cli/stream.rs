@@ -133,12 +133,10 @@ impl ReviewerStreamParser {
             "step_update" => {
                 let tool = first_non_empty(&[ev.tool_name.trim(), ev.name.trim()]);
                 let step_type = ev.step_type.trim();
-                if !tool.is_empty() {
-                    on_progress(&format!("Calling tool: {tool}"));
-                } else if !step_type.is_empty() {
-                    on_progress(&format!("Running step: {step_type}"));
-                } else {
-                    on_progress("Reasoning over code paths");
+                match (tool, step_type) {
+                    ("", "") => on_progress("Reasoning over code paths"),
+                    ("", step) => on_progress(&format!("Running step: {step}")),
+                    (name, _) => on_progress(&format!("Calling tool: {name}")),
                 }
             }
             "tool_use" | "tool_call" => {
