@@ -329,28 +329,51 @@ fn inbox_renders_five_tabs_and_separates_in_work_from_approved() {
     let mut all_tab = sample_inbox_state();
     all_tab.inbox.set_status_filter(InboxStatusFilter::All);
     all_tab.inbox.selected_index = 0;
-    let all_rendered = render_frame(&all_tab, 120, 24);
-    let all_text = buffer_text(&all_rendered.buf);
-    let in_work_hdr = find_text_pos(&all_rendered.buf, "In Work (2)")
-        .expect("In Work section header missing in All tab");
-    let open_pos = find_text_pos(&all_rendered.buf, "Add auth token check")
-        .expect("in-work row missing in All tab");
-    let approved_hdr = find_text_pos(&all_rendered.buf, "Approved (1)")
-        .expect("Approved section header missing in All tab");
-    let appr_pos = find_text_pos(&all_rendered.buf, "Ship auth audit logs")
-        .expect("approved row missing in All tab");
-    assert!(
-        in_work_hdr.y < open_pos.y && open_pos.y < approved_hdr.y && approved_hdr.y < appr_pos.y,
-        "unexpected section order in All tab:\n{all_text}"
-    );
-    let unselected_appr_cell = all_rendered
-        .buf
-        .cell((appr_pos.x, appr_pos.y))
-        .expect("approved cell");
-    assert!(
-        unselected_appr_cell.modifier.contains(Modifier::DIM),
-        "unselected approved row must render dimmed"
-    );
+    for (w, h) in [(80, 24), (120, 24)] {
+        let all_rendered = render_frame(&all_tab, w, h);
+        let all_text = buffer_text(&all_rendered.buf);
+        let in_work_hdr = find_text_pos(&all_rendered.buf, "In Work (2)")
+            .unwrap_or_else(|| panic!("In Work section header missing in All tab at {w}x{h}"));
+        let open_pos = find_text_pos(&all_rendered.buf, "Add auth token check")
+            .unwrap_or_else(|| panic!("in-work row missing in All tab at {w}x{h}"));
+        let approved_hdr = find_text_pos(&all_rendered.buf, "Approved (1)")
+            .unwrap_or_else(|| panic!("Approved section header missing in All tab at {w}x{h}"));
+        let appr_pos = find_text_pos(&all_rendered.buf, "Ship auth audit logs")
+            .unwrap_or_else(|| panic!("approved row missing in All tab at {w}x{h}"));
+        assert!(
+            in_work_hdr.y < open_pos.y
+                && open_pos.y < approved_hdr.y
+                && approved_hdr.y < appr_pos.y,
+            "unexpected section order in All tab at {w}x{h}:\n{all_text}"
+        );
+        let unselected_appr_cell = all_rendered
+            .buf
+            .cell((appr_pos.x, appr_pos.y))
+            .expect("approved cell");
+        assert!(
+            unselected_appr_cell.modifier.contains(Modifier::DIM),
+            "unselected approved row must render dimmed at {w}x{h}"
+        );
+        if w < 96 {
+            let narrow_added = find_text_pos(&all_rendered.buf, "+18")
+                .unwrap_or_else(|| panic!("missing narrow +18 diff info at {w}x{h}:\n{all_text}"));
+            assert_eq!(narrow_added.y, appr_pos.y);
+            assert!(
+                all_rendered
+                    .buf
+                    .cell((narrow_added.x, narrow_added.y))
+                    .expect("narrow +18 cell")
+                    .modifier
+                    .contains(Modifier::DIM),
+                "narrow approved +18 info must render dimmed at {w}x{h}"
+            );
+        } else {
+            assert!(
+                all_text.contains("+18/-4"),
+                "missing wide diff column at {w}x{h}:\n{all_text}"
+            );
+        }
+    }
 
     all_tab.inbox.selected_index = 2;
     let selected_rendered = render_frame(&all_tab, 120, 10);
