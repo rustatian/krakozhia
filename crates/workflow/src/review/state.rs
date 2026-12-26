@@ -1,11 +1,11 @@
-//! Entity state transitions, audit progress application, phase derivation, and memo summaries.
+//! State transitions, audit progress updates, phase derivation, and memo summaries.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Utc};
 use krakozhia_protocol::audit::{
     ReviewAudit, ReviewAuditDetailResponse, ReviewAuditMode, ReviewAuditNodeKind,
-    ReviewAuditRunStatus, ReviewAuditStatus, ReviewAuditSummary, ReviewModelConfig,
+    ReviewAuditRunStatus, ReviewAuditStatus, ReviewAuditSummary,
 };
 use krakozhia_protocol::finding::{ReviewFindingHumanDecision, ReviewFindingTriageStatus};
 use krakozhia_protocol::review::{ReviewRevision, ReviewRevisionInfo, ReviewStatus, ReviewSummary};
@@ -20,22 +20,19 @@ use temporalio_sdk::SyncWorkflowContext;
 use super::ReviewWorkflow;
 use super::render::render_prior_triage_summary;
 
-/// Cleanly audited revision baseline eligible as the `base/` snapshot for the next Delta pass.
+/// Cleanly audited revision baseline used as the `base/` snapshot for the next Delta pass.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AuditedSnapshotBaseline {
     pub(crate) revision: i32,
     pub(crate) snapshot_key: String,
 }
 
-/// Named parameters for queuing one revision audit pass.
+/// Parameters for queuing one revision audit pass.
 pub(crate) struct EnqueueAuditRequest {
-    pub mode: ReviewAuditMode,
-    pub base_revision: i32,
     pub snapshot_key: String,
-    pub base_snapshot_key: Option<String>,
+    pub base: Option<AuditedSnapshotBaseline>,
     pub prior_triage_md: String,
     pub gate: AuditManifestGate,
-    pub models: ReviewModelConfig,
 }
 
 impl ReviewWorkflow {
@@ -99,7 +96,7 @@ impl ReviewWorkflow {
                 } else {
                     "audit cancelled"
                 };
-                mark_audit_cancelled(latest, reason, now);
+                terminate_audit(latest, AuditStop::Cancelled, reason, now);
             } else if output.any_failed && !output.any_succeeded {
                 latest.audit.status = ReviewAuditStatus::Failed;
                 latest.audit.error_message = if output.error_message.trim().is_empty() {
@@ -132,23 +129,25 @@ impl ReviewWorkflow {
 
     pub(crate) fn finalize_audit_error(&mut self, error: &str, now: DateTime<Utc>) {
         if let Some(latest) = &mut self.detail.latest_audit {
-            for run in &mut latest.runs {
-                if matches!(
-                    run.status,
-                    ReviewAuditRunStatus::Queued | ReviewAuditRunStatus::Running
-                ) {
-                    run.status = ReviewAuditRunStatus::Failed;
-                    run.stage_message = "Failed".to_string();
-                    run.error_message = error.to_string();
-                    run.finished_at = Some(now);
-                    run.updated_at = now;
-                }
-            }
-            latest.audit.status = ReviewAuditStatus::Failed;
-            latest.audit.error_message = error.to_string();
-            latest.audit.updated_at = now;
+            terminate_audit(latest, AuditStop::Failed, error, now);
         }
         self.detail.review.updated_at = now;
+    }
+
+    fn cancel_active_or_pending_audit(&mut self, reason: &str, now: DateTime<Utc>) -> bool {
+        if let Some(token) = &self.active_cancel {
+            self.cancel_reason = reason.to_string();
+            token.cancel();
+            return false;
+        }
+        self.pending_audit = None;
+        if let Some(latest) = &mut self.detail.latest_audit
+            && !latest.audit.status.is_terminal()
+        {
+            terminate_audit(latest, AuditStop::Cancelled, reason, now);
+            return true;
+        }
+        false
     }
 
     pub(crate) fn apply_update_status(
@@ -157,39 +156,20 @@ impl ReviewWorkflow {
         input: UpdateReviewStatusInput,
     ) {
         if input.status == ReviewStatus::Archived {
-            let reason = "review archived".to_string();
-            if let Some(token) = &self.active_cancel {
-                self.cancel_reason = reason;
-                token.cancel();
-            } else {
-                self.pending_audit = None;
-                if let Some(latest) = &mut self.detail.latest_audit
-                    && !latest.audit.status.is_terminal()
-                {
-                    mark_audit_cancelled(latest, &reason, now);
-                }
-            }
+            self.cancel_active_or_pending_audit("review archived", now);
         }
         self.detail.review.status = input.status;
         self.detail.review.updated_at = now;
     }
 
     pub(crate) fn apply_cancel_audit(&mut self, now: DateTime<Utc>, input: CancelAuditInput) {
-        let reason = if input.reason.trim().is_empty() {
-            "cancelled by operator".to_string()
+        let trimmed = input.reason.trim();
+        let reason = if trimmed.is_empty() {
+            "cancelled by operator"
         } else {
-            input.reason.trim().to_string()
+            trimmed
         };
-        if let Some(token) = &self.active_cancel {
-            self.cancel_reason = reason;
-            token.cancel();
-            return;
-        }
-        self.pending_audit = None;
-        if let Some(latest) = &mut self.detail.latest_audit
-            && !latest.audit.status.is_terminal()
-        {
-            mark_audit_cancelled(latest, &reason, now);
+        if self.cancel_active_or_pending_audit(reason, now) {
             self.detail.review.updated_at = now;
         }
     }
@@ -295,12 +275,19 @@ impl ReviewWorkflow {
     pub(crate) fn enqueue_audit(&mut self, now: DateTime<Utc>, req: EnqueueAuditRequest) {
         self.audit_seq += 1;
         let audit_id = format!("{}-a{}", self.detail.review.id, self.audit_seq);
+        let mode = if req.base.is_some() {
+            ReviewAuditMode::Delta
+        } else {
+            ReviewAuditMode::Full
+        };
+        let base_revision = req.base.as_ref().map_or(0, |b| b.revision);
+        let base_snapshot_key = req.base.map(|b| b.snapshot_key);
         let audit = ReviewAudit {
             id: audit_id.clone(),
             review_id: self.detail.review.id.clone(),
             revision: self.detail.review.current_revision,
-            mode: req.mode,
-            base_revision: req.base_revision,
+            mode,
+            base_revision,
             status: ReviewAuditStatus::Reviewing,
             triage_summary_md: String::new(),
             error_message: String::new(),
@@ -323,15 +310,15 @@ impl ReviewWorkflow {
             base_ref: self.detail.review.base_ref.clone(),
             base_sha: self.detail.revision.base_sha.clone(),
             revision: self.detail.review.current_revision,
-            mode: req.mode,
-            base_revision: req.base_revision,
+            mode,
+            base_revision,
             snapshot_key: req.snapshot_key,
-            base_snapshot_key: req.base_snapshot_key,
+            base_snapshot_key,
             summary_md: self.detail.revision.summary_md.clone(),
             step_summary_md: self.detail.revision.step_summary_md.clone(),
             prior_triage_md: req.prior_triage_md,
             gate: req.gate,
-            models: req.models,
+            models: self.models.clone(),
         };
         self.pending_audit = Some(AuditPassWorkflowInput {
             ctx,
@@ -369,8 +356,9 @@ impl ReviewWorkflow {
             .unwrap_or_default();
         let base_revision = self.prior_audit.as_ref().map_or(0, |a| a.audit.revision);
 
-        if !input.title.trim().is_empty() {
-            self.detail.review.title = input.title.trim().to_string();
+        let title = input.title.trim();
+        if !title.is_empty() {
+            self.detail.review.title = title.to_string();
         }
         if let Some(models) = input.models {
             self.models = models;
@@ -400,27 +388,18 @@ impl ReviewWorkflow {
         });
         self.detail.revision = revision;
 
-        let base_snapshot_key = self
+        let base = self
             .last_audited_baseline
             .as_ref()
             .filter(|b| b.revision == base_revision && b.revision > 0 && b.revision < next_rev)
-            .map(|b| b.snapshot_key.clone());
-        let is_delta = base_snapshot_key.is_some();
-        let mode = if is_delta {
-            ReviewAuditMode::Delta
-        } else {
-            ReviewAuditMode::Full
-        };
+            .cloned();
         self.enqueue_audit(
             now,
             EnqueueAuditRequest {
-                mode,
-                base_revision: if is_delta { base_revision } else { 0 },
                 snapshot_key: input.snapshot_key,
-                base_snapshot_key,
+                base,
                 prior_triage_md,
                 gate: input.gate,
-                models: self.models.clone(),
             },
         );
     }
@@ -435,17 +414,19 @@ impl ReviewWorkflow {
             .map(|d| (d.finding_id, d))
             .collect();
         for finding in &mut latest.findings {
-            if let Some(dec) = decision_map.get(&finding.id) {
-                finding.triage_status = dec.triage_status;
-                if let Some(likelihood) = dec.likelihood {
-                    finding.likelihood = likelihood;
-                }
-                finding.duplicate_of_id = dec.duplicate_of_id;
-                if !dec.main_agent_note.trim().is_empty() {
-                    finding.main_agent_note = dec.main_agent_note.trim().to_string();
-                }
-                finding.updated_at = now;
+            let Some(dec) = decision_map.get(&finding.id) else {
+                continue;
+            };
+            finding.triage_status = dec.triage_status;
+            if let Some(likelihood) = dec.likelihood {
+                finding.likelihood = likelihood;
             }
+            finding.duplicate_of_id = dec.duplicate_of_id;
+            let note = dec.main_agent_note.trim();
+            if !note.is_empty() {
+                finding.main_agent_note = note.to_string();
+            }
+            finding.updated_at = now;
         }
         let dismissed_canonicals: BTreeSet<i64> = latest
             .findings
@@ -477,17 +458,18 @@ impl ReviewWorkflow {
         let approved: BTreeSet<i64> = input.approved_finding_ids.into_iter().collect();
         let mut any_approved = false;
         for finding in &mut latest.findings {
-            if finding.triage_status == ReviewFindingTriageStatus::Confirmed
-                && finding.duplicate_of_id.is_none()
+            if finding.triage_status != ReviewFindingTriageStatus::Confirmed
+                || finding.duplicate_of_id.is_some()
             {
-                if approved.contains(&finding.id) {
-                    finding.human_decision = ReviewFindingHumanDecision::Approved;
-                    any_approved = true;
-                } else {
-                    finding.human_decision = ReviewFindingHumanDecision::Rejected;
-                }
-                finding.updated_at = now;
+                continue;
             }
+            if approved.contains(&finding.id) {
+                finding.human_decision = ReviewFindingHumanDecision::Approved;
+                any_approved = true;
+            } else {
+                finding.human_decision = ReviewFindingHumanDecision::Rejected;
+            }
+            finding.updated_at = now;
         }
         latest.audit.status = if any_approved {
             ReviewAuditStatus::FixesApproved
@@ -499,23 +481,43 @@ impl ReviewWorkflow {
     }
 }
 
-pub(crate) fn mark_audit_cancelled(
+enum AuditStop {
+    Failed,
+    Cancelled,
+}
+
+fn terminate_audit(
     latest: &mut ReviewAuditDetailResponse,
+    stop: AuditStop,
     reason: &str,
     now: DateTime<Utc>,
 ) {
+    let run_status = match stop {
+        AuditStop::Failed => ReviewAuditRunStatus::Failed,
+        AuditStop::Cancelled => ReviewAuditRunStatus::Cancelled,
+    };
+    let stage = match stop {
+        AuditStop::Failed => "Failed",
+        AuditStop::Cancelled => "Cancelled",
+    };
     for run in &mut latest.runs {
         if matches!(
             run.status,
             ReviewAuditRunStatus::Queued | ReviewAuditRunStatus::Running
         ) {
-            run.status = ReviewAuditRunStatus::Cancelled;
-            run.stage_message = "Cancelled".to_string();
+            run.status = run_status;
+            run.stage_message = stage.to_string();
+            if matches!(stop, AuditStop::Failed) {
+                run.error_message = reason.to_string();
+            }
             run.finished_at = Some(now);
             run.updated_at = now;
         }
     }
-    latest.audit.status = ReviewAuditStatus::Cancelled;
+    latest.audit.status = match stop {
+        AuditStop::Failed => ReviewAuditStatus::Failed,
+        AuditStop::Cancelled => ReviewAuditStatus::Cancelled,
+    };
     latest.audit.error_message = reason.to_string();
     latest.audit.updated_at = now;
 }

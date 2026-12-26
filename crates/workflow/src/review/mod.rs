@@ -1,4 +1,4 @@
-//! Long-lived Temporal entity workflow `ReviewWorkflow` owning review state and spawning `AuditPassWorkflow` children.
+//! Entity workflow `ReviewWorkflow` for review state and `AuditPassWorkflow` execution.
 
 pub(crate) mod render;
 mod state;
@@ -7,10 +7,9 @@ mod tests;
 mod validate;
 
 use std::error::Error as StdError;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, Utc};
-use krakozhia_protocol::audit::{ReviewAuditDetailResponse, ReviewAuditMode, ReviewModelConfig};
+use krakozhia_protocol::audit::{ReviewAuditDetailResponse, ReviewModelConfig};
 use krakozhia_protocol::review::{
     Review, ReviewDetail, ReviewRevision, ReviewRevisionInfo, ReviewStatus,
 };
@@ -31,21 +30,15 @@ use temporalio_sdk::{
 
 use self::state::{AuditedSnapshotBaseline, EnqueueAuditRequest};
 use crate::audit_pass::AuditPassWorkflow;
+use crate::system_time_to_utc;
 
 pub(crate) type BoxErr = Box<dyn StdError + Send + Sync>;
 
 pub(crate) fn val_err(msg: impl Into<String>) -> BoxErr {
-    Box::new(std::io::Error::new(
-        std::io::ErrorKind::InvalidInput,
-        msg.into(),
-    ))
+    msg.into().into()
 }
 
-fn system_time_to_utc(raw: Option<SystemTime>) -> DateTime<Utc> {
-    DateTime::<Utc>::from(raw.unwrap_or(UNIX_EPOCH))
-}
-
-/// Long-lived entity workflow owning one code review, its revisions, audits, findings, and triage state.
+/// Entity workflow that owns one review, its revisions, audits, findings, and triage state.
 #[workflow]
 pub struct ReviewWorkflow {
     pub(crate) detail: ReviewDetail,
@@ -64,24 +57,20 @@ pub struct ReviewWorkflow {
 
 #[workflow_methods]
 impl ReviewWorkflow {
-    /// Initializes a new review workflow from Revision 1 input.
     #[init]
     fn new(ctx: &WorkflowContextView, input: ReviewWorkflowInput) -> Self {
         let now = system_time_to_utc(ctx.start_time());
         Self::from_input(now, input)
     }
 
-    /// Returns the complete current review state and derived actionable phase.
     #[query(name = QUERY_GET_STATE)]
     pub fn get_state(&self, _ctx: &WorkflowContextView) -> ReviewWorkflowState {
         self.snapshot_state()
     }
 
-    /// Receives live per-step progress signals emitted by the active `AuditPassWorkflow` child.
     #[signal(name = SIGNAL_AUDIT_PROGRESS)]
     pub fn audit_progress(&mut self, ctx: &mut SyncWorkflowContext<Self>, progress: AuditProgress) {
-        let update_memo = self.apply_audit_progress(progress);
-        if update_memo {
+        if self.apply_audit_progress(progress) {
             self.sync_memo_sync(ctx);
         }
     }
@@ -95,17 +84,13 @@ impl ReviewWorkflow {
         self.check_push_revision(input)
     }
 
-    /// Appends Revision N+1, marks fixed findings, and queues a delta or full audit.
     #[update(name = UPDATE_PUSH_REVISION)]
     pub fn push_revision(
         &mut self,
         ctx: &mut SyncWorkflowContext<Self>,
         input: PushRevisionInput,
     ) -> ReviewWorkflowState {
-        let now = system_time_to_utc(ctx.workflow_time());
-        self.apply_push_revision(now, input);
-        self.sync_memo_sync(ctx);
-        self.snapshot_state()
+        self.apply_update(ctx, |wf, now| wf.apply_push_revision(now, input))
     }
 
     #[update_validator(submit_triage)]
@@ -117,17 +102,13 @@ impl ReviewWorkflow {
         self.check_submit_triage(input)
     }
 
-    /// Records verified main-agent triage verdicts and moves the audit to `AwaitingHuman`.
     #[update(name = UPDATE_SUBMIT_TRIAGE)]
     pub fn submit_triage(
         &mut self,
         ctx: &mut SyncWorkflowContext<Self>,
         input: SubmitTriageInput,
     ) -> ReviewWorkflowState {
-        let now = system_time_to_utc(ctx.workflow_time());
-        self.apply_submit_triage(now, input);
-        self.sync_memo_sync(ctx);
-        self.snapshot_state()
+        self.apply_update(ctx, |wf, now| wf.apply_submit_triage(now, input))
     }
 
     #[update_validator(submit_fix_plan)]
@@ -139,17 +120,13 @@ impl ReviewWorkflow {
         self.check_submit_fix_plan(input)
     }
 
-    /// Records human fix-queue decisions and transitions the audit to `FixesApproved` or `Completed`.
     #[update(name = UPDATE_SUBMIT_FIX_PLAN)]
     pub fn submit_fix_plan(
         &mut self,
         ctx: &mut SyncWorkflowContext<Self>,
         input: SubmitFixPlanInput,
     ) -> ReviewWorkflowState {
-        let now = system_time_to_utc(ctx.workflow_time());
-        self.apply_submit_fix_plan(now, input);
-        self.sync_memo_sync(ctx);
-        self.snapshot_state()
+        self.apply_update(ctx, |wf, now| wf.apply_submit_fix_plan(now, input))
     }
 
     #[update_validator(update_status)]
@@ -161,17 +138,13 @@ impl ReviewWorkflow {
         self.check_update_status(input)
     }
 
-    /// Transitions review lifecycle status (`Open`, `ChangesRequested`, `Approved`, `Archived`).
     #[update(name = UPDATE_STATUS)]
     pub fn update_status(
         &mut self,
         ctx: &mut SyncWorkflowContext<Self>,
         input: UpdateReviewStatusInput,
     ) -> ReviewWorkflowState {
-        let now = system_time_to_utc(ctx.workflow_time());
-        self.apply_update_status(now, input);
-        self.sync_memo_sync(ctx);
-        self.snapshot_state()
+        self.apply_update(ctx, |wf, now| wf.apply_update_status(now, input))
     }
 
     #[update_validator(cancel_audit)]
@@ -183,35 +156,27 @@ impl ReviewWorkflow {
         self.check_cancel_audit(input)
     }
 
-    /// Cancels an active or nonterminal audit inside this review workflow.
     #[update(name = UPDATE_CANCEL_AUDIT)]
     pub fn cancel_audit(
         &mut self,
         ctx: &mut SyncWorkflowContext<Self>,
         input: CancelAuditInput,
     ) -> ReviewWorkflowState {
-        let now = system_time_to_utc(ctx.workflow_time());
-        self.apply_cancel_audit(now, input);
-        self.sync_memo_sync(ctx);
-        self.snapshot_state()
+        self.apply_update(ctx, |wf, now| wf.apply_cancel_audit(now, input))
     }
 
-    /// Drives queued `AuditPassWorkflow` child executions until the review is approved or archived.
     #[run(name = WORKFLOW_REVIEW)]
     pub async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<ReviewWorkflowOutput> {
-        let init_summary = ctx.state(|s| s.build_summary());
-        let _ = ctx.upsert_memo([(REVIEW_MEMO_KEY, Some(MemoValue::new(init_summary)))]);
+        sync_memo(ctx);
 
         loop {
-            if ctx.state(|s| s.is_closed()) {
+            if ctx.state(Self::is_closed) {
                 break;
             }
 
-            let pending = ctx.state_mut(|s| s.pending_audit.take());
-            if let Some(child_input) = pending {
+            if let Some(child_input) = ctx.state_mut(|s| s.pending_audit.take()) {
                 run_child_audit_pass(ctx, child_input).await?;
-                let summary = ctx.state(|s| s.build_summary());
-                let _ = ctx.upsert_memo([(REVIEW_MEMO_KEY, Some(MemoValue::new(summary)))]);
+                sync_memo(ctx);
                 continue;
             }
 
@@ -219,45 +184,51 @@ impl ReviewWorkflow {
                 .await?;
         }
 
-        let (review_id, status, final_summary) = ctx.state(|s| {
-            (
-                s.detail.review.id.clone(),
-                s.detail.review.status,
-                s.build_summary(),
-            )
-        });
-        let _ = ctx.upsert_memo([(REVIEW_MEMO_KEY, Some(MemoValue::new(final_summary)))]);
-        Ok(ReviewWorkflowOutput { review_id, status })
+        sync_memo(ctx);
+        Ok(ctx.state(|s| ReviewWorkflowOutput {
+            review_id: s.detail.review.id.clone(),
+            status: s.detail.review.status,
+        }))
     }
 }
 
 impl ReviewWorkflow {
+    fn apply_update(
+        &mut self,
+        ctx: &mut SyncWorkflowContext<Self>,
+        apply: impl FnOnce(&mut Self, DateTime<Utc>),
+    ) -> ReviewWorkflowState {
+        apply(self, system_time_to_utc(ctx.workflow_time()));
+        self.sync_memo_sync(ctx);
+        self.snapshot_state()
+    }
+
     pub(crate) fn from_input(now: DateTime<Utc>, input: ReviewWorkflowInput) -> Self {
         let review_id = input.review_id.trim().to_string();
-        let revision = ReviewRevision {
-            review_id: review_id.clone(),
-            revision: 1,
-            base_sha: input.base_sha.clone(),
-            head_sha: input.head_sha.clone(),
-            summary_md: input.summary_md.clone(),
-            step_summary_md: String::new(),
-            snapshot_origin: input.snapshot_origin,
-            created_at: now,
-        };
         let rev_info = ReviewRevisionInfo {
             revision: 1,
             head_sha: input.head_sha.clone(),
             step_summary_md: String::new(),
             created_at: now,
         };
+        let revision = ReviewRevision {
+            review_id: review_id.clone(),
+            revision: 1,
+            base_sha: input.base_sha.clone(),
+            head_sha: input.head_sha,
+            summary_md: input.summary_md,
+            step_summary_md: String::new(),
+            snapshot_origin: input.snapshot_origin,
+            created_at: now,
+        };
         let review = Review {
             id: review_id,
-            project: input.project.clone(),
-            repo_full_name: input.repo_full_name.clone(),
-            title: input.title.clone(),
-            branch: input.branch.clone(),
-            base_ref: input.base_ref.clone(),
-            base_sha: input.base_sha.clone(),
+            project: input.project,
+            repo_full_name: input.repo_full_name,
+            title: input.title,
+            branch: input.branch,
+            base_ref: input.base_ref,
+            base_sha: input.base_sha,
             status: ReviewStatus::Open,
             current_revision: 1,
             created_at: now,
@@ -271,7 +242,7 @@ impl ReviewWorkflow {
                 revision,
                 latest_audit: None,
             },
-            models: input.models.clone(),
+            models: input.models,
             prior_audit: None,
             last_audited_baseline: None,
             pending_audit: None,
@@ -287,17 +258,19 @@ impl ReviewWorkflow {
         wf.enqueue_audit(
             now,
             EnqueueAuditRequest {
-                mode: ReviewAuditMode::Full,
-                base_revision: 0,
                 snapshot_key: input.snapshot_key,
-                base_snapshot_key: None,
+                base: None,
                 prior_triage_md: String::new(),
                 gate: input.gate,
-                models: input.models,
             },
         );
         wf
     }
+}
+
+fn sync_memo(ctx: &WorkflowContext<ReviewWorkflow>) {
+    let summary = ctx.state(ReviewWorkflow::build_summary);
+    let _ = ctx.upsert_memo([(REVIEW_MEMO_KEY, Some(MemoValue::new(summary)))]);
 }
 
 async fn run_child_audit_pass(
@@ -316,20 +289,24 @@ async fn run_child_audit_pass(
         .workflow_id(child_wf_id)
         .parent_close_policy(ParentClosePolicy::RequestCancel)
         .cancel_type(ChildWorkflowCancellationType::WaitCancellationCompleted)
-        .cancellation_token(audit_cancel.clone())
+        .cancellation_token(audit_cancel)
         .build();
 
-    let start_res = ctx
+    let cancelled_output = || AuditPassWorkflowOutput {
+        cancelled: true,
+        ..Default::default()
+    };
+    let outcome = match ctx
         .start_child_workflow(AuditPassWorkflow::run, child_input, opts)
-        .await;
-    let outcome_res = match start_res {
+        .await
+    {
         Ok(started) => match started.result().await {
             Ok(output) => Ok(output),
-            Err(err) if err.as_cancelled().is_some() => Err(ChildRunError::Cancelled),
-            Err(err) => Err(ChildRunError::Failed(err.to_string())),
+            Err(err) if err.as_cancelled().is_some() => Ok(cancelled_output()),
+            Err(err) => Err(err.to_string()),
         },
-        Err(err) if err.as_cancelled().is_some() => Err(ChildRunError::Cancelled),
-        Err(err) => Err(ChildRunError::Failed(err.to_string())),
+        Err(err) if err.as_cancelled().is_some() => Ok(cancelled_output()),
+        Err(err) => Err(err.to_string()),
     };
 
     ctx.state_mut(|s| {
@@ -337,36 +314,16 @@ async fn run_child_audit_pass(
     });
 
     let now = system_time_to_utc(ctx.workflow_time());
-    match outcome_res {
+    match outcome {
         Ok(output) => {
             if output.cancelled && ctx.cancellation_token().is_cancelled() {
                 return Err(WorkflowTermination::cancelled());
             }
             ctx.state_mut(|s| s.finalize_audit_results(&snapshot_key, output, now));
         }
-        Err(ChildRunError::Cancelled) => {
-            if ctx.cancellation_token().is_cancelled() {
-                return Err(WorkflowTermination::cancelled());
-            }
-            ctx.state_mut(|s| {
-                s.finalize_audit_results(
-                    &snapshot_key,
-                    AuditPassWorkflowOutput {
-                        cancelled: true,
-                        ..Default::default()
-                    },
-                    now,
-                )
-            });
-        }
-        Err(ChildRunError::Failed(err)) => {
+        Err(err) => {
             ctx.state_mut(|s| s.finalize_audit_error(&err, now));
         }
     }
     Ok(())
-}
-
-enum ChildRunError {
-    Cancelled,
-    Failed(String),
 }
