@@ -5,13 +5,16 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
 use krakozhia_artifacts::{MAX_SNAPSHOT_ENTRIES, MAX_SNAPSHOT_TOTAL_BYTES, RepoSnapshotInput};
-use krakozhia_protocol::lang::{infer_review_language, normalize_language};
+use krakozhia_protocol::lang::infer_review_language;
 use krakozhia_protocol::review::{
     FileChangeType, RevisionChangedFile, RevisionSnapshotMeta, SnapshotOrigin,
-    normalize_repo_full_name,
 };
 use krakozhia_protocol::skill::is_review_lockfile;
-use krakozhia_protocol::temporal::AuditManifestGate;
+use krakozhia_protocol::temporal::{
+    AuditManifestGate, MAX_GATE_TOUCHED_PATHS, is_infra_path, is_perf_systems_path,
+};
+
+use crate::non_empty;
 
 const TINY_DIFF_MAX_NON_DOC_FILES: usize = 2;
 const TINY_DIFF_MAX_CHANGED_LINES: usize = 60;
@@ -29,49 +32,31 @@ use self::parse::{parse_git_null_list, parse_git_numstat, parse_git_raw};
 use self::refs::{resolve_git_review_refs, resolve_workspace, run_git_bytes, run_git_trimmed};
 use self::working_tree::collect_working_tree_repo_files;
 
-/// Options controlling local git snapshot collection.
+/// Options for local git snapshot collection.
 #[derive(Debug, Clone, Default)]
 pub struct ReviewOptions {
-    /// Working directory inside the target git repository.
     pub work_dir: Option<PathBuf>,
-    /// Explicit project slug override.
     pub project: Option<String>,
-    /// Explicit base branch or ref.
     pub base: Option<String>,
-    /// Explicit `<base>..<head>` commit range.
     pub range: Option<String>,
-    /// Include staged, unstaged, and untracked working tree changes.
     pub working_tree: bool,
-    /// Explicit review title override.
     pub title: Option<String>,
 }
 
-/// Collected full-repository snapshot, diff metadata, and Stage 0 inputs ready to upload.
+/// Full-repository snapshot, diff metadata, and Stage 0 inputs ready to upload.
 #[derive(Debug, Clone)]
 pub struct ReviewSnapshot {
-    /// Project slug.
     pub project: String,
-    /// Optional `owner/repo` slug.
     pub repo_full_name: String,
-    /// Review title.
     pub title: String,
-    /// Current branch name.
     pub branch: String,
-    /// Base ref name.
     pub base_ref: String,
-    /// Base commit SHA.
     pub base_sha: String,
-    /// Head commit SHA.
     pub head_sha: String,
-    /// Snapshot origin (`commit` or `working_tree`).
     pub snapshot_origin: SnapshotOrigin,
-    /// Archive payload packed into `reviews/{review_id}/rev-{revision}-{attempt}.tar.zst`.
     pub snapshot_input: RepoSnapshotInput,
-    /// Count of changed files (including untracked non-ignored files in working-tree mode).
     pub file_count: i32,
-    /// Total added lines across changed files.
     pub added_lines: i32,
-    /// Total deleted lines across changed files.
     pub deleted_lines: i32,
 }
 
@@ -90,21 +75,17 @@ pub async fn collect_review_snapshot(opts: &ReviewOptions) -> Result<ReviewSnaps
         Some(dir) => dir.clone(),
         None => std::env::current_dir().context("get working directory")?,
     };
-    let repo_root_str = run_git_trimmed(&work_dir, &["rev-parse", "--show-toplevel"])
-        .await
-        .context("locate git repository")?;
-    let repo_root = PathBuf::from(&repo_root_str);
+    let repo_root = PathBuf::from(
+        run_git_trimmed(&work_dir, &["rev-parse", "--show-toplevel"])
+            .await
+            .context("locate git repository")?,
+    );
     let branch = run_git_trimmed(&repo_root, &["rev-parse", "--abbrev-ref", "HEAD"])
         .await
         .unwrap_or_else(|_| "HEAD".to_string());
 
     let workspace = resolve_workspace(&repo_root).await;
-    let project = opts
-        .project
-        .as_deref()
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-        .map_or(workspace.project, str::to_string);
+    let project = non_empty(opts.project.as_deref()).map_or(workspace.project, str::to_string);
 
     let refs = resolve_git_review_refs(&repo_root, opts).await?;
     let mut raw_args = vec![
@@ -169,20 +150,10 @@ pub async fn collect_review_snapshot(opts: &ReviewOptions) -> Result<ReviewSnaps
         bail!("no changes found against {}", refs.base_ref);
     }
 
-    let title = match opts
-        .title
-        .as_deref()
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-    {
+    let title = match non_empty(opts.title.as_deref()) {
         Some(explicit) => explicit.to_string(),
         None => {
-            let title_ref = if refs.head_content_ref.is_empty() {
-                "HEAD"
-            } else {
-                refs.head_content_ref.as_str()
-            };
-            match run_git_trimmed(&repo_root, &["log", "-1", "--format=%s", title_ref]).await {
+            match run_git_trimmed(&repo_root, &["log", "-1", "--format=%s", &refs.head_sha]).await {
                 Ok(subject) if !subject.is_empty() => subject,
                 _ if !branch.is_empty() => branch.clone(),
                 _ => "Code review".to_string(),
@@ -190,7 +161,7 @@ pub async fn collect_review_snapshot(opts: &ReviewOptions) -> Result<ReviewSnaps
         }
     };
 
-    // Collect `before/` first so large repositories cannot starve pre-change files out of budget.
+    // Collect `before/` first so large repositories do not exhaust budget before pre-change files.
     let before_result = collect_before_files(
         &repo_root,
         &refs.base_sha,
@@ -211,37 +182,40 @@ pub async fn collect_review_snapshot(opts: &ReviewOptions) -> Result<ReviewSnaps
     let repo_collection = if opts.working_tree {
         collect_working_tree_repo_files(&repo_root, &untracked, repo_budget).await?
     } else {
-        collect_commit_repo_files(&repo_root, &refs.head_content_ref, repo_budget).await?
+        collect_commit_repo_files(&repo_root, &refs.head_sha, repo_budget).await?
     };
 
     let diff_patch = collect_diff_patch(
         &repo_root,
         &refs.base_sha,
-        &refs.head_content_ref,
-        opts.working_tree,
+        (!opts.working_tree).then_some(refs.head_sha.as_str()),
         &repo_collection.untracked_diff_patch,
     )
     .await?;
 
-    let mut changed_files = Vec::with_capacity(entries.len() + untracked.len());
-    let mut seen_changed = HashSet::with_capacity(entries.len() + untracked.len());
+    let mut before_omitted = before_result.omitted_by_path;
+    let mut repo_omitted = repo_collection.omitted_by_path;
+    let mut changed_files =
+        Vec::with_capacity(entries.len() + repo_collection.untracked_meta.len());
+    let track_seen = !repo_collection.untracked_meta.is_empty();
+    let mut seen_changed = HashSet::with_capacity(if track_seen { entries.len() } else { 0 });
     let mut total_added = 0i32;
     let mut total_deleted = 0i32;
 
-    for entry in &entries {
-        seen_changed.insert(entry.path.clone());
+    for entry in entries {
+        if track_seen {
+            seen_changed.insert(entry.path.clone());
+        }
         let stat = numstats.get(&entry.path).copied().unwrap_or_default();
-        let omitted_reason = before_result
-            .omitted_by_path
-            .get(&entry.path)
-            .or_else(|| repo_collection.omitted_by_path.get(&entry.path))
-            .cloned()
+        let omitted_reason = before_omitted
+            .remove(&entry.path)
+            .or_else(|| repo_omitted.remove(&entry.path))
             .unwrap_or_default();
         total_added = total_added.saturating_add(stat.added);
         total_deleted = total_deleted.saturating_add(stat.deleted);
         changed_files.push(RevisionChangedFile {
-            path: entry.path.clone(),
-            old_path: entry.old_path.clone(),
+            path: entry.path,
+            old_path: entry.old_path,
             change_type: entry.change_type,
             added_lines: stat.added,
             deleted_lines: stat.deleted,
@@ -249,18 +223,18 @@ pub async fn collect_review_snapshot(opts: &ReviewOptions) -> Result<ReviewSnaps
         });
     }
 
-    for untracked_info in &repo_collection.untracked_meta {
-        if !seen_changed.insert(untracked_info.path.clone()) {
+    for untracked_info in repo_collection.untracked_meta {
+        if seen_changed.contains(&untracked_info.path) {
             continue;
         }
         total_added = total_added.saturating_add(untracked_info.added_lines);
         changed_files.push(RevisionChangedFile {
-            path: untracked_info.path.clone(),
+            path: untracked_info.path,
             old_path: String::new(),
             change_type: FileChangeType::Added,
             added_lines: untracked_info.added_lines,
             deleted_lines: 0,
-            omitted_reason: untracked_info.omitted_reason.clone(),
+            omitted_reason: untracked_info.omitted_reason,
         });
     }
 
@@ -289,7 +263,7 @@ pub async fn collect_review_snapshot(opts: &ReviewOptions) -> Result<ReviewSnaps
 
     Ok(ReviewSnapshot {
         project,
-        repo_full_name: normalize_repo_full_name(&workspace.repo_full_name),
+        repo_full_name: workspace.repo_full_name,
         title,
         branch,
         base_ref: refs.base_ref,
@@ -303,11 +277,11 @@ pub async fn collect_review_snapshot(opts: &ReviewOptions) -> Result<ReviewSnaps
     })
 }
 
-/// Evaluates tiny-diff, docs-only, touched paths, and languages directly from changed files.
+/// Evaluates tiny-diff, docs-only, touched paths, and languages from changed files.
 ///
 /// Omits only `lockfile`, `binary`, and `submodule` entries so `too_large` source files still
 /// count toward diff size thresholds, touched paths, and languages.
-pub fn evaluate_diff_gate(changed_files: &[RevisionChangedFile]) -> AuditManifestGate {
+pub(crate) fn evaluate_diff_gate(changed_files: &[RevisionChangedFile]) -> AuditManifestGate {
     let mut touched_paths_set = BTreeSet::new();
     let mut languages_set = BTreeSet::new();
     let mut non_doc_files = 0usize;
@@ -325,7 +299,6 @@ pub fn evaluate_diff_gate(changed_files: &[RevisionChangedFile]) -> AuditManifes
         if clean_path.is_empty() {
             continue;
         }
-        touched_paths_set.insert(clean_path.clone());
         if !is_doc_or_config_path(&clean_path) {
             non_doc_files += 1;
         }
@@ -334,30 +307,24 @@ pub fn evaluate_diff_gate(changed_files: &[RevisionChangedFile]) -> AuditManifes
         changed_lines = changed_lines.saturating_add(added.saturating_add(deleted));
 
         let inferred = infer_review_language(&clean_path);
-        if !inferred.is_empty()
-            && let Ok(lang) = normalize_language(inferred)
-        {
-            languages_set.insert(lang);
+        if !inferred.is_empty() {
+            languages_set.insert(inferred);
         }
+        touched_paths_set.insert(clean_path);
     }
 
-    let all_touched_paths: Vec<String> = touched_paths_set.into_iter().collect();
-    let total_touched_paths = all_touched_paths.len();
-    let has_infra = all_touched_paths
-        .iter()
-        .any(|p| krakozhia_protocol::temporal::is_infra_path(p));
-    let has_perf = all_touched_paths
-        .iter()
-        .any(|p| krakozhia_protocol::temporal::is_perf_systems_path(p))
+    let total_touched_paths = touched_paths_set.len();
+    let has_infra = touched_paths_set.iter().any(|p| is_infra_path(p));
+    let has_perf = touched_paths_set.iter().any(|p| is_perf_systems_path(p))
         || languages_set
             .iter()
-            .any(|lang| matches!(lang.as_str(), "c" | "cpp" | "rust" | "sql"));
-    let docs_only = !all_touched_paths.is_empty() && non_doc_files == 0;
+            .any(|lang| matches!(*lang, "c" | "cpp" | "rust" | "sql"));
+    let docs_only = !touched_paths_set.is_empty() && non_doc_files == 0;
     let tiny_diff = non_doc_files <= TINY_DIFF_MAX_NON_DOC_FILES
         && changed_lines <= TINY_DIFF_MAX_CHANGED_LINES;
-    let touched_paths = all_touched_paths
+    let touched_paths = touched_paths_set
         .into_iter()
-        .take(krakozhia_protocol::temporal::MAX_GATE_TOUCHED_PATHS)
+        .take(MAX_GATE_TOUCHED_PATHS)
         .collect();
 
     AuditManifestGate {
@@ -369,7 +336,7 @@ pub fn evaluate_diff_gate(changed_files: &[RevisionChangedFile]) -> AuditManifes
         has_perf,
         total_touched_paths,
         touched_paths,
-        languages: languages_set.into_iter().collect(),
+        languages: languages_set.into_iter().map(str::to_string).collect(),
     }
 }
 

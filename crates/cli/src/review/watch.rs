@@ -75,18 +75,11 @@ pub(super) async fn poll_until(
         {
             return Ok(None);
         }
-        let state_res = match deadline {
-            Some(dl) => tokio::select! {
-                biased;
-                () = shutdown_signal() => bail!("watch interrupted"),
-                () = tokio::time::sleep_until(dl) => return Ok(None),
-                res = temporal.get_state(review_id) => res,
-            },
-            None => tokio::select! {
-                biased;
-                () = shutdown_signal() => bail!("watch interrupted"),
-                res = temporal.get_state(review_id) => res,
-            },
+        let state_res = tokio::select! {
+            biased;
+            () = shutdown_signal() => bail!("watch interrupted"),
+            () = sleep_until_deadline(deadline) => return Ok(None),
+            res = temporal.get_state(review_id) => res,
         };
         let sleep_base = match state_res {
             Ok(state) => {
@@ -122,20 +115,23 @@ pub(super) async fn poll_until(
     }
 }
 
+async fn sleep_until_deadline(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(dl) => tokio::time::sleep_until(dl).await,
+        None => std::future::pending().await,
+    }
+}
+
 #[cfg(unix)]
 async fn shutdown_signal() {
     use tokio::signal::unix::{SignalKind, signal};
-    let mut sigterm = signal(SignalKind::terminate()).ok();
-    match sigterm.as_mut() {
-        Some(term) => {
-            tokio::select! {
-                _ = tokio::signal::ctrl_c() => {}
-                _ = term.recv() => {}
-            }
-        }
-        None => {
-            let _ = tokio::signal::ctrl_c().await;
-        }
+    let Ok(mut sigterm) = signal(SignalKind::terminate()) else {
+        let _ = tokio::signal::ctrl_c().await;
+        return;
+    };
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = sigterm.recv() => {}
     }
 }
 

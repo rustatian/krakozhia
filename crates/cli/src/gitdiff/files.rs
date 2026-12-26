@@ -116,8 +116,7 @@ pub(super) async fn collect_before_files(
             omitted_by_path.insert(entry.path.clone(), "lockfile".to_string());
             continue;
         }
-        let stat = numstats.get(&entry.path).copied().unwrap_or_default();
-        if stat.binary {
+        if numstats.get(&entry.path).is_some_and(|stat| stat.binary) {
             omitted_by_path.insert(entry.path.clone(), "binary".to_string());
             continue;
         }
@@ -151,12 +150,11 @@ pub(super) async fn collect_before_files(
     })
 }
 
-/// Runs a bounded `git diff` and appends already-synthesized unified diffs for untracked files.
+/// Runs a bounded `git diff` and appends synthesized unified diffs for untracked files.
 pub(super) async fn collect_diff_patch(
     repo_root: &Path,
     base_sha: &str,
-    head_content_ref: &str,
-    working_tree: bool,
+    head_sha: Option<&str>,
     untracked_diff_patch: &str,
 ) -> Result<String> {
     let mut diff_args = vec![
@@ -173,20 +171,26 @@ pub(super) async fn collect_diff_patch(
         "--no-color",
         base_sha,
     ];
-    if !working_tree {
-        diff_args.push(head_content_ref);
+    if let Some(head_sha) = head_sha {
+        diff_args.push(head_sha);
     }
     let raw_patch = run_git_bytes_bounded(repo_root, &diff_args, MAX_SNAPSHOT_METADATA_BYTES)
         .await
         .context("git diff")?;
     let mut diff_patch = String::from_utf8_lossy(&raw_patch).into_owned();
     if !untracked_diff_patch.is_empty() {
-        if !diff_patch.is_empty() && !diff_patch.ends_with('\n') {
-            diff_patch.push('\n');
-        }
-        if diff_patch.len().saturating_add(untracked_diff_patch.len()) > MAX_SNAPSHOT_METADATA_BYTES
+        let needs_newline = !diff_patch.is_empty() && !diff_patch.ends_with('\n');
+        let sep = usize::from(needs_newline);
+        if diff_patch
+            .len()
+            .saturating_add(sep)
+            .saturating_add(untracked_diff_patch.len())
+            > MAX_SNAPSHOT_METADATA_BYTES
         {
             bail!("diff.patch exceeds {MAX_SNAPSHOT_METADATA_BYTES} bytes limit");
+        }
+        if needs_newline {
+            diff_patch.push('\n');
         }
         diff_patch.push_str(untracked_diff_patch);
     }
@@ -195,11 +199,4 @@ pub(super) async fn collect_diff_patch(
 
 pub(super) fn is_binary_review_data(data: &[u8]) -> bool {
     !data.is_empty() && (data.contains(&0) || std::str::from_utf8(data).is_err())
-}
-
-pub(super) fn count_lines(text: &str) -> usize {
-    if text.is_empty() {
-        return 0;
-    }
-    text.strip_suffix('\n').unwrap_or(text).split('\n').count()
 }

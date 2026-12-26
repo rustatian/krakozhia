@@ -20,7 +20,7 @@ pub(super) struct GitNumstatEntry {
     pub(super) binary: bool,
 }
 
-pub(super) fn normalize_git_blob_sha(raw: &str) -> String {
+fn normalize_git_blob_sha(raw: &str) -> String {
     let clean = raw.trim();
     if clean.is_empty() || clean.bytes().all(|b| b == b'0') {
         String::new()
@@ -32,85 +32,68 @@ pub(super) fn normalize_git_blob_sha(raw: &str) -> String {
 pub(super) fn parse_git_raw(raw: &[u8]) -> Result<Vec<GitDiffEntry>> {
     let tokens = parse_git_null_list(raw);
     let mut entries = Vec::with_capacity(tokens.len() / 2);
-    let mut idx = 0usize;
+    let mut iter = tokens.into_iter();
 
-    while idx < tokens.len() {
-        let meta = &tokens[idx];
-        idx += 1;
+    while let Some(meta) = iter.next() {
         if meta.is_empty() {
             continue;
         }
         let Some(trimmed) = meta.strip_prefix(':') else {
             bail!("unexpected git diff --raw metadata token {meta:?}");
         };
-        let fields: Vec<&str> = trimmed.split_whitespace().collect();
-        if fields.len() != 5 || fields[4].is_empty() {
+        let mut fields = trimmed.split_whitespace();
+        let (
+            Some(old_mode),
+            Some(_new_mode),
+            Some(before_sha),
+            Some(_after_sha),
+            Some(status),
+            None,
+        ) = (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        )
+        else {
             bail!("invalid git diff --raw metadata token {meta:?}");
-        }
-        let old_mode = fields[0].to_string();
-        let before_sha = normalize_git_blob_sha(fields[2]);
-        let status = fields[4];
+        };
 
+        let mut entry = GitDiffEntry {
+            path: String::new(),
+            old_path: String::new(),
+            old_mode: old_mode.to_string(),
+            change_type: FileChangeType::Modified,
+            before_sha: normalize_git_blob_sha(before_sha),
+        };
         match status.as_bytes()[0] {
             b'R' | b'C' => {
-                if idx + 1 >= tokens.len() {
+                let (Some(old_path), Some(new_path)) = (iter.next(), iter.next()) else {
                     bail!("unexpected end of git diff --raw output at {status:?}");
-                }
-                let old_path = tokens[idx].clone();
-                let new_path = tokens[idx + 1].clone();
-                idx += 2;
-                entries.push(GitDiffEntry {
-                    path: new_path,
-                    old_path,
-                    old_mode,
-                    change_type: if status.starts_with('C') {
-                        FileChangeType::Added
-                    } else {
-                        FileChangeType::Renamed
-                    },
-                    before_sha,
-                });
+                };
+                entry.old_path = old_path;
+                entry.path = new_path;
+                entry.change_type = if status.starts_with('C') {
+                    FileChangeType::Added
+                } else {
+                    FileChangeType::Renamed
+                };
             }
-            b'A' => {
-                if idx >= tokens.len() {
-                    bail!("unexpected end of git diff --raw output after A");
-                }
-                entries.push(GitDiffEntry {
-                    path: tokens[idx].clone(),
-                    old_path: String::new(),
-                    old_mode,
-                    change_type: FileChangeType::Added,
-                    before_sha,
-                });
-                idx += 1;
-            }
-            b'D' => {
-                if idx >= tokens.len() {
-                    bail!("unexpected end of git diff --raw output after D");
-                }
-                entries.push(GitDiffEntry {
-                    path: tokens[idx].clone(),
-                    old_path: String::new(),
-                    old_mode,
-                    change_type: FileChangeType::Deleted,
-                    before_sha,
-                });
-                idx += 1;
-            }
-            _ => {
-                if idx >= tokens.len() {
+            code => {
+                let Some(path) = iter.next() else {
                     bail!("unexpected end of git diff --raw output after {status:?}");
-                }
-                entries.push(GitDiffEntry {
-                    path: tokens[idx].clone(),
-                    old_path: String::new(),
-                    old_mode,
-                    change_type: FileChangeType::Modified,
-                    before_sha,
-                });
-                idx += 1;
+                };
+                entry.path = path;
+                entry.change_type = match code {
+                    b'A' => FileChangeType::Added,
+                    b'D' => FileChangeType::Deleted,
+                    _ => FileChangeType::Modified,
+                };
             }
         }
+        entries.push(entry);
     }
     Ok(entries)
 }
@@ -118,11 +101,9 @@ pub(super) fn parse_git_raw(raw: &[u8]) -> Result<Vec<GitDiffEntry>> {
 pub(super) fn parse_git_numstat(raw: &[u8]) -> HashMap<String, GitNumstatEntry> {
     let tokens = parse_git_null_list(raw);
     let mut out = HashMap::with_capacity(tokens.len());
-    let mut idx = 0usize;
+    let mut iter = tokens.into_iter();
 
-    while idx < tokens.len() {
-        let tok = &tokens[idx];
-        idx += 1;
+    while let Some(tok) = iter.next() {
         let Some((added_raw, rest)) = tok.split_once('\t') else {
             continue;
         };
@@ -130,11 +111,11 @@ pub(super) fn parse_git_numstat(raw: &[u8]) -> HashMap<String, GitNumstatEntry> 
             continue;
         };
         let file_path = if path_raw.is_empty() {
-            if idx + 1 >= tokens.len() {
+            // Renamed entries emit `<added>\t<deleted>\t\0<old>\0<new>\0`.
+            let _old = iter.next();
+            let Some(new_path) = iter.next() else {
                 break;
-            }
-            let new_path = tokens[idx + 1].clone();
-            idx += 2;
+            };
             new_path
         } else {
             path_raw.to_string()

@@ -1,8 +1,8 @@
-//! Command-line client for Krakozhia Temporal-native code reviews and skills bundle uploads.
+//! Command-line client for Krakozhia code reviews and skills bundle uploads.
 
 pub mod gitdiff;
-pub mod review;
-pub mod skills;
+mod review;
+mod skills;
 
 use std::io::Write;
 
@@ -17,30 +17,21 @@ use krakozhia_protocol::temporal_client::ReviewTemporalClient;
 use crate::review::ReviewCommand;
 use crate::skills::SkillsCommand;
 
-/// Default RustFS S3 endpoint on the `wodka` LAN.
-pub const DEFAULT_S3_ENDPOINT: &str = "https://s3.lab.rustatian.me";
+const DEFAULT_S3_ENDPOINT: &str = "https://s3.lab.rustatian.me";
 
 /// Execution context injected by `main` or integration tests.
 pub struct RunEnv<'a> {
-    /// Optional `KRAKOZHIA_TEMPORAL_ADDRESS` environment variable value.
     pub temporal_address: Option<&'a str>,
-    /// Optional `KRAKOZHIA_TEMPORAL_NAMESPACE` environment variable value.
     pub temporal_namespace: Option<&'a str>,
-    /// Optional `KRAKOZHIA_TEMPORAL_TASK_QUEUE` environment variable value.
     pub temporal_task_queue: Option<&'a str>,
-    /// Optional `KRAKOZHIA_S3_ENDPOINT` environment variable value.
     pub s3_endpoint: Option<&'a str>,
-    /// Standard output writer.
     pub stdout: &'a mut (dyn Write + Send),
-    /// Standard error writer.
-    pub stderr: &'a mut (dyn Write + Send),
 }
 
 #[derive(Debug, Parser)]
 #[command(
     name = "krakozhia",
-    about = "Temporal-native code review and skills bundle CLI",
-    disable_help_subcommand = false
+    about = "Temporal-native code review and skills bundle CLI"
 )]
 struct Cli {
     /// Temporal Frontend gRPC endpoint override.
@@ -77,7 +68,7 @@ enum Command {
     },
 }
 
-/// Parses `args` (excluding argv[0]) and runs the requested CLI command.
+/// Parses `args` without `argv[0]` and runs the requested CLI command.
 pub async fn run(args: &[String], env: &mut RunEnv<'_>) -> Result<()> {
     let iter = std::iter::once("krakozhia").chain(args.iter().map(String::as_str));
     let cli = match Cli::try_parse_from(iter) {
@@ -89,46 +80,35 @@ pub async fn run(args: &[String], env: &mut RunEnv<'_>) -> Result<()> {
         Err(err) => return Err(err.into()),
     };
 
-    let temporal_addr = resolve_value(
-        cli.temporal_address.as_deref(),
-        env.temporal_address,
-        DEFAULT_TEMPORAL_ADDRESS,
-    );
-    let temporal_ns = resolve_value(
-        cli.temporal_namespace.as_deref(),
-        env.temporal_namespace,
-        DEFAULT_TEMPORAL_NAMESPACE,
-    );
-    let temporal_task_queue = resolve_value(
-        cli.temporal_task_queue.as_deref(),
-        env.temporal_task_queue,
-        WORKFLOW_QUEUE,
-    );
+    let temporal_addr = resolve_optional(cli.temporal_address.as_deref(), env.temporal_address)
+        .unwrap_or(DEFAULT_TEMPORAL_ADDRESS);
+    let temporal_ns = resolve_optional(cli.temporal_namespace.as_deref(), env.temporal_namespace)
+        .unwrap_or(DEFAULT_TEMPORAL_NAMESPACE);
+    let temporal_task_queue =
+        resolve_optional(cli.temporal_task_queue.as_deref(), env.temporal_task_queue)
+            .unwrap_or(WORKFLOW_QUEUE);
     let s3_override = resolve_optional(cli.s3_endpoint.as_deref(), env.s3_endpoint);
 
     match cli.command {
-        Command::Skills { command } => match command {
-            SkillsCommand::Upload(upload_args) if upload_args.dry_run => {
-                skills::execute_upload_dry_run(&upload_args, env.stdout)
-            }
-            SkillsCommand::Upload(upload_args) => {
-                let artifacts = load_artifact_store(s3_override)?;
-                skills::execute_upload(&upload_args, &artifacts, env.stdout).await
-            }
-        },
+        Command::Skills {
+            command: SkillsCommand::Upload(upload_args),
+        } => {
+            let artifacts = (!upload_args.dry_run)
+                .then(|| load_artifact_store(s3_override))
+                .transpose()?;
+            skills::execute_upload(&upload_args, artifacts.as_ref(), env.stdout).await
+        }
         Command::Review { command } => {
-            let temporal = ReviewTemporalClient::connect(&temporal_addr, &temporal_ns)
+            let temporal = ReviewTemporalClient::connect(temporal_addr, temporal_ns)
                 .await
                 .with_context(|| format!("connect temporal {temporal_addr}"))?;
-            let artifacts = if review::command_needs_s3(&command) {
-                Some(load_artifact_store(s3_override)?)
-            } else {
-                None
-            };
+            let artifacts = matches!(command, ReviewCommand::Push(_))
+                .then(|| load_artifact_store(s3_override))
+                .transpose()?;
             review::execute(
                 command,
                 &temporal,
-                &temporal_task_queue,
+                temporal_task_queue,
                 artifacts.as_ref(),
                 env.stdout,
             )
@@ -137,24 +117,24 @@ pub async fn run(args: &[String], env: &mut RunEnv<'_>) -> Result<()> {
     }
 }
 
-/// Initializes the RustFS S3 store with CLI flag > env var > `DEFAULT_S3_ENDPOINT` precedence.
-pub fn load_artifact_store(s3_endpoint_override: Option<&str>) -> Result<ArtifactStore> {
+pub(crate) fn non_empty(raw: Option<&str>) -> Option<&str> {
+    raw.map(str::trim).filter(|v| !v.is_empty())
+}
+
+fn load_artifact_store(s3_endpoint_override: Option<&str>) -> Result<ArtifactStore> {
     let cfg = resolve_s3_config(s3_endpoint_override, |name| std::env::var(name).ok())?;
     ArtifactStore::from_s3(&cfg).context("initialize RustFS store")
 }
 
-/// Resolves `S3Config` using explicit override > `KRAKOZHIA_S3_ENDPOINT` > `DEFAULT_S3_ENDPOINT`.
-pub fn resolve_s3_config(
+/// Resolves `S3Config` using flag override, then `KRAKOZHIA_S3_ENDPOINT`, then `DEFAULT_S3_ENDPOINT`.
+fn resolve_s3_config(
     s3_endpoint_override: Option<&str>,
     lookup: impl Fn(&str) -> Option<String>,
 ) -> Result<S3Config> {
-    let explicit = s3_endpoint_override
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-        .map(str::to_string);
+    let explicit = non_empty(s3_endpoint_override);
     S3Config::from_lookup(|name| match name {
         "KRAKOZHIA_S3_ENDPOINT" => explicit
-            .clone()
+            .map(str::to_string)
             .or_else(|| lookup(name).filter(|v| !v.trim().is_empty()))
             .or_else(|| Some(DEFAULT_S3_ENDPOINT.to_string())),
         _ => lookup(name),
@@ -163,15 +143,7 @@ pub fn resolve_s3_config(
 }
 
 fn resolve_optional<'a>(flag: Option<&'a str>, env_val: Option<&'a str>) -> Option<&'a str> {
-    flag.map(str::trim)
-        .filter(|v| !v.is_empty())
-        .or_else(|| env_val.map(str::trim).filter(|v| !v.is_empty()))
-}
-
-fn resolve_value(flag: Option<&str>, env_val: Option<&str>, default: &str) -> String {
-    resolve_optional(flag, env_val)
-        .unwrap_or(default)
-        .to_string()
+    non_empty(flag).or_else(|| non_empty(env_val))
 }
 
 #[cfg(test)]

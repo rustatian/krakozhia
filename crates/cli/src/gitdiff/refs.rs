@@ -4,15 +4,16 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use krakozhia_artifacts::MAX_SNAPSHOT_METADATA_BYTES;
+use krakozhia_protocol::review::normalize_repo_full_name;
 
 use super::ReviewOptions;
 use super::cat_file::run_git_bytes_bounded;
+use crate::non_empty;
 
 pub(super) struct GitReviewRefs {
     pub(super) base_ref: String,
     pub(super) base_sha: String,
     pub(super) head_sha: String,
-    pub(super) head_content_ref: String,
 }
 
 pub(super) struct WorkspaceIdentity {
@@ -24,12 +25,7 @@ pub(super) async fn resolve_git_review_refs(
     repo_root: &Path,
     opts: &ReviewOptions,
 ) -> Result<GitReviewRefs> {
-    if let Some(range) = opts
-        .range
-        .as_deref()
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-    {
+    if let Some(range) = non_empty(opts.range.as_deref()) {
         let Some((left_raw, right_raw)) = range.split_once("..") else {
             bail!("invalid --range {range:?}: expected <base>..<head>");
         };
@@ -52,8 +48,7 @@ pub(super) async fn resolve_git_review_refs(
         return Ok(GitReviewRefs {
             base_ref: left.to_string(),
             base_sha,
-            head_sha: head_sha.clone(),
-            head_content_ref: head_sha,
+            head_sha,
         });
     }
 
@@ -64,21 +59,15 @@ pub(super) async fn resolve_git_review_refs(
     let base_sha = run_git_trimmed(repo_root, &["merge-base", &base_ref, "HEAD"])
         .await
         .with_context(|| format!("compute merge-base with {base_ref}"))?;
-    let head_content_ref = if opts.working_tree {
-        String::new()
-    } else {
-        head_sha.clone()
-    };
     Ok(GitReviewRefs {
         base_ref,
         base_sha,
         head_sha,
-        head_content_ref,
     })
 }
 
 async fn resolve_base_branch(repo_root: &Path, explicit: Option<&str>) -> Result<String> {
-    if let Some(branch) = explicit.map(str::trim).filter(|v| !v.is_empty()) {
+    if let Some(branch) = non_empty(explicit) {
         if branch.starts_with('-') {
             bail!("invalid base branch {branch:?}");
         }
@@ -147,8 +136,12 @@ pub(super) async fn resolve_workspace(repo_root: &Path) -> WorkspaceIdentity {
         .await
         .unwrap_or_default();
 
+    let dir_name = main_root
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("general");
     WorkspaceIdentity {
-        project: sanitize_project_name(basename(main_root)),
+        project: sanitize_project_name(dir_name),
         repo_full_name: parse_github_remote_url(&origin_url),
     }
 }
@@ -170,21 +163,7 @@ fn parse_github_remote_url(raw_url: &str) -> String {
     } else {
         return String::new();
     };
-    let stripped = path.trim_start_matches('/').trim_end_matches('/');
-    let clean = stripped.strip_suffix(".git").unwrap_or(stripped);
-    let Some((owner, repo)) = clean.split_once('/') else {
-        return String::new();
-    };
-    if owner.is_empty() || repo.is_empty() || repo.contains('/') {
-        return String::new();
-    }
-    format!("{owner}/{repo}")
-}
-
-fn basename(path: &Path) -> &str {
-    path.file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("general")
+    normalize_repo_full_name(path.trim_matches('/'))
 }
 
 fn sanitize_project_name(name: &str) -> String {
@@ -205,13 +184,17 @@ mod tests {
     use super::*;
 
     fn git(dir: &Path, args: &[&str]) {
-        let st = Command::new("git")
+        let out = Command::new("git")
             .arg("-C")
             .arg(dir)
             .args(args)
-            .status()
+            .output()
             .expect("run git");
-        assert!(st.success(), "git {args:?} failed");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 
     #[tokio::test]

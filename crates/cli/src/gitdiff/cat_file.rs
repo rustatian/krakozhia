@@ -75,9 +75,7 @@ pub(super) async fn run_cat_file_batch(
                 break;
             }
         }
-        let _ = buffered.flush().await;
-        let mut inner = buffered.into_inner();
-        let _ = inner.shutdown().await;
+        let _ = buffered.shutdown().await;
     });
     let stderr_task = tokio::spawn(read_stderr_capped(stderr));
 
@@ -104,17 +102,19 @@ pub(super) async fn run_cat_file_batch(
                 );
             }
             let line = header.trim_end_matches(['\r', '\n']);
-            let parts: Vec<&str> = line.split(' ').collect();
-            if parts.len() < 3 {
-                // Missing or ambiguous objects have no payload bytes (`<spec> missing`).
+            let mut parts = line.split(' ');
+            let (Some(_oid), Some(kind), Some(size_str)) =
+                (parts.next(), parts.next(), parts.next())
+            else {
+                // Missing or ambiguous objects emit no payload bytes (`<spec> missing`).
                 skipped_count += 1;
                 continue;
-            }
-            let size: usize = parts[2]
+            };
+            let size: usize = size_str
                 .parse()
                 .with_context(|| format!("invalid object size for {}: {line}", target.rel_path))?;
-            if parts[1] != "blob" {
-                // Non-blob objects (commit, tree, tag) still emit `<size>` bytes plus trailing `\n`.
+            if kind != "blob" {
+                // Non-blob objects still emit `<size>` payload bytes plus a trailing newline.
                 discard_bytes(&mut reader, size + 1).await?;
                 skipped_count += 1;
                 continue;
@@ -139,15 +139,7 @@ pub(super) async fn run_cat_file_batch(
                 omitted_by_path.insert(report_path, "binary".to_string());
                 continue;
             }
-            let has_rel = seen_paths.contains(&target.rel_path);
-            let has_alias = target
-                .alias_path
-                .as_deref()
-                .is_some_and(|alias| seen_paths.contains(alias));
             let mut push_entry = |path: String, data: Vec<u8>| -> Result<()> {
-                if !seen_paths.insert(path.clone()) {
-                    return Ok(());
-                }
                 if files.len() >= budget.max_entries {
                     bail!("repository exceeds maximum of {MAX_SNAPSHOT_ENTRIES} snapshot entries");
                 }
@@ -163,18 +155,19 @@ pub(super) async fn run_cat_file_batch(
                 });
                 Ok(())
             };
-            if let Some(alias) = target.alias_path {
-                match (has_rel, has_alias) {
-                    (true, true) => {}
-                    (true, false) => push_entry(alias, content)?,
-                    (false, true) => push_entry(target.rel_path, content)?,
-                    (false, false) => {
-                        push_entry(target.rel_path, content.clone())?;
-                        push_entry(alias, content)?;
-                    }
+            let insert_rel = seen_paths.insert(target.rel_path.clone());
+            let insert_alias = target
+                .alias_path
+                .as_ref()
+                .is_some_and(|alias| seen_paths.insert(alias.clone()));
+            match (insert_rel, insert_alias, target.alias_path) {
+                (true, true, Some(alias)) => {
+                    push_entry(target.rel_path, content.clone())?;
+                    push_entry(alias, content)?;
                 }
-            } else {
-                push_entry(target.rel_path, content)?;
+                (true, _, _) => push_entry(target.rel_path, content)?,
+                (false, true, Some(alias)) => push_entry(alias, content)?,
+                (false, _, _) => {}
             }
         }
         Ok(CatFileBatchResult {

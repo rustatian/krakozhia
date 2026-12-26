@@ -5,8 +5,9 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 
 /// Parses a non-negative Go-style duration string (`0`, `5s`, `30m`, `1h30m`, `500ms`).
-/// Returns `Ok(None)` when the duration is zero (wait indefinitely).
-pub fn parse_duration(raw: &str) -> Result<Option<Duration>> {
+///
+/// Returns `Ok(None)` when the duration is zero.
+pub(super) fn parse_duration(raw: &str) -> Result<Option<Duration>> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         bail!("--timeout cannot be empty");

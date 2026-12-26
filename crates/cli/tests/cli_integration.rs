@@ -1,17 +1,40 @@
-mod common;
-
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
+use std::process::Command;
 
-use common::{init_repo, run_cli, run_git};
 use krakozhia::gitdiff::{ReviewOptions, collect_review_snapshot};
+use krakozhia::{RunEnv, run};
 use krakozhia_artifacts::MAX_SNAPSHOT_FILE_BYTES;
 use krakozhia_protocol::review::{FileChangeType, SnapshotOrigin};
 use tempfile::TempDir;
 
+struct CliRunOutput {
+    result: anyhow::Result<()>,
+    stdout: String,
+}
+
+fn run_git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .expect("run git");
+    assert!(
+        out.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
 fn init_test_repo() -> TempDir {
-    let tmp = init_repo();
+    let tmp = TempDir::new().expect("create temp repo");
+    run_git(tmp.path(), &["init", "-b", "main"]);
+    run_git(tmp.path(), &["config", "user.name", "Test User"]);
+    run_git(tmp.path(), &["config", "user.email", "test@example.com"]);
     fs::write(tmp.path().join("README.md"), "hello\n").expect("write readme");
     fs::write(tmp.path().join("unchanged.rs"), "pub fn base() {}\n").expect("write unchanged");
     fs::write(tmp.path().join(".gitignore"), "ignored.log\n").expect("write gitignore");
@@ -21,6 +44,25 @@ fn init_test_repo() -> TempDir {
     );
     run_git(tmp.path(), &["commit", "-m", "initial commit"]);
     tmp
+}
+
+async fn run_cli(args: &[&str]) -> CliRunOutput {
+    let owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+    let mut stdout = Vec::new();
+    let result = {
+        let mut env = RunEnv {
+            temporal_address: None,
+            temporal_namespace: None,
+            temporal_task_queue: None,
+            s3_endpoint: None,
+            stdout: &mut stdout,
+        };
+        run(&owned, &mut env).await
+    };
+    CliRunOutput {
+        result,
+        stdout: String::from_utf8_lossy(&stdout).into_owned(),
+    }
 }
 
 fn write_skill(root: &Path, name: &str, description: &str) {
