@@ -40,7 +40,6 @@ pub async fn run_synthesize_findings<R: ActivityRuntime>(
         JobSetup {
             ctx: &input.ctx,
             step: ReviewStep::Synthesizer,
-            prior_session_id: "",
             initial_stage: "Synthesizing findings",
             schema_filename: "synthesizer_schema.json",
             schema_json: synthesizer_output_schema_json(),
@@ -61,7 +60,6 @@ pub async fn run_synthesize_findings<R: ActivityRuntime>(
     let (job, cli_res, meta) =
         match resolve_job_cli(job, exec, |_job, error, meta| SynthesisOutcome::Failed {
             error,
-            session_id: meta.session_id,
             started_at: Some(meta.started_at),
             finished_at: Some(meta.finished_at),
         })
@@ -85,7 +83,6 @@ pub async fn run_synthesize_findings<R: ActivityRuntime>(
                 return match action {
                     FailureAction::Terminal(error) => Ok(SynthesisOutcome::Failed {
                         error,
-                        session_id: meta.session_id,
                         started_at: Some(meta.started_at),
                         finished_at: Some(meta.finished_at),
                     }),
@@ -100,7 +97,6 @@ pub async fn run_synthesize_findings<R: ActivityRuntime>(
     job.cleanup().await;
     Ok(SynthesisOutcome::Succeeded {
         output,
-        session_id: meta.session_id,
         started_at: Some(meta.started_at),
         finished_at: Some(meta.finished_at),
     })

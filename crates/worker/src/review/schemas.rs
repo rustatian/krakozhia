@@ -3,56 +3,29 @@
 use std::collections::BTreeSet;
 use std::sync::LazyLock;
 
-use schemars::schema_for;
+use krakozhia_protocol::audit::{AuditPlan, SynthesizerOutput};
+use krakozhia_protocol::finding::RawFindingInput;
+use schemars::{JsonSchema, schema_for};
+use serde::Deserialize;
 use serde_json::{Map, Value};
 
-#[expect(
-    dead_code,
-    reason = "Wire schema structs exist solely for schemars schema_for! generation"
-)]
-mod wire_schemas {
-    use krakozhia_protocol::audit::{SpecialistLens, SynthesizerOutput};
-    use krakozhia_protocol::finding::RawFindingInput;
-    use schemars::JsonSchema;
-
-    #[derive(JsonSchema)]
-    pub(super) struct ReviewAuditOutputSchema {
-        summary_md: String,
-        findings: Vec<RawFindingInput>,
-    }
-
-    #[derive(JsonSchema)]
-    pub(super) struct PlanSelectedSchema {
-        lens: SpecialistLens,
-        focus_bullets: Vec<String>,
-        assigned_skills: Vec<String>,
-    }
-
-    #[derive(JsonSchema)]
-    pub(super) struct PlanSkippedSchema {
-        lens: SpecialistLens,
-        reason: String,
-    }
-
-    #[derive(JsonSchema)]
-    pub(super) struct PlannerOutputSchema {
-        summary: String,
-        selected: Vec<PlanSelectedSchema>,
-        skipped: Vec<PlanSkippedSchema>,
-    }
-
-    pub(super) type SynthesizerOutputSchema = SynthesizerOutput;
+/// Structured output emitted by general and specialist reviewer steps.
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+pub struct RawReviewOutput {
+    /// Concise review summary Markdown.
+    #[serde(default)]
+    pub summary_md: String,
+    /// Anchorable findings emitted by this step.
+    #[serde(default)]
+    pub findings: Vec<RawFindingInput>,
 }
 
-static REVIEW_SCHEMA_JSON: LazyLock<String> = LazyLock::new(|| {
-    build_strict_schema_json(schema_for!(wire_schemas::ReviewAuditOutputSchema).to_value())
-});
-static PLANNER_SCHEMA_JSON: LazyLock<String> = LazyLock::new(|| {
-    build_strict_schema_json(schema_for!(wire_schemas::PlannerOutputSchema).to_value())
-});
-static SYNTHESIZER_SCHEMA_JSON: LazyLock<String> = LazyLock::new(|| {
-    build_strict_schema_json(schema_for!(wire_schemas::SynthesizerOutputSchema).to_value())
-});
+static REVIEW_SCHEMA_JSON: LazyLock<String> =
+    LazyLock::new(|| build_strict_schema_json(schema_for!(RawReviewOutput).to_value()));
+static PLANNER_SCHEMA_JSON: LazyLock<String> =
+    LazyLock::new(|| build_strict_schema_json(schema_for!(AuditPlan).to_value()));
+static SYNTHESIZER_SCHEMA_JSON: LazyLock<String> =
+    LazyLock::new(|| build_strict_schema_json(schema_for!(SynthesizerOutput).to_value()));
 
 /// Returns the strict inline JSON Schema string for Pass 1 and specialist outputs.
 pub fn review_audit_output_schema_json() -> &'static str {
@@ -194,11 +167,7 @@ mod tests {
             assert_eq!(map.get("additionalProperties"), Some(&Value::Bool(false)));
             let props = map.get("properties").and_then(Value::as_object).unwrap();
             let req = map.get("required").and_then(Value::as_array).unwrap();
-            assert_eq!(
-                req.len(),
-                props.len(),
-                "all properties must be required: {node}"
-            );
+            assert_eq!(req.len(), props.len(), "all properties must be required");
             for prop in props.values() {
                 assert_strict_inline_object(prop);
             }

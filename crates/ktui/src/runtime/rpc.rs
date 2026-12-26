@@ -1,7 +1,9 @@
 use std::time::Instant;
 
 use krakozhia_protocol::temporal::{CancelAuditInput, SubmitFixPlanInput, UpdateReviewStatusInput};
-use krakozhia_protocol::temporal_client::ReviewListScope;
+use krakozhia_protocol::temporal_client::{
+    ReviewListScope, ReviewTemporalClient, TemporalClientError,
+};
 use ktui::rex::format_osc_7501;
 use ktui::state::{
     AppState, DetailState, DetailTab, FocusPane, Route, SendConfirmedBlock, ToastLevel,
@@ -10,10 +12,14 @@ use ktui::state::{
 use ktui::ui::theme::sanitize_terminal_text;
 
 use super::terminal::{current_unix_secs, emit_raw_sequences, emit_route_resume_record};
-use super::{ActionResult, DEFAULT_LIST_LIMIT, RuntimeContext, RuntimeEffect, TOAST_DURATION};
+use super::{
+    ActionResult, DEFAULT_LIST_LIMIT, LoadedReviewError, RuntimeContext, RuntimeEffect,
+    TOAST_DURATION,
+};
 
 const FINDINGS_CHANGED_MSG: &str =
     "Findings changed while dialog was open. Review and press S again.";
+const OFFLINE_ACTION_MSG: &str = "Offline: reconnecting to Temporal.";
 
 pub(super) fn sync_toast_expiry(state: &AppState, ctx: &mut RuntimeContext) {
     if state.toast.is_none() {
@@ -64,11 +70,31 @@ pub(super) const fn scopes_for_inbox_refresh(
     }
 }
 
+pub(super) fn spawn_connect(ctx: &mut RuntimeContext) {
+    if ctx.client.is_some() || ctx.connecting {
+        return;
+    }
+    ctx.connecting = true;
+    let address = ctx.temporal_address.clone();
+    let namespace = ctx.temporal_namespace.clone();
+    let tx = ctx.action_tx.clone();
+    tokio::spawn(async move {
+        let result = ReviewTemporalClient::connect(&address, &namespace)
+            .await
+            .map_err(|e| format!("Temporal connect failed: {e}"));
+        let _ = tx.send(ActionResult::Connected(result)).await;
+    });
+}
+
 pub(super) fn spawn_inbox_refresh(
     ctx: &mut RuntimeContext,
     trigger: InboxRefreshTrigger,
     limit: usize,
 ) {
+    if ctx.client.is_none() {
+        spawn_connect(ctx);
+        return;
+    }
     let force = matches!(
         trigger,
         InboxRefreshTrigger::Startup | InboxRefreshTrigger::StateChanged
@@ -87,6 +113,10 @@ pub(super) fn spawn_inbox_refresh(
 }
 
 pub(super) fn spawn_list_reviews(ctx: &mut RuntimeContext, scope: ReviewListScope, limit: usize) {
+    let Some(client) = ctx.client.clone() else {
+        spawn_connect(ctx);
+        return;
+    };
     let seq = match scope {
         ReviewListScope::CompletedOnly => {
             ctx.completed_poll_seq = ctx.completed_poll_seq.wrapping_add(1);
@@ -99,7 +129,6 @@ pub(super) fn spawn_list_reviews(ctx: &mut RuntimeContext, scope: ReviewListScop
             ctx.running_poll_seq
         }
     };
-    let client = ctx.client.clone();
     let tx = ctx.action_tx.clone();
     tokio::spawn(async move {
         let result = client
@@ -113,19 +142,34 @@ pub(super) fn spawn_list_reviews(ctx: &mut RuntimeContext, scope: ReviewListScop
 }
 
 pub(super) fn spawn_get_review(ctx: &mut RuntimeContext, review_id: String) {
+    let Some(client) = ctx.client.clone() else {
+        spawn_connect(ctx);
+        return;
+    };
     ctx.review_fetch_seq = ctx.review_fetch_seq.wrapping_add(1);
     ctx.detail_poll_in_flight = true;
     let seq = ctx.review_fetch_seq;
-    let client = ctx.client.clone();
     let tx = ctx.action_tx.clone();
     tokio::spawn(async move {
         let result = client
             .get_state(&review_id)
             .await
             .map(Box::new)
-            .map_err(|e| e.to_string());
+            .map_err(|err| LoadedReviewError {
+                is_not_found: matches!(err, TemporalClientError::NotFound(_)),
+                message: err.to_string(),
+            });
         let _ = tx.send(ActionResult::LoadedReview { seq, result }).await;
     });
+}
+
+fn require_client(state: &mut AppState, ctx: &mut RuntimeContext) -> Option<ReviewTemporalClient> {
+    if let Some(client) = ctx.client.clone() {
+        return Some(client);
+    }
+    push_timed_toast(state, ctx, ToastLevel::Warning, OFFLINE_ACTION_MSG);
+    spawn_connect(ctx);
+    None
 }
 
 pub(super) fn dispatch_effects(
@@ -146,6 +190,10 @@ pub(super) fn dispatch_effects(
                 spawn_inbox_refresh(ctx, InboxRefreshTrigger::BackToInbox, DEFAULT_LIST_LIMIT);
             }
             RuntimeEffect::RefreshNow => {
+                if ctx.client.is_none() {
+                    spawn_connect(ctx);
+                    continue;
+                }
                 spawn_inbox_refresh(ctx, InboxRefreshTrigger::ManualRefresh, DEFAULT_LIST_LIMIT);
                 if let Route::Detail { review_id } = &state.route
                     && !ctx.detail_poll_in_flight
@@ -161,7 +209,9 @@ pub(super) fn dispatch_effects(
                 status,
                 expected_revision,
             } => {
-                let client = ctx.client.clone();
+                let Some(client) = require_client(state, ctx) else {
+                    continue;
+                };
                 let tx = ctx.action_tx.clone();
                 tokio::spawn(async move {
                     let result = client
@@ -184,7 +234,9 @@ pub(super) fn dispatch_effects(
                 });
             }
             RuntimeEffect::DeleteReview { review_id } => {
-                let client = ctx.client.clone();
+                let Some(client) = require_client(state, ctx) else {
+                    continue;
+                };
                 let tx = ctx.action_tx.clone();
                 tokio::spawn(async move {
                     let result = client
@@ -200,7 +252,9 @@ pub(super) fn dispatch_effects(
                 review_id,
                 audit_id,
             } => {
-                let client = ctx.client.clone();
+                let Some(client) = require_client(state, ctx) else {
+                    continue;
+                };
                 let tx = ctx.action_tx.clone();
                 tokio::spawn(async move {
                     let result = client
@@ -237,6 +291,7 @@ pub(super) fn dispatch_effects(
                         d.review.id == review_id
                             && a.audit.id == audit_id
                             && a.audit.review_id == review_id
+                            && a.audit.revision == d.review.current_revision
                     })
                 else {
                     push_timed_toast(state, ctx, ToastLevel::Warning, FINDINGS_CHANGED_MSG);
@@ -257,7 +312,9 @@ pub(super) fn dispatch_effects(
                     push_timed_toast(state, ctx, ToastLevel::Warning, FINDINGS_CHANGED_MSG);
                     continue;
                 }
-                let client = ctx.client.clone();
+                let Some(client) = require_client(state, ctx) else {
+                    continue;
+                };
                 let tx = ctx.action_tx.clone();
                 tokio::spawn(async move {
                     let result = client
@@ -290,6 +347,25 @@ pub(super) fn apply_action_result(
     ctx: &mut RuntimeContext,
 ) {
     match msg {
+        ActionResult::Connected(result) => {
+            ctx.connecting = false;
+            match result {
+                Ok(client) => {
+                    ctx.client = Some(client);
+                    state.connected = true;
+                    state.last_error = None;
+                    spawn_inbox_refresh(ctx, InboxRefreshTrigger::Startup, DEFAULT_LIST_LIMIT);
+                    if let Route::Detail { review_id } = &state.route {
+                        spawn_get_review(ctx, review_id.clone());
+                    }
+                }
+                Err(err) => {
+                    state.connected = false;
+                    state.last_error = Some(err);
+                    state.inbox.loading = false;
+                }
+            }
+        }
         ActionResult::PolledInbox { scope, seq, result } => match scope {
             ReviewListScope::CompletedOnly => {
                 if seq != ctx.completed_poll_seq {
@@ -350,8 +426,10 @@ pub(super) fn apply_action_result(
                     state.apply_review_detail(wf_state.detail);
                 }
                 Err(err) => {
-                    state.last_error = Some(err.clone());
-                    push_timed_toast(state, ctx, ToastLevel::Error, err);
+                    if !err.is_not_found {
+                        state.connected = false;
+                    }
+                    state.last_error = Some(err.message);
                 }
             }
         }
@@ -397,6 +475,7 @@ fn react_to_new_review(
         Route::Detail { review_id } if review_id != &notice.id
     );
     let should_auto_switch = on_detail_other
+        && state.modal.is_none()
         && state
             .detail
             .as_ref()
@@ -455,10 +534,34 @@ pub(super) fn sync_rex_reports(state: &AppState, ctx: &mut RuntimeContext) {
 
 #[cfg(test)]
 mod tests {
+    use tokio::sync::mpsc;
+
     use super::*;
 
+    fn test_ctx() -> RuntimeContext {
+        let (tx, _rx) = mpsc::channel(4);
+        RuntimeContext {
+            temporal_address: "http://127.0.0.1:7233".to_string(),
+            temporal_namespace: "default".to_string(),
+            client: None,
+            connecting: true,
+            action_tx: tx,
+            running_poll_seq: 0,
+            completed_poll_seq: 0,
+            review_fetch_seq: 1,
+            running_poll_in_flight: false,
+            completed_poll_in_flight: false,
+            detail_poll_in_flight: true,
+            toast_expires_at: None,
+            last_toast_seq: 0,
+            last_rex_status: None,
+            last_route: None,
+            resume_token: None,
+        }
+    }
+
     #[test]
-    fn inbox_refresh_triggers_poll_running_on_timer_and_split_completed_on_demand() {
+    fn inbox_refresh_triggers_select_expected_scopes() {
         let cases = [
             (
                 InboxRefreshTrigger::PollTimer,
@@ -488,5 +591,63 @@ mod tests {
         for (trigger, expected) in cases {
             assert_eq!(scopes_for_inbox_refresh(trigger), expected, "{trigger:?}");
         }
+    }
+
+    #[test]
+    fn loaded_review_error_handles_transport_vs_not_found_without_toast_spam() {
+        let mut state = AppState::new();
+        state.connected = true;
+        let mut ctx = test_ctx();
+        apply_action_result(
+            ActionResult::LoadedReview {
+                seq: 1,
+                result: Err(LoadedReviewError {
+                    message: "review rev_missing not found".to_string(),
+                    is_not_found: true,
+                }),
+            },
+            &mut state,
+            &mut ctx,
+        );
+        assert!(state.connected);
+        assert_eq!(
+            state.last_error.as_deref(),
+            Some("review rev_missing not found")
+        );
+        assert!(state.toast.is_none());
+
+        ctx.review_fetch_seq = 2;
+        ctx.detail_poll_in_flight = true;
+        apply_action_result(
+            ActionResult::LoadedReview {
+                seq: 2,
+                result: Err(LoadedReviewError {
+                    message: "connection reset".to_string(),
+                    is_not_found: false,
+                }),
+            },
+            &mut state,
+            &mut ctx,
+        );
+        assert!(!state.connected);
+        assert_eq!(state.last_error.as_deref(), Some("connection reset"));
+        assert!(state.toast.is_none());
+        assert!(!ctx.detail_poll_in_flight);
+    }
+
+    #[test]
+    fn failed_connect_leaves_tui_offline_with_error() {
+        let mut state = AppState::new();
+        state.inbox.loading = true;
+        let mut ctx = test_ctx();
+        apply_action_result(
+            ActionResult::Connected(Err("dial refused".to_string())),
+            &mut state,
+            &mut ctx,
+        );
+        assert!(!ctx.connecting);
+        assert!(!state.connected);
+        assert!(!state.inbox.loading);
+        assert_eq!(state.last_error.as_deref(), Some("dial refused"));
     }
 }

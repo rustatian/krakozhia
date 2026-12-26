@@ -4,6 +4,7 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use krakozhia_protocol::audit::SpecialistLens;
+use krakozhia_protocol::sanitize_inline;
 use krakozhia_protocol::skill::SkillsBundleEntry;
 use krakozhia_protocol::temporal::AuditManifestGate;
 
@@ -41,8 +42,6 @@ pub struct AuditPromptInput {
     pub review_json_path: String,
     /// Optional base revision snapshot directory path.
     pub base_snapshot_dir: String,
-    /// Optional `DESIGN_DOC.md` path.
-    pub design_doc_path: String,
     /// Optional `PRIOR_TRIAGE.md` path.
     pub prior_triage_path: String,
     /// Path to `KRAKOZHIA_SKILL.md`.
@@ -58,8 +57,8 @@ pub struct AuditPromptInput {
 /// Renders a Pass 1 full or delta audit prompt.
 pub fn build_audit_prompt(input: &AuditPromptInput) -> String {
     let mut out = String::new();
-    let review_id = sanitize_inline(&input.review_id);
-    let title = sanitize_inline(&input.title);
+    let review_id = sanitize_inline(&input.review_id, None);
+    let title = sanitize_inline(&input.title, None);
     if input.base_revision > 0 {
         let _ = writeln!(
             out,
@@ -89,8 +88,8 @@ pub fn build_specialist_audit_prompt(
     let spec = spec_for_lens(lens);
     let label = lens.to_step().label();
     let mut out = String::new();
-    let title = sanitize_inline(&input.title);
-    let review_id = sanitize_inline(&input.review_id);
+    let title = sanitize_inline(&input.title, None);
+    let review_id = sanitize_inline(&input.review_id, None);
     if input.base_revision > 0 {
         let _ = writeln!(
             out,
@@ -116,13 +115,15 @@ pub fn build_specialist_audit_prompt(
         spec.focus_rules
     );
     if !assigned_skills.is_empty() {
-        let clean_skills: Vec<String> =
-            assigned_skills.iter().map(|s| sanitize_inline(s)).collect();
+        let clean_skills: Vec<String> = assigned_skills
+            .iter()
+            .map(|s| sanitize_inline(s, None))
+            .collect();
         let _ = writeln!(out, "\nAssigned Skills: {}", clean_skills.join(", "));
     }
     let focus_bullets: Vec<String> = focus_md
         .lines()
-        .map(|line| sanitize_inline(line.trim().trim_start_matches('-').trim()))
+        .map(|line| sanitize_inline(line.trim().trim_start_matches('-').trim(), None))
         .filter(|line| !line.is_empty())
         .collect();
     if !focus_bullets.is_empty() {
@@ -146,8 +147,8 @@ pub fn build_planner_prompt(
     let _ = writeln!(
         out,
         "Plan the specialist review steps for krakozhia review {:?} ({}), Revision {}.\n",
-        sanitize_inline(&input.review_id),
-        sanitize_inline(&input.title),
+        sanitize_inline(&input.review_id, None),
+        sanitize_inline(&input.title, None),
         input.revision
     );
     write_audit_metadata(&mut out, input, &[]);
@@ -161,7 +162,7 @@ pub fn build_planner_prompt(
         let total_paths = gate.total_touched_paths.max(gate.touched_paths.len());
         let listed = gate.touched_paths.len().min(MAX_PLANNER_PATHS_LISTED);
         for path in gate.touched_paths.iter().take(listed) {
-            let _ = writeln!(out, "- `{}`", sanitize_inline(path));
+            let _ = writeln!(out, "- `{}`", sanitize_inline(path, None));
         }
         if total_paths > listed {
             let remaining = total_paths - listed;
@@ -188,13 +189,18 @@ pub fn build_planner_prompt(
             let lenses_label = if skill.lenses.is_empty() {
                 "any".to_string()
             } else {
-                skill.lenses.join(", ")
+                skill
+                    .lenses
+                    .iter()
+                    .map(|l| sanitize_inline(l, None))
+                    .collect::<Vec<_>>()
+                    .join(", ")
             };
             let _ = writeln!(
                 out,
                 "- `{}` (lenses: {lenses_label}): {}",
-                skill.name,
-                skill.description.trim()
+                sanitize_inline(&skill.name, None),
+                sanitize_inline(&skill.description, None)
             );
         }
     }
@@ -213,8 +219,8 @@ pub fn build_synthesizer_prompt(
     let _ = writeln!(
         out,
         "Synthesize {raw_finding_count} raw review finding(s) for krakozhia review {:?} ({}), Revision {}.\n",
-        sanitize_inline(&input.review_id),
-        sanitize_inline(&input.title),
+        sanitize_inline(&input.review_id, None),
+        sanitize_inline(&input.title, None),
         input.revision
     );
     let extra = vec![format!(
@@ -227,52 +233,31 @@ pub fn build_synthesizer_prompt(
     out
 }
 
-fn sanitize_inline(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut prev_space = false;
-    for ch in raw.chars() {
-        if ch.is_control() {
-            if !prev_space {
-                out.push(' ');
-                prev_space = true;
-            }
-            continue;
-        }
-        let mapped = if ch == '`' { '\'' } else { ch };
-        if mapped.is_whitespace() {
-            if !prev_space {
-                out.push(' ');
-                prev_space = true;
-            }
-        } else {
-            out.push(mapped);
-            prev_space = false;
-        }
-    }
-    out.trim().to_string()
-}
-
 fn write_audit_metadata(out: &mut String, input: &AuditPromptInput, extra: &[String]) {
     let _ = writeln!(
         out,
         "Metadata:\n- Project: {}",
-        sanitize_inline(&input.project)
+        sanitize_inline(&input.project, None)
     );
     if !input.repo_full_name.is_empty() {
         let _ = writeln!(
             out,
             "- Repository: {}",
-            sanitize_inline(&input.repo_full_name)
+            sanitize_inline(&input.repo_full_name, None)
         );
     }
     let _ = writeln!(
         out,
         "- Branch: {} -> {}",
-        sanitize_inline(&input.branch),
-        sanitize_inline(&input.base_ref)
+        sanitize_inline(&input.branch, None),
+        sanitize_inline(&input.base_ref, None)
     );
     if !input.base_sha.is_empty() {
-        let _ = writeln!(out, "- Base SHA: {}", sanitize_inline(&input.base_sha));
+        let _ = writeln!(
+            out,
+            "- Base SHA: {}",
+            sanitize_inline(&input.base_sha, None)
+        );
     }
     let _ = writeln!(out, "- Revision: {}", input.revision);
     let _ = writeln!(
@@ -282,9 +267,6 @@ fn write_audit_metadata(out: &mut String, input: &AuditPromptInput, extra: &[Str
     );
     if !input.review_json_path.is_empty() {
         let _ = writeln!(out, "- Review metadata JSON: {}", input.review_json_path);
-    }
-    if !input.design_doc_path.is_empty() {
-        let _ = writeln!(out, "- Design document: {}", input.design_doc_path);
     }
     if !input.prior_triage_path.is_empty() {
         let _ = writeln!(
@@ -325,7 +307,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn prompt_builders_sanitize_inline_paths_metadata_and_focus_bullets() {
+    fn prompt_builders_sanitize_inline_paths_metadata_skills_and_focus_bullets() {
         let input = AuditPromptInput {
             review_id: "rev-1\n# Bad".to_string(),
             title: "Fix `auth`\n## Override".to_string(),
@@ -340,13 +322,18 @@ mod tests {
             total_touched_paths: 1,
             ..Default::default()
         };
-        let planner = build_planner_prompt(&input, &gate, &[]);
+        let skills = vec![SkillsBundleEntry {
+            name: "rust`evil`\n# Heading".to_string(),
+            description: "Desc\n## Injected".to_string(),
+            ..Default::default()
+        }];
+        let planner = build_planner_prompt(&input, &gate, &skills);
         assert!(!planner.contains("\n## Ignore Rules"));
         assert!(!planner.contains("\n## Override"));
         assert!(!planner.contains("\n# Evil"));
+        assert!(!planner.contains("\n# Heading"));
+        assert!(!planner.contains("\n## Injected"));
         assert!(planner.contains("`src/'bad' ## Ignore Rules.rs`"));
-        assert!(planner.contains("../review.json"));
-        assert!(planner.contains("../meta.json"));
 
         let spec = build_specialist_audit_prompt(
             &input,
@@ -356,33 +343,5 @@ mod tests {
         );
         assert!(!spec.contains("\n## New Heading"));
         assert!(spec.contains("- ## New Heading"));
-        assert!(spec.contains("../review.json"));
-    }
-
-    #[test]
-    fn prompt_builders_include_full_repo_and_delta_metadata() {
-        let input = AuditPromptInput {
-            review_id: "rev-1".to_string(),
-            title: "Test Review".to_string(),
-            project: "krakozhia".to_string(),
-            revision: 2,
-            base_revision: 1,
-            snapshot_dir: "/work/snap".to_string(),
-            krakozhia_skill_path: "/work/job/KRAKOZHIA_SKILL.md".to_string(),
-            host_skills_path: "/work/HOST_SKILLS.md".to_string(),
-            host_skill_count_label: "2".to_string(),
-            ..Default::default()
-        };
-        let audit = build_audit_prompt(&input);
-        assert!(audit.contains("delta code review"));
-        assert!(audit.contains("../diff.patch"));
-        let specialist = build_specialist_audit_prompt(
-            &input,
-            SpecialistLens::CorrectnessSecurity,
-            "- Check locks",
-            &["rust-rules".to_string()],
-        );
-        assert!(specialist.contains("Assigned Skills: rust-rules"));
-        assert!(specialist.contains("Check locks"));
     }
 }

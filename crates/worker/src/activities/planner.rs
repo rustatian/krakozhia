@@ -13,13 +13,14 @@ use crate::review::{
     validate_plan_to_steps,
 };
 use crate::runner::{
-    CliExecutionMeta, CliJobHandle, JobSetup, ResolvedJobCli, prepare_cli_job, resolve_job_cli,
+    CliExecutionMeta, CliJobHandle, FailureAction, JobSetup, ResolvedJobCli,
+    classify_output_failure, failure_to_activity_error, prepare_cli_job, resolve_job_cli,
     run_reviewer_cli_job,
 };
 
 const DEFAULT_PLANNER_MAX_ATTEMPTS: u32 = 2;
 
-/// Runs the Stage 1 planner, returning typed specialist steps or a deterministic fallback.
+/// Runs the Stage 1 planner, fast-failing on non-retryable auth/input errors and retrying malformed JSON once before deterministic fallback.
 pub async fn run_plan_review<R: ActivityRuntime>(
     state: &WorkerState,
     rt: R,
@@ -33,7 +34,6 @@ pub async fn run_plan_review<R: ActivityRuntime>(
             error_message: String::new(),
             steps: Vec::new(),
             skipped: Vec::new(),
-            session_id: String::new(),
             started_at: Some(now),
             finished_at: Some(now),
         });
@@ -45,7 +45,6 @@ pub async fn run_plan_review<R: ActivityRuntime>(
         JobSetup {
             ctx: &input.ctx,
             step: ReviewStep::Planner,
-            prior_session_id: "",
             initial_stage: "Planning specialist graph",
             schema_filename: "planner_schema.json",
             schema_json: planner_output_schema_json(),
@@ -76,11 +75,16 @@ pub async fn run_plan_review<R: ActivityRuntime>(
             error_message: String::new(),
             steps: valid.steps,
             skipped: valid.skipped,
-            session_id: meta.session_id,
             started_at: Some(meta.started_at),
             finished_at: Some(meta.finished_at),
         },
-        Err(err) => fallback_outcome(&job, err, meta),
+        Err(err) => match classify_output_failure(job.attempt, job.max_attempts, &err) {
+            FailureAction::Terminal(clean_err) => fallback_outcome(&job, clean_err, meta),
+            retryable => {
+                job.cleanup().await;
+                return Err(failure_to_activity_error(retryable));
+            }
+        },
     };
 
     job.cleanup().await;
@@ -99,7 +103,6 @@ fn fallback_outcome<R: ActivityRuntime>(
         error_message: error,
         steps: plan.steps,
         skipped: plan.skipped,
-        session_id: meta.session_id,
         started_at: Some(meta.started_at),
         finished_at: Some(meta.finished_at),
     }

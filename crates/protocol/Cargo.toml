@@ -17,7 +17,6 @@ temporal-client = [
 chrono.workspace = true
 futures = { workspace = true, optional = true }
 hex.workspace = true
-regex.workspace = true
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true

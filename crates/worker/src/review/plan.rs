@@ -2,11 +2,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use krakozhia_protocol::audit::{AuditPlan, SpecialistLens};
+use krakozhia_protocol::audit::{AuditPlan, PlannedSpecialist, SkippedSpecialist, SpecialistLens};
 use krakozhia_protocol::skill::SkillsBundleEntry;
-use krakozhia_protocol::temporal::{
-    AuditManifestGate, PlannedSpecialist, SkippedSpecialist, is_infra_path, is_perf_systems_path,
-};
+use krakozhia_protocol::temporal::{AuditManifestGate, is_infra_path, is_perf_systems_path};
 
 use super::lenses::MAX_ACTIVE_SPECIALIST_LENSES;
 
@@ -39,11 +37,9 @@ pub fn validate_plan_to_steps(
 
     let mut skip_reasons: BTreeMap<SpecialistLens, String> = BTreeMap::new();
     for entry in &raw.skipped {
-        if let Some(lens) = SpecialistLens::parse_key(&entry.lens) {
-            let reason = entry.reason.trim();
-            if !reason.is_empty() {
-                skip_reasons.insert(lens, reason.to_string());
-            }
+        let reason = entry.reason.trim();
+        if !reason.is_empty() {
+            skip_reasons.insert(entry.lens, reason.to_string());
         }
     }
 
@@ -51,9 +47,7 @@ pub fn validate_plan_to_steps(
     let mut steps = Vec::with_capacity(raw.selected.len().min(MAX_ACTIVE_SPECIALIST_LENSES));
 
     for item in &raw.selected {
-        let Some(lens) = SpecialistLens::parse_key(&item.lens) else {
-            continue;
-        };
+        let lens = item.lens;
         if selected_set.contains(&lens) {
             continue;
         }
@@ -281,8 +275,6 @@ fn default_skills_for_lens(candidates: &[SkillsBundleEntry], lens: &str) -> Vec<
 
 #[cfg(test)]
 mod tests {
-    use krakozhia_protocol::audit::AuditPlanSelected;
-
     use super::*;
 
     #[test]
@@ -293,13 +285,13 @@ mod tests {
         };
         let raw = AuditPlan {
             selected: vec![
-                AuditPlanSelected {
-                    lens: "tests-verification".to_string(),
+                PlannedSpecialist {
+                    lens: SpecialistLens::TestsVerification,
                     focus_bullets: vec![],
                     assigned_skills: vec![],
                 },
-                AuditPlanSelected {
-                    lens: "standards-simplification".to_string(),
+                PlannedSpecialist {
+                    lens: SpecialistLens::StandardsSimplification,
                     focus_bullets: vec!["Check wording".to_string()],
                     assigned_skills: vec![],
                 },

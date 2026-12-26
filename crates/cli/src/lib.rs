@@ -65,7 +65,7 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Push, triage, watch, list, and delete code reviews backed by Temporal workflows.
+    /// Push, triage, watch, and list code reviews backed by Temporal workflows.
     Review {
         #[command(subcommand)]
         command: ReviewCommand,

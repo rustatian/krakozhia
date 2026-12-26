@@ -1,13 +1,13 @@
 //! RustFS (S3-compatible) client wrapper built on `object_store`.
 
 use std::fmt;
+use std::fs;
 use std::sync::Arc;
 
 use bytes::Bytes;
 use futures_util::StreamExt as _;
 use object_store::aws::AmazonS3Builder;
 use object_store::memory::InMemory;
-use object_store::path::Path as ObjectPath;
 use object_store::{ObjectStore, ObjectStoreExt as _, PutMode, PutOptions, PutPayload};
 
 use crate::error::ArtifactError;
@@ -48,7 +48,7 @@ impl fmt::Debug for S3Config {
 }
 
 impl S3Config {
-    /// Reads S3 configuration from `KRAKOZHIA_S3_*` environment variables.
+    /// Reads S3 configuration from `KRAKOZHIA_S3_*` environment variables and optional `*_FILE` paths.
     pub fn from_env() -> Result<Self, ArtifactError> {
         Self::from_lookup(|name| std::env::var(name).ok())
     }
@@ -70,12 +70,16 @@ impl S3Config {
             .unwrap_or_else(|| DEFAULT_S3_BUCKET.to_string());
         let region = non_empty(lookup("KRAKOZHIA_S3_REGION"))
             .unwrap_or_else(|| DEFAULT_S3_REGION.to_string());
-        let access_key = non_empty(lookup("KRAKOZHIA_S3_ACCESS_KEY")).ok_or_else(|| {
-            ArtifactError::Config("KRAKOZHIA_S3_ACCESS_KEY is required".to_string())
-        })?;
-        let secret_key = non_empty(lookup("KRAKOZHIA_S3_SECRET_KEY")).ok_or_else(|| {
-            ArtifactError::Config("KRAKOZHIA_S3_SECRET_KEY is required".to_string())
-        })?;
+        let access_key = resolve_secret(
+            &mut lookup,
+            "KRAKOZHIA_S3_ACCESS_KEY",
+            "KRAKOZHIA_S3_ACCESS_KEY_FILE",
+        )?;
+        let secret_key = resolve_secret(
+            &mut lookup,
+            "KRAKOZHIA_S3_SECRET_KEY",
+            "KRAKOZHIA_S3_SECRET_KEY_FILE",
+        )?;
         Ok(Self {
             endpoint: endpoint.trim_end_matches('/').to_string(),
             bucket,
@@ -84,6 +88,25 @@ impl S3Config {
             secret_key,
         })
     }
+}
+
+fn resolve_secret<F>(lookup: &mut F, env_var: &str, file_var: &str) -> Result<String, ArtifactError>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    if let Some(value) = non_empty(lookup(env_var)) {
+        return Ok(value);
+    }
+    let Some(path) = non_empty(lookup(file_var)) else {
+        return Err(ArtifactError::Config(format!(
+            "{env_var} or {file_var} is required"
+        )));
+    };
+    let raw = fs::read_to_string(&path).map_err(|err| {
+        ArtifactError::Config(format!("failed to read {file_var} ({path}): {err}"))
+    })?;
+    non_empty(Some(raw))
+        .ok_or_else(|| ArtifactError::Config(format!("{file_var} ({path}) is empty")))
 }
 
 /// Shared handle to the RustFS artifact bucket.
@@ -209,49 +232,6 @@ impl ArtifactStore {
         }
         Ok(Bytes::from(buf))
     }
-
-    /// Deletes all objects matching `prefix`, requiring at least two safe path segments.
-    pub async fn delete_prefix(&self, prefix: &str) -> Result<usize, ArtifactError> {
-        let trimmed = prefix.trim();
-        let clean = trimmed.strip_suffix('/').unwrap_or(trimmed);
-        if clean.is_empty()
-            || clean.starts_with('/')
-            || clean.contains('\\')
-            || clean.contains('\0')
-        {
-            return Err(ArtifactError::InvalidKey(format!(
-                "invalid delete prefix {prefix:?}"
-            )));
-        }
-        let segments: Vec<&str> = clean.split('/').collect();
-        if segments.len() < 2
-            || segments.iter().any(|seg| {
-                seg.is_empty()
-                    || *seg == "."
-                    || *seg == ".."
-                    || !seg
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-            })
-        {
-            return Err(ArtifactError::InvalidKey(format!(
-                "delete prefix {prefix:?} must contain at least two safe segments"
-            )));
-        }
-        let obj_prefix = ObjectPath::from(segments.join("/"));
-        let mut stream = self.inner.list(Some(&obj_prefix));
-        let mut deleted = 0usize;
-        while let Some(item) = stream.next().await {
-            let meta = item?;
-            match self.inner.delete(&meta.location).await {
-                Ok(()) | Err(object_store::Error::NotFound { .. }) => {
-                    deleted += 1;
-                }
-                Err(err) => return Err(err.into()),
-            }
-        }
-        Ok(deleted)
-    }
 }
 
 fn map_not_found(key: &ArtifactKey, err: object_store::Error) -> ArtifactError {
@@ -270,10 +250,12 @@ fn non_empty(raw: Option<String>) -> Option<String> {
 mod tests {
     use std::collections::HashMap;
 
+    use tempfile::TempDir;
+
     use super::*;
 
     #[test]
-    fn s3_config_defaults_and_redacts_secrets() {
+    fn s3_config_loads_env_or_files_and_redacts_secrets() {
         let vars = HashMap::from([
             (
                 "KRAKOZHIA_S3_ENDPOINT",
@@ -294,10 +276,39 @@ mod tests {
         assert!(!dbg.contains("ak-test-value"));
         assert!(!dbg.contains("sk-test-value"));
         assert!(dbg.contains("<redacted>"));
+
+        let tmp = TempDir::new().unwrap();
+        let ak_path = tmp.path().join("ak");
+        let sk_path = tmp.path().join("sk");
+        fs::write(&ak_path, "  file-ak \n").unwrap();
+        fs::write(&sk_path, "file-sk\n").unwrap();
+        let file_vars = HashMap::from([
+            (
+                "KRAKOZHIA_S3_ENDPOINT",
+                "https://s3.lab.rustatian.me".to_string(),
+            ),
+            (
+                "KRAKOZHIA_S3_ACCESS_KEY_FILE",
+                ak_path.display().to_string(),
+            ),
+            (
+                "KRAKOZHIA_S3_SECRET_KEY_FILE",
+                sk_path.display().to_string(),
+            ),
+        ]);
+        let from_files = S3Config::from_lookup(|k| file_vars.get(k).cloned()).unwrap();
+        assert_eq!(from_files.access_key, "file-ak");
+        assert_eq!(from_files.secret_key, "file-sk");
+
+        fs::write(&sk_path, "   \n").unwrap();
+        assert!(matches!(
+            S3Config::from_lookup(|k| file_vars.get(k).cloned()),
+            Err(ArtifactError::Config(_))
+        ));
     }
 
     #[tokio::test]
-    async fn head_etag_get_bounded_and_delete_prefix_work() {
+    async fn head_etag_put_create_delete_and_bounded_get_work() {
         let store = ArtifactStore::in_memory();
         let rev_key = ArtifactKey::revision_snapshot_attempt("rev-1", 1, "attempt1").unwrap();
         let bundle_key = ArtifactKey::skills_bundle();
@@ -307,13 +318,12 @@ mod tests {
             .put_bytes_create(&rev_key, Bytes::from_static(b"0123456789"))
             .await
             .unwrap();
-        assert!(
+        assert!(matches!(
             store
                 .put_bytes_create(&rev_key, Bytes::from_static(b"overwrite"))
-                .await
-                .unwrap_err()
-                .is_already_exists()
-        );
+                .await,
+            Err(ArtifactError::AlreadyExists(_))
+        ));
         store
             .put_bytes(&bundle_key, Bytes::from_static(b"bundle"))
             .await
@@ -323,26 +333,11 @@ mod tests {
         let err = store.get_bytes_bounded(&rev_key, 5).await.unwrap_err();
         assert!(matches!(err, ArtifactError::ArchiveLimit(_)));
 
-        for bad in [
-            "",
-            "/",
-            "reviews",
-            "reviews/",
-            "reviews///",
-            "reviews/..",
-            "reviews/a//b",
-        ] {
-            assert!(
-                matches!(
-                    store.delete_prefix(bad).await,
-                    Err(ArtifactError::InvalidKey(_))
-                ),
-                "expected InvalidKey for {bad:?}"
-            );
-        }
-
-        assert_eq!(store.delete_prefix("reviews/rev-1/").await.unwrap(), 1);
-        assert!(store.get_bytes(&rev_key).await.unwrap_err().is_not_found());
+        store.delete_key(&rev_key).await.unwrap();
+        assert!(matches!(
+            store.get_bytes(&rev_key).await,
+            Err(ArtifactError::NotFound(_))
+        ));
         assert_eq!(
             store.get_bytes(&bundle_key).await.unwrap(),
             Bytes::from_static(b"bundle")

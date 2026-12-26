@@ -9,8 +9,8 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, List, ListItem, Padding, Paragraph, Wrap};
 
 use crate::state::{
-    AppState, DetailState, FindingsPane, finding_effective_node_key, is_actionable_finding,
-    is_audit_findings_cleared, is_finding_visible_by_default, send_confirmed_block_reason,
+    AppState, DetailState, FindingsPane, is_actionable_finding, is_audit_findings_cleared,
+    is_finding_visible_by_default, send_confirmed_block_reason,
 };
 use krakozhia_protocol::audit::ReviewAuditStatus;
 use krakozhia_protocol::finding::{
@@ -20,9 +20,6 @@ use krakozhia_protocol::finding::{
 
 use super::RenderCache;
 use super::highlight::{CodeCardSpec, render_code_card};
-use super::layout::{
-    FindingsLayout, FindingsPillAction, FindingsPillHit, ListRegion, ScrollRegion, clipped_row_rect,
-};
 use super::markdown::{markdown_plain_excerpt, render_markdown_with_lang};
 use super::theme::{
     BG_PANEL, FG_ACCENT, FG_PURPLE, FG_SUCCESS, FG_TEXT, FG_WARNING, badge_span, border_style,
@@ -69,7 +66,7 @@ pub fn render_findings(
     frame: &mut Frame<'_>,
     area: Rect,
     state: &AppState,
-    layout: &mut FindingsLayout,
+    detail_max_scroll: &mut Option<usize>,
     cache: &mut RenderCache,
 ) {
     if area.width < 10 || area.height < 6 {
@@ -84,7 +81,10 @@ pub fn render_findings(
         return;
     };
     let Some(detail) = detail_state.detail.as_ref() else {
-        frame.render_widget(Paragraph::new("Loading review…").style(muted_style()), area);
+        frame.render_widget(
+            Paragraph::new("Loading review...").style(muted_style()),
+            area,
+        );
         return;
     };
     let Some(audit) = detail.latest_audit.as_ref() else {
@@ -113,7 +113,6 @@ pub fn render_findings(
         chunks[0],
         detail_state,
         &audit.audit.triage_summary_md,
-        layout,
     );
 
     let findings: Vec<&ReviewFinding> = detail_state.visible_findings_iter().collect();
@@ -153,7 +152,6 @@ pub fn render_findings(
         detail_state.selected_finding_index,
         list_focused,
         empty_message,
-        layout,
     );
     let selected = findings
         .get(
@@ -173,7 +171,7 @@ pub fn render_findings(
             scroll: detail_state.detail_scroll,
             focused: detail_focused,
         },
-        layout,
+        detail_max_scroll,
         cache,
     );
 
@@ -190,7 +188,6 @@ fn render_summary_strip(
     area: Rect,
     detail_state: &DetailState,
     triage_summary_md: &str,
-    layout: &mut FindingsLayout,
 ) {
     let summary = if triage_summary_md.trim().is_empty() {
         "No triage summary yet.".to_string()
@@ -212,7 +209,7 @@ fn render_summary_strip(
             }
             visible_total += 1;
             let mut producers = BTreeSet::new();
-            let primary = finding_effective_node_key(finding).trim();
+            let primary = finding.node_key.trim();
             if !primary.is_empty() {
                 producers.insert(primary);
             }
@@ -233,69 +230,40 @@ fn render_summary_strip(
         .fg(BG_PANEL)
         .bg(FG_ACCENT)
         .add_modifier(Modifier::BOLD);
-    let pills_row =
-        (area.height >= 2).then(|| Rect::new(area.x, area.y.saturating_add(1), area.width, 1));
-    let mut cursor_x = area.x;
     let mut pills = Vec::new();
-    let mut push_pill =
-        |label: String, style: Style, action: FindingsPillAction, trailing_space: bool| {
-            let w = Span::raw(label.as_str()).width() as u16;
-            if let Some(row) = pills_row
-                && let Some(hit_area) = clipped_row_rect(row, cursor_x, row.y, w)
-            {
-                layout.pills.push(FindingsPillHit {
-                    area: hit_area,
-                    action,
-                });
-            }
-            cursor_x = cursor_x.saturating_add(w);
-            pills.push(Span::styled(label, style));
-            if trailing_space {
-                cursor_x = cursor_x.saturating_add(1);
-                pills.push(Span::raw(" "));
-            }
-        };
-    push_pill(
+    pills.push(Span::styled(
         format!(" All:{visible_total} "),
         if active_filter.is_none() {
             active_style
         } else {
             muted_style()
         },
-        FindingsPillAction::ClearNodeFilter,
-        true,
-    );
+    ));
+    pills.push(Span::raw(" "));
     for (node, count) in &node_counts {
         let selected = active_filter == Some(node.as_str());
-        let label = format!(" {}:{count} ", sanitize_terminal_text(node));
-        push_pill(
-            label,
+        pills.push(Span::styled(
+            format!(" {}:{count} ", sanitize_terminal_text(node)),
             if selected {
                 active_style
             } else {
                 Style::new().fg(FG_ACCENT)
             },
-            FindingsPillAction::SelectNode(node.clone()),
-            true,
-        );
+        ));
+        pills.push(Span::raw(" "));
     }
     if let Some(node_key) = active_filter
         && !node_counts.contains_key(node_key)
     {
-        push_pill(
+        pills.push(Span::styled(
             format!(" {} ", sanitize_terminal_text(node_key)),
             active_style,
-            FindingsPillAction::SelectNode(node_key.to_string()),
-            true,
-        );
+        ));
+        pills.push(Span::raw(" "));
     }
     if active_filter.is_some() {
-        push_pill(
-            "[c:clear]".to_string(),
-            muted_style(),
-            FindingsPillAction::ClearNodeFilter,
-            true,
-        );
+        pills.push(Span::styled("[c:clear]", muted_style()));
+        pills.push(Span::raw(" "));
     }
     let audit_status = detail_state
         .detail
@@ -311,12 +279,7 @@ fn render_summary_strip(
             _ => "[h: show dismissed/dup]",
         }
     };
-    push_pill(
-        hidden_label.to_string(),
-        Style::new().fg(FG_PURPLE),
-        FindingsPillAction::ToggleHidden,
-        false,
-    );
+    pills.push(Span::styled(hidden_label, Style::new().fg(FG_PURPLE)));
 
     let text = vec![
         Line::from(Span::styled(summary, Style::new().fg(FG_TEXT))),
@@ -332,7 +295,6 @@ fn render_findings_list(
     raw_selected: usize,
     focused: bool,
     empty_message: &str,
-    layout: &mut FindingsLayout,
 ) {
     let block = Block::default()
         .borders(Borders::ALL)
@@ -345,12 +307,6 @@ fn render_findings_list(
         .title(format!(" Findings ({}) ", findings.len()));
     let inner = block.inner(area);
     if findings.is_empty() {
-        layout.list = Some(ListRegion {
-            area,
-            rows_area: Rect::default(),
-            scroll_offset: 0,
-            total_items: 0,
-        });
         frame.render_widget(
             Paragraph::new(empty_message)
                 .style(muted_style())
@@ -368,12 +324,6 @@ fn render_findings_list(
     } else {
         0
     };
-    layout.list = Some(ListRegion {
-        area,
-        rows_area: inner,
-        scroll_offset: scroll,
-        total_items: findings.len(),
-    });
     let items: Vec<ListItem<'_>> = findings
         .iter()
         .enumerate()
@@ -546,7 +496,7 @@ fn build_finding_detail_lines(
         }
     }
     if found_by.is_empty() {
-        let primary = finding_effective_node_key(finding).trim();
+        let primary = finding.node_key.trim();
         if !primary.is_empty() {
             found_by.insert(sanitize_terminal_text(primary));
         }
@@ -690,7 +640,7 @@ fn finding_content_hash(finding: &ReviewFinding, audit_sent: bool) -> u64 {
     finding.duplicate_of_id.is_some().hash(&mut hasher);
     finding.fixed_in_revision.hash(&mut hasher);
     finding.found_by_nodes.hash(&mut hasher);
-    finding_effective_node_key(finding).hash(&mut hasher);
+    finding.node_key.trim().hash(&mut hasher);
     finding.body_md.hash(&mut hasher);
     finding.code_snippet.hash(&mut hasher);
     finding.trigger_md.hash(&mut hasher);
@@ -709,7 +659,7 @@ fn finding_content_hash(finding: &ReviewFinding, audit_sent: bool) -> u64 {
 fn render_finding_detail(
     frame: &mut Frame<'_>,
     view: FindingDetailView<'_>,
-    layout: &mut FindingsLayout,
+    detail_max_scroll: &mut Option<usize>,
     cache: &mut RenderCache,
 ) {
     let base_block = Block::default()
@@ -722,10 +672,7 @@ fn render_finding_detail(
         .padding(Padding::horizontal(1));
     let inner = base_block.inner(view.area);
     let Some(finding) = view.finding else {
-        layout.detail = Some(ScrollRegion {
-            area: view.area,
-            max_scroll: 0,
-        });
+        *detail_max_scroll = Some(0);
         frame.render_widget(
             Paragraph::new("Select a finding to inspect details.")
                 .style(muted_style())
@@ -745,10 +692,7 @@ fn render_finding_detail(
     );
     let max_scroll = cached.len().saturating_sub(usize::from(inner.height));
     let clamped_scroll = view.scroll.min(max_scroll);
-    layout.detail = Some(ScrollRegion {
-        area: view.area,
-        max_scroll,
-    });
+    *detail_max_scroll = Some(max_scroll);
     let title = format!(
         " Finding Detail{} ",
         scroll_title_suffix(clamped_scroll, max_scroll)
@@ -794,18 +738,9 @@ fn render_queue_bar(
 
 #[cfg(test)]
 mod tests {
-    use chrono::{DateTime, Utc};
-
     use super::*;
-    use krakozhia_protocol::audit::{ReviewAudit, ReviewAuditDetailResponse, ReviewAuditMode};
-    use krakozhia_protocol::finding::{ReviewFindingSeverity, ReviewFindingSide};
-    use krakozhia_protocol::review::{
-        Review, ReviewDetail, ReviewRevision, ReviewStatus, RevisionStatus, SnapshotOrigin,
-    };
-
-    fn ts() -> DateTime<Utc> {
-        DateTime::from_timestamp(1_000, 0).expect("ts")
-    }
+    use krakozhia_protocol::audit::{ReviewAudit, ReviewAuditDetailResponse};
+    use krakozhia_protocol::review::{Review, ReviewDetail};
 
     fn make_finding(
         id: i64,
@@ -815,33 +750,11 @@ mod tests {
     ) -> ReviewFinding {
         ReviewFinding {
             id,
-            audit_id: "aud_1".to_string(),
-            review_id: "rev_1".to_string(),
-            revision: 1,
-            reviewer: "agy".to_string(),
-            node_key: "agy".to_string(),
-            found_by_nodes: Vec::new(),
-            anchor_verified: None,
-            duplicate_of_id,
-            severity: ReviewFindingSeverity::Medium,
-            likelihood: ReviewFindingLikelihood::Medium,
-            category: ReviewFindingCategory::Other,
-            file_path: "src/lib.rs".to_string(),
-            side: ReviewFindingSide::After,
-            start_line: 1,
-            end_line: 1,
-            code_snippet: String::new(),
-            title: format!("f{id}"),
-            body_md: String::new(),
-            trigger_md: String::new(),
-            suggested_fix_md: String::new(),
-            references: Vec::new(),
+            node_key: "general".to_string(),
             triage_status,
-            main_agent_note: String::new(),
-            human_decision: ReviewFindingHumanDecision::Pending,
+            duplicate_of_id,
             fixed_in_revision,
-            created_at: ts(),
-            updated_at: ts(),
+            ..Default::default()
         }
     }
 
@@ -850,49 +763,21 @@ mod tests {
         state.apply_detail(ReviewDetail {
             review: Review {
                 id: "rev_1".to_string(),
-                project: "krakozhia".to_string(),
-                repo_full_name: String::new(),
-                title: "Counts".to_string(),
-                branch: String::new(),
-                base_ref: String::new(),
-                base_sha: String::new(),
-                design_doc_md: String::new(),
-                status: ReviewStatus::Open,
                 current_revision: 1,
-                created_at: ts(),
-                updated_at: ts(),
-            },
-            revisions: Vec::new(),
-            revision: ReviewRevision {
-                review_id: "rev_1".to_string(),
-                revision: 1,
-                base_sha: String::new(),
-                head_sha: String::new(),
-                summary_md: String::new(),
-                step_summary_md: String::new(),
-                snapshot_origin: SnapshotOrigin::Commit,
-                status: RevisionStatus::Ready,
-                source_agent: String::new(),
-                created_at: ts(),
+                ..Default::default()
             },
             latest_audit: Some(ReviewAuditDetailResponse {
                 audit: ReviewAudit {
                     id: "aud_1".to_string(),
                     review_id: "rev_1".to_string(),
                     revision: 1,
-                    mode: ReviewAuditMode::Full,
-                    base_revision: 0,
-                    workflow_id: String::new(),
                     status,
-                    triage_summary_md: String::new(),
-                    error_message: String::new(),
-                    graph_edges: Vec::new(),
-                    created_at: ts(),
-                    updated_at: ts(),
+                    ..Default::default()
                 },
                 runs: Vec::new(),
                 findings,
             }),
+            ..Default::default()
         });
         state
     }

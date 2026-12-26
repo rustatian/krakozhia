@@ -23,12 +23,6 @@ pub struct ReviewerRunOptions {
     pub skill_dirs: Vec<PathBuf>,
     /// Optional JSON schema file path passed via `--json-schema`.
     pub schema_path: Option<PathBuf>,
-    /// Optional session ID to resume.
-    pub resume_session_id: String,
-    /// Isolated environment overrides.
-    pub env: Vec<(String, String)>,
-    /// Optional sandbox flag forwarded when configured.
-    pub sandbox_flag: Option<String>,
 }
 
 /// Builds exact CLI arguments for one reviewer invocation.
@@ -72,10 +66,6 @@ pub fn build_reviewer_command_args(opts: &ReviewerRunOptions) -> Vec<String> {
             args.push(raw.into_owned());
         }
     }
-    if !opts.resume_session_id.is_empty() {
-        args.push("-r".to_string());
-        args.push(opts.resume_session_id.clone());
-    }
     args
 }
 
@@ -84,7 +74,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reviewer_args_include_model_schema_dirs_extra_args_and_resume() {
+    fn reviewer_args_include_model_schema_dirs_and_extra_args() {
         let args = build_reviewer_command_args(&ReviewerRunOptions {
             cli_mode: "plan".to_string(),
             extra_args: vec!["--no-telemetry".to_string()],
@@ -93,7 +83,6 @@ mod tests {
             ref_dir: PathBuf::from("/work/job"),
             skill_dirs: vec![PathBuf::from("/work/skills/rust")],
             schema_path: Some(PathBuf::from("/work/schema.json")),
-            resume_session_id: "conv-1".to_string(),
             ..Default::default()
         });
         assert!(
@@ -110,6 +99,5 @@ mod tests {
             args.windows(2)
                 .any(|w| w == ["--json-schema", "/work/schema.json"])
         );
-        assert!(args.windows(2).any(|w| w == ["-r", "conv-1"]));
     }
 }

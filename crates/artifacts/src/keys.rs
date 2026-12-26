@@ -76,7 +76,7 @@ impl ArtifactKey {
     }
 
     /// Converts this validated key into an `object_store` path.
-    pub fn to_object_path(&self) -> ObjectPath {
+    pub(crate) fn to_object_path(&self) -> ObjectPath {
         ObjectPath::from(self.0.as_str())
     }
 }

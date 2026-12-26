@@ -9,6 +9,7 @@ use krakozhia_protocol::finding::{
     normalize_review_path,
 };
 use krakozhia_protocol::temporal::VerifiedFinding;
+use krakozhia_protocol::truncate_utf8;
 
 const MAX_SNIPPET_LINES: usize = 30;
 const MAX_SNIPPET_BYTES: usize = 4096;
@@ -175,18 +176,7 @@ fn extract_line_snippet(lines: &[&str], start_line: i32, end_line: i32) -> Strin
     let end_idx = (end_line.max(start_line) as usize)
         .min(lines.len())
         .min(start_idx + MAX_SNIPPET_LINES);
-    truncate_utf8(&lines[start_idx..end_idx].join("\n"), MAX_SNIPPET_BYTES)
-}
-
-fn truncate_utf8(raw: &str, max_bytes: usize) -> String {
-    if raw.len() <= max_bytes {
-        return raw.to_string();
-    }
-    let mut cut = max_bytes;
-    while !raw.is_char_boundary(cut) {
-        cut -= 1;
-    }
-    raw[..cut].to_string()
+    truncate_utf8(&lines[start_idx..end_idx].join("\n"), MAX_SNIPPET_BYTES).to_string()
 }
 
 #[cfg(test)]

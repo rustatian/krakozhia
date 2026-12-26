@@ -1836,13 +1836,39 @@ dependencies = [
 ]
 
 [[package]]
+name = "krakozhia-kb"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "chrono",
+ "futures",
+ "hex",
+ "krakozhia-kb",
+ "krakozhia-protocol",
+ "pgvector",
+ "reqwest",
+ "rmcp",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "sqlx",
+ "thiserror 2.0.24",
+ "tokio",
+ "tokio-util",
+ "tower-http 0.7.1",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
 name = "krakozhia-protocol"
 version = "0.1.0"
 dependencies = [
  "chrono",
  "futures",
  "hex",
- "regex",
  "schemars",
  "serde",
  "serde_json",
@@ -1851,38 +1877,6 @@ dependencies = [
  "temporalio-common",
  "thiserror 2.0.24",
  "tracing",
-]
-
-[[package]]
-name = "krakozhia-server"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "axum",
- "chrono",
- "futures",
- "hex",
- "krakozhia-protocol",
- "krakozhia-server",
- "pgvector",
- "reqwest",
- "rmcp",
- "serde",
- "serde_json",
- "sha2 0.11.3",
- "sqlx",
- "temporalio-client",
- "temporalio-common",
- "temporalio-macros",
- "temporalio-sdk",
- "temporalio-workflow",
- "thiserror 2.0.24",
- "tokio",
- "tokio-util",
- "tower-http 0.7.1",
- "tracing",
- "tracing-subscriber",
- "uuid",
 ]
 
 [[package]]
@@ -1901,7 +1895,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "temporalio-client",
  "temporalio-common",
  "temporalio-macros",
  "temporalio-sdk",
@@ -1911,6 +1904,26 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+]
+
+[[package]]
+name = "krakozhia-workflow"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "futures",
+ "krakozhia-protocol",
+ "temporalio-client",
+ "temporalio-common",
+ "temporalio-macros",
+ "temporalio-sdk",
+ "temporalio-workflow",
+ "thiserror 2.0.24",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

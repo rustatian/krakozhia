@@ -66,7 +66,6 @@ pub enum ModalState {
     Help,
     ConfirmDelete { review_id: String, title: String },
     Search { query: String },
-    DesignDoc { scroll: usize },
     ConfirmSendConfirmed(Box<ConfirmSendConfirmedModal>),
 }
 
@@ -216,11 +215,7 @@ impl AppState {
         self.focus = FocusPane::Main;
         if matches!(
             self.modal,
-            Some(
-                ModalState::ConfirmDelete { .. }
-                    | ModalState::DesignDoc { .. }
-                    | ModalState::ConfirmSendConfirmed(_)
-            )
+            Some(ModalState::ConfirmDelete { .. } | ModalState::ConfirmSendConfirmed(_))
         ) {
             self.modal = None;
         }
@@ -414,43 +409,15 @@ impl AppState {
 
 #[cfg(test)]
 mod tests {
-    use chrono::{DateTime, Utc};
-
     use super::*;
     use crate::rex::{RexBlockedKind, RexStatusState};
-    use krakozhia_protocol::audit::{
-        ReviewAudit, ReviewAuditMode, ReviewAuditNodeKind, ReviewAuditRun, ReviewAuditSummary,
-    };
-    use krakozhia_protocol::review::{
-        Review, ReviewRevision, ReviewRevisionInfo, RevisionStatus, SnapshotOrigin,
-    };
-
-    fn ts(secs: i64) -> DateTime<Utc> {
-        DateTime::from_timestamp(secs, 0).expect("timestamp")
-    }
+    use krakozhia_protocol::audit::{ReviewAudit, ReviewAuditRun, ReviewAuditSummary};
+    use krakozhia_protocol::review::Review;
 
     fn make_run(status: ReviewAuditRunStatus) -> ReviewAuditRun {
         ReviewAuditRun {
-            id: 0,
-            audit_id: "aud_1".to_string(),
-            reviewer: String::new(),
-            node_key: String::new(),
-            node_kind: ReviewAuditNodeKind::Reviewer,
-            label: String::new(),
-            model: String::new(),
-            reasoning_effort: String::new(),
-            focus_md: String::new(),
-            assigned_skills: Vec::new(),
-            raw_finding_count: 0,
-            skip_reason: String::new(),
             status,
-            stage_message: String::new(),
-            session_id: String::new(),
-            summary_md: String::new(),
-            error_message: String::new(),
-            started_at: None,
-            finished_at: None,
-            updated_at: ts(1_000),
+            ..Default::default()
         }
     }
 
@@ -462,23 +429,13 @@ mod tests {
         ReviewSummary {
             review: Review {
                 id: id.to_string(),
-                project: "krakozhia".to_string(),
-                repo_full_name: String::new(),
                 title: id.to_string(),
-                branch: String::new(),
-                base_ref: String::new(),
-                base_sha: String::new(),
-                design_doc_md: String::new(),
                 status,
                 current_revision: 1,
-                created_at: ts(1_000),
-                updated_at: ts(1_000),
+                ..Default::default()
             },
-            file_count: 0,
-            added_lines: 0,
-            deleted_lines: 0,
-            latest_revision_status: RevisionStatus::Ready,
             audit_summary,
+            ..Default::default()
         }
     }
 
@@ -490,56 +447,23 @@ mod tests {
         ReviewDetail {
             review: Review {
                 id: "rev_1".to_string(),
-                project: "krakozhia".to_string(),
-                repo_full_name: String::new(),
                 title: "Refactor state".to_string(),
-                branch: String::new(),
-                base_ref: String::new(),
-                base_sha: String::new(),
-                design_doc_md: String::new(),
                 status: review_status,
                 current_revision: 2,
-                created_at: ts(1_000),
-                updated_at: ts(1_000),
-            },
-            revisions: vec![ReviewRevisionInfo {
-                revision: 2,
-                head_sha: String::new(),
-                step_summary_md: String::new(),
-                status: RevisionStatus::Ready,
-                source_agent: String::new(),
-                created_at: ts(1_000),
-            }],
-            revision: ReviewRevision {
-                review_id: "rev_1".to_string(),
-                revision: 2,
-                base_sha: String::new(),
-                head_sha: String::new(),
-                summary_md: String::new(),
-                step_summary_md: String::new(),
-                snapshot_origin: SnapshotOrigin::Commit,
-                status: RevisionStatus::Ready,
-                source_agent: String::new(),
-                created_at: ts(1_000),
+                ..Default::default()
             },
             latest_audit: audit_status.map(|status| ReviewAuditDetailResponse {
                 audit: ReviewAudit {
                     id: "aud_1".to_string(),
                     review_id: "rev_1".to_string(),
                     revision: 2,
-                    mode: ReviewAuditMode::Full,
-                    base_revision: 0,
-                    workflow_id: String::new(),
                     status,
-                    triage_summary_md: String::new(),
-                    error_message: String::new(),
-                    graph_edges: Vec::new(),
-                    created_at: ts(1_000),
-                    updated_at: ts(1_000),
+                    ..Default::default()
                 },
                 runs,
                 findings: Vec::new(),
             }),
+            ..Default::default()
         }
     }
 

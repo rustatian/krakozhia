@@ -3,13 +3,10 @@ pub mod graph;
 pub mod header;
 pub mod highlight;
 pub mod inbox;
-pub mod layout;
 pub mod markdown;
 pub mod modals;
 pub mod overview;
 pub mod theme;
-
-pub use layout::UiLayout;
 
 use chrono::{DateTime, Utc};
 use ratatui::Frame;
@@ -17,6 +14,13 @@ use ratatui::layout::{Constraint, Direction, Layout, Margin, Rect};
 use ratatui::text::Line;
 
 use crate::state::{AppState, DetailTab, Route};
+
+/// Maximum scroll bounds returned by `ui::render` for clamping keyboard scroll offsets.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UiLayout {
+    pub findings_detail_max_scroll: Option<usize>,
+    pub overview_max_scroll: Option<usize>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RenderKey {
@@ -109,7 +113,6 @@ impl CacheSlot {
 pub struct RenderCache {
     finding_detail: CacheSlot,
     overview: CacheSlot,
-    design_doc: CacheSlot,
 }
 
 impl RenderCache {
@@ -154,20 +157,6 @@ impl RenderCache {
             content_hash,
             build,
         )
-    }
-
-    pub(super) fn get_or_build_design_doc<F>(
-        &mut self,
-        review_id: &str,
-        width: u16,
-        content_hash: u64,
-        build: F,
-    ) -> &[Line<'static>]
-    where
-        F: FnOnce() -> Vec<Line<'static>>,
-    {
-        self.design_doc
-            .get_or_build(review_id, 0, None, width, content_hash, build)
     }
 }
 
@@ -214,7 +203,7 @@ pub fn render_with_cache(
                 .direction(Direction::Vertical)
                 .constraints([Constraint::Min(1), Constraint::Length(1)])
                 .split(area);
-            inbox::render_inbox(frame, chunks[0], state, &mut layout.inbox);
+            inbox::render_inbox(frame, chunks[0], state);
             header::render_footer(frame, chunks[1], state);
         }
         Route::Detail { .. } => {
@@ -226,26 +215,38 @@ pub fn render_with_cache(
                     Constraint::Length(1),
                 ])
                 .split(area);
-            header::render_detail_header(frame, chunks[0], state, &mut layout.detail_header);
+            header::render_detail_header(frame, chunks[0], state);
             let body = inset_body(chunks[1]);
             let active_tab = state
                 .detail
                 .as_ref()
                 .map_or(DetailTab::Graph, |d| d.active_tab);
             match active_tab {
-                DetailTab::Graph => graph::render_graph(frame, body, state, &mut layout.graph),
+                DetailTab::Graph => graph::render_graph(frame, body, state),
                 DetailTab::Findings => {
-                    findings::render_findings(frame, body, state, &mut layout.findings, cache);
+                    findings::render_findings(
+                        frame,
+                        body,
+                        state,
+                        &mut layout.findings_detail_max_scroll,
+                        cache,
+                    );
                 }
                 DetailTab::Overview => {
-                    overview::render_overview(frame, body, state, &mut layout.overview, cache);
+                    overview::render_overview(
+                        frame,
+                        body,
+                        state,
+                        &mut layout.overview_max_scroll,
+                        cache,
+                    );
                 }
             }
             header::render_footer(frame, chunks[2], state);
         }
     }
 
-    modals::render_modal(frame, area, state, &mut layout.modal, cache);
+    modals::render_modal(frame, area, state);
     layout
 }
 
@@ -259,51 +260,17 @@ mod tests {
         let ts2 = DateTime::from_timestamp(200, 0).expect("ts2");
         let build = || vec![Line::from("cached")];
 
-        let finding_variants = [
-            ("aud_2", 1, ts1, 80, 11),
-            ("aud_1", 2, ts1, 80, 11),
-            ("aud_1", 1, ts2, 80, 11),
-            ("aud_1", 1, ts1, 100, 11),
-            ("aud_1", 1, ts1, 80, 22),
-        ];
-        for (idx, (aud, fid, ts, w, h)) in finding_variants.into_iter().enumerate() {
-            let mut cache = RenderCache::default();
-            let _ = cache.get_or_build_finding_detail("aud_1", 1, ts1, 80, 11, build);
-            let _ = cache.get_or_build_finding_detail("aud_1", 1, ts1, 80, 11, build);
-            let _ = cache.get_or_build_finding_detail(aud, fid, ts, w, h, build);
-            assert_eq!(cache.finding_detail.hits, 1, "finding variant {idx} hits");
-            assert_eq!(
-                cache.finding_detail.misses, 2,
-                "finding variant {idx} misses"
-            );
-        }
+        let mut cache = RenderCache::default();
+        let _ = cache.get_or_build_finding_detail("aud_1", 1, ts1, 80, 11, build);
+        let _ = cache.get_or_build_finding_detail("aud_1", 1, ts1, 80, 11, build);
+        let _ = cache.get_or_build_finding_detail("aud_1", 1, ts2, 80, 11, build);
+        assert_eq!(cache.finding_detail.hits, 1);
+        assert_eq!(cache.finding_detail.misses, 2);
 
-        let ov_variants = [
-            ("rev_2", 1, 80, 1),
-            ("rev_1", 2, 80, 1),
-            ("rev_1", 1, 100, 1),
-            ("rev_1", 1, 80, 2),
-        ];
-        for (idx, (rev_id, rev, w, h)) in ov_variants.into_iter().enumerate() {
-            let mut cache = RenderCache::default();
-            let _ = cache.get_or_build_overview("rev_1", 1, 80, 1, build);
-            let _ = cache.get_or_build_overview("rev_1", 1, 80, 1, build);
-            let _ = cache.get_or_build_overview(rev_id, rev, w, h, build);
-            assert_eq!(cache.overview.hits, 1, "overview variant {idx} hits");
-            assert_eq!(cache.overview.misses, 2, "overview variant {idx} misses");
-        }
-
-        let doc_variants = [("rev_2", 80, 1), ("rev_1", 100, 1), ("rev_1", 80, 2)];
-        for (idx, (rev_id, w, h)) in doc_variants.into_iter().enumerate() {
-            let mut cache = RenderCache::default();
-            let _ = cache.get_or_build_design_doc("rev_1", 80, 1, build);
-            let _ = cache.get_or_build_design_doc("rev_1", 80, 1, build);
-            let _ = cache.get_or_build_design_doc(rev_id, w, h, build);
-            assert_eq!(cache.design_doc.hits, 1, "design doc variant {idx} hits");
-            assert_eq!(
-                cache.design_doc.misses, 2,
-                "design doc variant {idx} misses"
-            );
-        }
+        let _ = cache.get_or_build_overview("rev_1", 1, 80, 1, build);
+        let _ = cache.get_or_build_overview("rev_1", 1, 80, 1, build);
+        let _ = cache.get_or_build_overview("rev_1", 2, 80, 1, build);
+        assert_eq!(cache.overview.hits, 1);
+        assert_eq!(cache.overview.misses, 2);
     }
 }

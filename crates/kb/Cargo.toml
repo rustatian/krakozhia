@@ -1,0 +1,37 @@
+[package]
+name = "krakozhia-kb"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+test-support = ["tokio/macros", "tokio/rt-multi-thread"]
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+chrono.workspace = true
+futures.workspace = true
+hex.workspace = true
+krakozhia-protocol = { path = "../protocol" }
+pgvector.workspace = true
+reqwest = { workspace = true, features = ["gzip", "rustls"] }
+rmcp.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sqlx = { workspace = true, features = ["runtime-tokio", "postgres", "json", "chrono", "uuid", "tls-rustls"] }
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tower-http.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+krakozhia-kb = { path = ".", features = ["test-support"] }
+
+[lints]
+workspace = true

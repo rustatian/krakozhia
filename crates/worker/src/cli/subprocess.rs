@@ -1,4 +1,4 @@
-//! Async subprocess executor with bounded pipes, env stripping, and PID-reuse-safe process-group kill.
+//! Async subprocess executor with bounded pipes and PID-reuse-safe process-group kill.
 
 use std::io;
 use std::process::Stdio;
@@ -11,7 +11,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::args::{ReviewerRunOptions, build_reviewer_command_args};
 use super::stream::ReviewerStreamParser;
-use crate::env::{FilterOptions, filter_env, kill_process_group, terminate_process_group};
+use crate::env::{kill_process_group, terminate_process_group};
 
 /// Maximum JSONL line length accepted from reviewer stdout (4 MiB).
 pub const MAX_REVIEWER_JSONL_LINE_BYTES: usize = 4 << 20;
@@ -47,8 +47,6 @@ pub enum RunnerError {
 /// Final output captured from one reviewer CLI subprocess run.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ReviewerCliResult {
-    /// Latest extracted session or conversation ID.
-    pub session_id: String,
     /// Final response text.
     pub final_text: String,
     /// Captured stderr text (capped at 64 KiB).
@@ -77,39 +75,17 @@ impl Drop for ProcessGroupGuard {
     }
 }
 
-/// Runs one reviewer CLI subprocess with strict env filtering and bounded stdout/stderr.
+/// Runs one reviewer CLI subprocess with bounded stdout/stderr and process-group cleanup.
 pub async fn run_reviewer_cli(
     opts: &ReviewerRunOptions,
     cancel: &CancellationToken,
-    mut on_progress: impl FnMut(&str, &str) + Send,
+    mut on_progress: impl FnMut(&str) + Send,
 ) -> Result<ReviewerCliResult, RunnerError> {
     let args = build_reviewer_command_args(opts);
-
-    let mut base_env: Vec<(String, String)> = std::env::vars().collect();
-    let sandbox_val = opts
-        .sandbox_flag
-        .as_deref()
-        .map(str::trim)
-        .filter(|v| !v.is_empty());
-    if let Some(val) = sandbox_val {
-        base_env.push((
-            "AGY_CLI_ALLOW_AUTO_AGENT_MODE_WITHOUT_SANDBOX".to_string(),
-            val.to_string(),
-        ));
-    }
-    let filtered_env = filter_env(
-        &base_env,
-        &FilterOptions {
-            allow_sandbox_flag: sandbox_val.is_some(),
-            extra: &opts.env,
-        },
-    );
 
     let mut cmd = Command::new(&opts.binary);
     cmd.args(&args)
         .current_dir(&opts.work_dir)
-        .env_clear()
-        .envs(filtered_env)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -218,7 +194,6 @@ pub async fn run_reviewer_cli(
 
     let parsed = parser.finish();
     let result = ReviewerCliResult {
-        session_id: parsed.session_id,
         final_text: parsed.final_text.trim().to_string(),
         stderr: stderr_text.trim().to_string(),
     };
@@ -274,9 +249,8 @@ async fn terminate_and_wait(
             .and_then(Result::ok);
     };
     let _ = terminate_process_group(child_pid);
-    // Wait up to `grace` while keeping the direct child unreaped (`WNOWAIT`), then send
-    // `SIGKILL` to the entire process group before reaping so `SIGTERM`-ignoring grandchildren
-    // cannot survive and PID reuse cannot occur before `kill(-pid, SIGKILL)`.
+    // Keep the direct child unreaped (`WNOWAIT`) until `kill(-pid, SIGKILL)` runs so
+    // `SIGTERM`-ignoring grandchildren exit and PID reuse cannot occur before `SIGKILL`.
     wait_for_exit_unreaped(child_pid, grace).await;
     let _ = kill_process_group(child_pid);
     tokio::time::timeout(grace, child.wait())
@@ -428,12 +402,11 @@ mod tests {
     async fn cancel_kills_sigterm_ignoring_grandchild_even_when_direct_child_exits_on_sigterm() {
         let tmp = TempDir::new().unwrap();
         let pid_file = tmp.path().join("grandchild.pid");
-        // Direct child handles SIGTERM and exits immediately; grandchild ignores SIGTERM.
         let script = write_exec(
             tmp.path(),
             "parent-exits-child-ignores",
             &format!(
-                "#!/bin/sh\ntrap 'exit 0' TERM\nsh -c 'trap \"\" TERM; echo $$ > \"{}\"; while true; do sleep 1; done' &\necho '{{\"type\":\"init\",\"conversation_id\":\"c1\"}}'\nwhile true; do sleep 1; done\n",
+                "#!/bin/sh\ntrap 'exit 0' TERM\nsh -c 'trap \"\" TERM; echo $$ > \"{}\"; while true; do sleep 1; done' &\necho '{{\"type\":\"init\"}}'\nwhile true; do sleep 1; done\n",
                 pid_file.display()
             ),
         );
@@ -455,7 +428,7 @@ mod tests {
 
         let err = tokio::time::timeout(
             Duration::from_secs(10),
-            run_reviewer_cli(&opts, &cancel, |_, _| {}),
+            run_reviewer_cli(&opts, &cancel, |_| {}),
         )
         .await
         .expect("cancel must not hang")
@@ -485,7 +458,7 @@ mod tests {
         };
         let err = tokio::time::timeout(
             Duration::from_secs(10),
-            run_reviewer_cli(&opts, &CancellationToken::new(), |_, _| {}),
+            run_reviewer_cli(&opts, &CancellationToken::new(), |_| {}),
         )
         .await
         .expect("no-newline oversized line must not hang")

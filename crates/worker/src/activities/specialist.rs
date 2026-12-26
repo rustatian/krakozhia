@@ -26,7 +26,6 @@ pub async fn run_general_review<R: ActivityRuntime>(
         JobSetup {
             ctx: &input.ctx,
             step: ReviewStep::General,
-            prior_session_id: &input.prior_session_id,
             initial_stage: "Running general review",
             schema_filename: "review_schema.json",
             schema_json: review_audit_output_schema_json(),
@@ -57,7 +56,6 @@ pub async fn run_specialist_review<R: ActivityRuntime>(
         JobSetup {
             ctx: &input.ctx,
             step,
-            prior_session_id: &input.prior_session_id,
             initial_stage: &initial_stage,
             schema_filename: "review_schema.json",
             schema_json: review_audit_output_schema_json(),

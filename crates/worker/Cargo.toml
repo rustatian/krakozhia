@@ -20,7 +20,6 @@ regex.workspace = true
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-temporalio-client.workspace = true
 temporalio-common.workspace = true
 temporalio-macros.workspace = true
 temporalio-sdk.workspace = true

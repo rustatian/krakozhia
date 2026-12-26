@@ -200,15 +200,7 @@ pub fn parse_skill_frontmatter(raw: &[u8]) -> Result<SkillFrontmatter, ApiError>
             "SKILL.md must start with YAML frontmatter delimiter ---",
         ));
     };
-    let bounded = if rest.len() > MAX_SKILL_FRONTMATTER_BYTES {
-        let mut cut = MAX_SKILL_FRONTMATTER_BYTES;
-        while !rest.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        &rest[..cut]
-    } else {
-        rest
-    };
+    let bounded = crate::truncate_utf8(rest, MAX_SKILL_FRONTMATTER_BYTES);
 
     let mut header_lines = Vec::new();
     let mut closed = false;

@@ -6,9 +6,8 @@ use std::io::Write;
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
 use krakozhia_artifacts::{ArtifactKey, ArtifactStore, pack_repo_snapshot_tar_zst_async};
-use krakozhia_protocol::audit::{DEFAULT_REASONING_EFFORT, ReviewModelConfig};
-use krakozhia_protocol::review::{Review, ReviewStatus, ReviewSummary, RevisionStatus};
-use krakozhia_protocol::secrets::scan_secrets;
+use krakozhia_protocol::audit::ReviewModelConfig;
+use krakozhia_protocol::review::{Review, ReviewStatus, ReviewSummary};
 use krakozhia_protocol::temporal::{PushRevisionInput, ReviewPhase, ReviewWorkflowInput};
 use krakozhia_protocol::temporal_client::{ReviewTemporalClient, TemporalClientError};
 use uuid::Uuid;
@@ -42,8 +41,22 @@ pub(super) async fn run_push(
         .filter(|v| !v.is_empty())
         .map(parse_review_id)
         .transpose()?;
+    let step_summary_md = args
+        .step_summary
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_string();
+    if existing_id.is_none() {
+        if !fixed_finding_ids.is_empty() {
+            bail!("--fixed requires --review");
+        }
+        if !step_summary_md.is_empty() {
+            bail!("--step-summary requires --review");
+        }
+    }
 
-    let (review_id, revision, inherited_design_doc_md) = match &existing_id {
+    let (review_id, revision) = match &existing_id {
         Some(id) => {
             let current = temporal
                 .get_state(id)
@@ -58,30 +71,25 @@ pub(super) async fn run_push(
             if current.phase == ReviewPhase::Reviewing {
                 bail!("cannot push a revision while review {id} has an active audit");
             }
-            (
-                id.clone(),
-                current.detail.review.current_revision + 1,
-                current.detail.review.design_doc_md,
-            )
+            (id.clone(), current.detail.review.current_revision + 1)
         }
         None => {
             let short = &Uuid::new_v4().simple().to_string()[..12];
-            (format!("rev-{short}"), 1, String::new())
+            (format!("rev-{short}"), 1)
         }
     };
 
-    let explicit_design_doc_md =
-        read_and_scan_optional_file_async(args.design_doc.clone(), "--design-doc").await?;
-    let effective_design_doc_md =
-        resolve_revision_design_doc(&explicit_design_doc_md, &inherited_design_doc_md);
     let summary_md = if let Some(path) = args.summary_file.clone() {
-        read_and_scan_optional_file_async(Some(path), "--summary-file").await?
+        read_optional_file_async(Some(path), "--summary-file").await?
     } else {
-        scan_inline_text(args.summary.as_deref(), "--summary")?
+        args.summary
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_string()
     };
-    let step_summary_md = scan_inline_text(args.step_summary.as_deref(), "--step-summary")?;
 
-    let mut snap = collect_review_snapshot(&ReviewOptions {
+    let snap = collect_review_snapshot(&ReviewOptions {
         work_dir: None,
         project: args.project,
         base: args.base,
@@ -92,7 +100,6 @@ pub(super) async fn run_push(
     .await?;
 
     let gate = evaluate_diff_gate(&snap.snapshot_input.meta.changed_files);
-    snap.snapshot_input.design_doc_md = effective_design_doc_md;
 
     let attempt = &Uuid::new_v4().simple().to_string()[..12];
     let snapshot_key = ArtifactKey::revision_snapshot_attempt(&review_id, revision, attempt)?;
@@ -104,12 +111,6 @@ pub(super) async fn run_push(
         .await
         .with_context(|| format!("upload snapshot {snapshot_key}"))?;
 
-    let source_agent = if args.agent.trim().is_empty() {
-        "cli".to_string()
-    } else {
-        args.agent.trim().to_string()
-    };
-
     let mut state = match existing_id {
         Some(id) => {
             let input = PushRevisionInput {
@@ -118,7 +119,6 @@ pub(super) async fn run_push(
                 base_sha: snap.base_sha,
                 head_sha: snap.head_sha,
                 snapshot_origin: snap.snapshot_origin,
-                design_doc_md: explicit_design_doc_md,
                 summary_md,
                 step_summary_md,
                 snapshot_key: snapshot_key.to_string(),
@@ -128,8 +128,6 @@ pub(super) async fn run_push(
                 file_count: snap.file_count,
                 models: model_override,
                 fixed_finding_ids,
-                skip_audit: args.skip_audit,
-                source_agent,
             };
             match temporal.push_revision(&id, &input).await {
                 Ok(state) => state,
@@ -153,7 +151,6 @@ pub(super) async fn run_push(
                 base_sha: snap.base_sha.clone(),
                 head_sha: snap.head_sha.clone(),
                 snapshot_origin: snap.snapshot_origin,
-                design_doc_md: explicit_design_doc_md,
                 summary_md,
                 snapshot_key: snapshot_key.to_string(),
                 gate,
@@ -161,8 +158,6 @@ pub(super) async fn run_push(
                 deleted_lines: snap.deleted_lines,
                 file_count: snap.file_count,
                 models: model_override.unwrap_or_default(),
-                skip_audit: args.skip_audit,
-                source_agent,
             };
             let initial_memo = ReviewSummary {
                 review: Review {
@@ -177,12 +172,10 @@ pub(super) async fn run_push(
                     current_revision: 1,
                     created_at: now,
                     updated_at: now,
-                    ..Default::default()
                 },
                 file_count: snap.file_count,
                 added_lines: snap.added_lines,
                 deleted_lines: snap.deleted_lines,
-                latest_revision_status: RevisionStatus::Ready,
                 audit_summary: None,
             };
             if let Err(err) = temporal
@@ -201,7 +194,7 @@ pub(super) async fn run_push(
         }
     };
 
-    if !args.no_wait && !args.skip_audit {
+    if !args.no_wait {
         if let Some(waited) = poll_until(&review_id, temporal, timeout, |s| {
             s.phase != ReviewPhase::Reviewing
         })
@@ -241,60 +234,26 @@ pub(super) fn resolve_model_config(override_model: Option<&str>) -> ReviewModelC
         planner_model: model.to_string(),
         reviewer_model: model.to_string(),
         synthesizer_model: model.to_string(),
-        reasoning_effort: DEFAULT_REASONING_EFFORT.to_string(),
     }
 }
 
-pub(super) fn resolve_revision_design_doc(explicit: &str, inherited: &str) -> String {
-    if !explicit.is_empty() {
-        explicit.to_string()
-    } else {
-        inherited.to_string()
-    }
-}
-
-async fn read_and_scan_optional_file_async(
-    path: Option<String>,
-    flag_name: &'static str,
-) -> Result<String> {
+async fn read_optional_file_async(path: Option<String>, flag_name: &'static str) -> Result<String> {
     let Some(raw_path) = path.map(|v| v.trim().to_string()).filter(|v| !v.is_empty()) else {
         return Ok(String::new());
     };
-    tokio::task::spawn_blocking(move || read_and_scan_file(&raw_path, flag_name))
+    tokio::task::spawn_blocking(move || read_markdown_file(&raw_path, flag_name))
         .await
         .context("join markdown flag reader")?
 }
 
-pub(super) fn read_and_scan_file(raw_path: &str, flag_name: &str) -> Result<String> {
+pub(super) fn read_markdown_file(raw_path: &str, flag_name: &str) -> Result<String> {
     let file = fs::File::open(raw_path).with_context(|| format!("open {flag_name} {raw_path}"))?;
     let content = read_bounded_utf8(
         file,
         MAX_MARKDOWN_FLAG_BYTES,
         &format!("{flag_name} {raw_path}"),
     )?;
-    let trimmed = content.trim().to_string();
-    if let Some(hit) = scan_secrets(&trimmed) {
-        bail!(
-            "secret detected in {flag_name} {raw_path} (line {}: {})",
-            hit.line,
-            hit.rule
-        );
-    }
-    Ok(trimmed)
-}
-
-pub(super) fn scan_inline_text(raw: Option<&str>, flag_name: &str) -> Result<String> {
-    let Some(text) = raw.map(str::trim).filter(|v| !v.is_empty()) else {
-        return Ok(String::new());
-    };
-    if let Some(hit) = scan_secrets(text) {
-        bail!(
-            "secret detected in {flag_name} (line {}: {})",
-            hit.line,
-            hit.rule
-        );
-    }
-    Ok(text.to_string())
+    Ok(content.trim().to_string())
 }
 
 pub(super) fn parse_id_list(values: &[String]) -> Result<Vec<i64>> {

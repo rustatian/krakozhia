@@ -24,7 +24,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::WorkerConfig;
 use crate::progress::TemporalActivityRuntime;
-use crate::workspace::SkillsBundleCache;
+use crate::skills_cache::SkillsBundleCache;
 
 pub mod planner;
 pub mod specialist;
@@ -205,8 +205,9 @@ pub async fn run_workers(
     cfg.work_root = work_root.clone();
 
     let prune_root = work_root.clone();
-    let _ = tokio::task::spawn_blocking(move || crate::workspace::prune_leftover_jobs(&prune_root))
-        .await;
+    let _ =
+        tokio::task::spawn_blocking(move || crate::job_workspace::prune_leftover_jobs(&prune_root))
+            .await;
 
     let resolved_bin =
         resolve_executable(&cfg.cli_bin).map_err(|source| WorkerRunError::ExecutableNotFound {

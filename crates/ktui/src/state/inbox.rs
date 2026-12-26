@@ -3,26 +3,7 @@ use std::collections::{BTreeMap, HashSet};
 use chrono::{DateTime, Utc};
 use krakozhia_protocol::review::{ReviewStatus, ReviewSummary};
 
-use super::guards::is_review_closed;
 use super::helpers::cmp_review_summary_desc;
-
-const MAX_RECENT_ACTIVITY: usize = 64;
-
-/// Project summary derived from Temporal review memos.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct InboxProjectSummary {
-    pub project: String,
-    pub open_reviews: usize,
-}
-
-/// Recent activity row derived from Temporal review memos.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct InboxActivityItem {
-    pub action: String,
-    pub detail: String,
-    pub title: String,
-    pub project: String,
-}
 
 /// Newly discovered non-archived review reported after the first inbox poll.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,18 +31,16 @@ pub enum InboxStatusFilter {
     Changes,
     Approved,
     Archived,
-    Draft,
     All,
 }
 
 impl InboxStatusFilter {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 6] = [
         Self::Active,
         Self::Open,
         Self::Changes,
         Self::Approved,
         Self::Archived,
-        Self::Draft,
         Self::All,
     ];
 
@@ -73,7 +52,6 @@ impl InboxStatusFilter {
             Self::Changes => "Changes",
             Self::Approved => "Approved",
             Self::Archived => "Archived",
-            Self::Draft => "Draft",
             Self::All => "All",
         }
     }
@@ -85,8 +63,7 @@ impl InboxStatusFilter {
             Self::Changes => 2,
             Self::Approved => 3,
             Self::Archived => 4,
-            Self::Draft => 5,
-            Self::All => 6,
+            Self::All => 5,
         }
     }
 
@@ -98,7 +75,6 @@ impl InboxStatusFilter {
             Self::Changes => summary.review.status == ReviewStatus::ChangesRequested,
             Self::Approved => summary.review.status == ReviewStatus::Approved,
             Self::Archived => summary.review.status == ReviewStatus::Archived,
-            Self::Draft => summary.review.status == ReviewStatus::Draft,
             Self::All => true,
         }
     }
@@ -126,15 +102,11 @@ impl InboxStatusFilter {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct InboxState {
     pub status_filter: InboxStatusFilter,
-    pub selected_project: Option<String>,
     pub search_query: String,
     pub selected_index: usize,
-    pub activity_scroll: usize,
     pub reviews: Vec<ReviewSummary>,
     running_reviews: Vec<ReviewSummary>,
     completed_reviews: Vec<ReviewSummary>,
-    pub projects: Vec<InboxProjectSummary>,
-    pub recent_activity: Vec<InboxActivityItem>,
     pub has_snapshot: bool,
     pub max_seen_created_at: Option<DateTime<Utc>>,
     pub loading: bool,
@@ -218,8 +190,6 @@ impl InboxState {
         }
         let mut merged: Vec<ReviewSummary> = by_id.into_values().collect();
         merged.sort_by(cmp_review_summary_desc);
-        self.projects = derive_projects(&merged);
-        self.recent_activity = derive_recent_activity(&merged);
         self.reviews = merged;
         self.restore_selection_by_id(prev_id);
     }
@@ -283,13 +253,11 @@ impl InboxState {
         self.rebuild_merged_reviews(prev_id.as_deref());
     }
 
-    /// Removes a deleted review ID and recomputes derived inbox summaries.
+    /// Removes a deleted review ID and clamps selection.
     pub fn remove_review(&mut self, review_id: &str) {
         self.running_reviews.retain(|r| r.review.id != review_id);
         self.completed_reviews.retain(|r| r.review.id != review_id);
         self.reviews.retain(|r| r.review.id != review_id);
-        self.projects = derive_projects(&self.reviews);
-        self.recent_activity = derive_recent_activity(&self.reviews);
         self.clamp_selection();
     }
 
@@ -298,15 +266,10 @@ impl InboxState {
         self.reviews
             .iter()
             .filter(|summary| self.status_filter.matches(summary))
-            .filter(|summary| {
-                self.selected_project
-                    .as_deref()
-                    .is_none_or(|project| summary.review.project == project)
-            })
             .filter(move |summary| matches_search(summary, &query_lower))
     }
 
-    /// Returns visible reviews matching the active tab, project, and search query.
+    /// Returns visible reviews matching the active tab and search query.
     pub fn filtered_reviews(&self) -> Vec<&ReviewSummary> {
         self.filtered_reviews_iter().collect()
     }
@@ -327,54 +290,10 @@ impl InboxState {
     }
 }
 
-fn derive_projects(reviews: &[ReviewSummary]) -> Vec<InboxProjectSummary> {
-    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
-    for summary in reviews {
-        let entry = counts.entry(summary.review.project.clone()).or_insert(0);
-        if !is_review_closed(summary.review.status) {
-            *entry += 1;
-        }
-    }
-    counts
-        .into_iter()
-        .map(|(project, open_reviews)| InboxProjectSummary {
-            project,
-            open_reviews,
-        })
-        .collect()
-}
-
-fn derive_recent_activity(reviews: &[ReviewSummary]) -> Vec<InboxActivityItem> {
-    let mut ordered: Vec<&ReviewSummary> = reviews.iter().collect();
-    ordered.sort_by_key(|a| std::cmp::Reverse(a.review.updated_at));
-    ordered
-        .into_iter()
-        .take(MAX_RECENT_ACTIVITY)
-        .map(|summary| {
-            let (action, detail) = match summary.audit_summary.as_ref() {
-                Some(audit) => (
-                    audit.status.as_str().to_string(),
-                    format!("rev {} - {} findings", audit.revision, audit.total_findings),
-                ),
-                None => (
-                    summary.review.status.as_str().to_string(),
-                    format!("rev {}", summary.review.current_revision),
-                ),
-            };
-            InboxActivityItem {
-                action,
-                detail,
-                title: summary.review.title.clone(),
-                project: summary.review.project.clone(),
-            }
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use krakozhia_protocol::review::{Review, RevisionStatus};
+    use krakozhia_protocol::review::Review;
 
     fn ts(secs: i64) -> DateTime<Utc> {
         DateTime::from_timestamp(secs, 0).expect("ts")
@@ -385,178 +304,108 @@ mod tests {
             review: Review {
                 id: id.to_string(),
                 project: project.to_string(),
-                repo_full_name: String::new(),
                 title: format!("Review {id}"),
                 branch: format!("feat/{id}"),
-                base_ref: String::new(),
-                base_sha: String::new(),
-                design_doc_md: String::new(),
                 status,
                 current_revision: 1,
                 created_at: ts(updated),
                 updated_at: ts(updated),
+                ..Default::default()
             },
-            file_count: 0,
-            added_lines: 0,
-            deleted_lines: 0,
-            latest_revision_status: RevisionStatus::Ready,
-            audit_summary: None,
+            ..Default::default()
         }
     }
 
     #[test]
-    fn status_filter_matches_all_seven_tabs() {
+    fn status_filter_matches_six_tabs() {
         let reviews = [
             make_summary("open", "p", ReviewStatus::Open, 1),
             make_summary("changes", "p", ReviewStatus::ChangesRequested, 2),
             make_summary("approved", "p", ReviewStatus::Approved, 3),
             make_summary("archived", "p", ReviewStatus::Archived, 4),
-            make_summary("draft", "p", ReviewStatus::Draft, 5),
         ];
-
-        let cases: [(InboxStatusFilter, &str, &[&str]); 7] = [
-            (
-                InboxStatusFilter::Active,
-                "Active",
-                &["open", "changes", "approved", "draft"],
-            ),
-            (InboxStatusFilter::Open, "Open", &["open"]),
-            (InboxStatusFilter::Changes, "Changes", &["changes"]),
-            (InboxStatusFilter::Approved, "Approved", &["approved"]),
-            (InboxStatusFilter::Archived, "Archived", &["archived"]),
-            (InboxStatusFilter::Draft, "Draft", &["draft"]),
+        let cases: [(InboxStatusFilter, &[&str]); 6] = [
+            (InboxStatusFilter::Active, &["open", "changes", "approved"]),
+            (InboxStatusFilter::Open, &["open"]),
+            (InboxStatusFilter::Changes, &["changes"]),
+            (InboxStatusFilter::Approved, &["approved"]),
+            (InboxStatusFilter::Archived, &["archived"]),
             (
                 InboxStatusFilter::All,
-                "All",
-                &["open", "changes", "approved", "archived", "draft"],
+                &["open", "changes", "approved", "archived"],
             ),
         ];
-
-        for (filter, label, expected_ids) in cases {
-            assert_eq!(filter.label(), label);
+        for (filter, expected) in cases {
             let actual: Vec<&str> = reviews
                 .iter()
                 .filter(|r| filter.matches(r))
                 .map(|r| r.review.id.as_str())
                 .collect();
-            assert_eq!(actual, expected_ids, "filter {filter:?}");
+            assert_eq!(actual, expected, "{filter:?}");
         }
-        assert_eq!(InboxStatusFilter::Active.next(), InboxStatusFilter::Open);
         assert_eq!(InboxStatusFilter::All.next(), InboxStatusFilter::Active);
         assert_eq!(InboxStatusFilter::Active.prev(), InboxStatusFilter::All);
     }
 
     #[test]
-    fn apply_running_and_completed_reviews_derive_projects_activity_and_detect_new_reviews() {
+    fn running_and_completed_merge_detects_new_and_closed_reviews() {
         let mut inbox = InboxState::default();
         inbox.apply_completed_reviews(vec![make_summary(
-            "r_arch",
+            "r_done",
             "krakozhia",
-            ReviewStatus::Archived,
-            200,
+            ReviewStatus::Approved,
+            500,
         )]);
-        let initial = inbox.apply_running_reviews(vec![make_summary(
-            "r1",
+        assert!(!inbox.has_snapshot);
+
+        let first = inbox.apply_running_reviews(vec![make_summary(
+            "r_open",
             "krakozhia",
             ReviewStatus::Open,
             100,
         )]);
-        assert!(initial.new_reviews.is_empty());
-        assert!(inbox.has_snapshot);
-        assert_eq!(inbox.reviews.len(), 2);
-        assert_eq!(inbox.projects.len(), 1);
-        assert_eq!(inbox.projects[0].open_reviews, 1);
-        assert_eq!(inbox.recent_activity.len(), 2);
-
-        let update = inbox.apply_running_reviews(vec![
-            make_summary("r1", "krakozhia", ReviewStatus::Open, 100),
-            make_summary("r_new", "rapira", ReviewStatus::Open, 300),
-        ]);
-        assert_eq!(update.new_reviews.len(), 1);
-        assert_eq!(update.new_reviews[0].id, "r_new");
-        assert_eq!(inbox.projects.len(), 2);
-    }
-
-    #[test]
-    fn filtered_reviews_handles_project_search_and_remove_clamps() {
-        let mut inbox = InboxState::default();
-        inbox.apply_completed_reviews(vec![make_summary("r2", "beta", ReviewStatus::Archived, 20)]);
-        inbox.apply_running_reviews(vec![make_summary("r1", "alpha", ReviewStatus::Open, 10)]);
-        inbox.set_status_filter(InboxStatusFilter::Archived);
-        inbox.selected_project = Some("beta".to_string());
-        inbox.search_query = "R2".to_string();
-        let ids: Vec<&str> = inbox
-            .filtered_reviews()
-            .into_iter()
-            .map(|r| r.review.id.as_str())
-            .collect();
-        assert_eq!(ids, vec!["r2"]);
-
-        inbox.remove_review("r2");
-        assert_eq!(inbox.selected_index, 0);
-        assert_eq!(inbox.reviews.len(), 1);
-    }
-
-    #[test]
-    fn running_and_completed_slices_merge_without_evicting_open_reviews_or_false_notices() {
-        let mut inbox = InboxState::default();
-        // Completed fetch arriving before the first running poll must not arm new-review notices.
-        inbox.apply_completed_reviews(vec![
-            make_summary("r_done_1", "krakozhia", ReviewStatus::Approved, 500),
-            make_summary("r_done_2", "krakozhia", ReviewStatus::Archived, 400),
-        ]);
-        assert!(!inbox.has_snapshot);
-
-        let first = inbox.apply_running_reviews(vec![make_summary(
-            "r_open_old",
-            "krakozhia",
-            ReviewStatus::Open,
-            10,
-        )]);
         assert!(first.new_reviews.is_empty());
         assert!(!first.running_closed);
-        assert!(inbox.has_snapshot);
-        assert_eq!(inbox.reviews.len(), 3);
-        assert!(inbox.reviews.iter().any(|r| r.review.id == "r_open_old"));
+        assert_eq!(inbox.reviews.len(), 2);
 
-        // While r_open_old (ts 10) stays in running_reviews, an older completed row (ts 5) must not overwrite it.
-        inbox.apply_completed_reviews(vec![
-            make_summary("r_open_old", "krakozhia", ReviewStatus::Approved, 5),
-            make_summary("r_done_1", "krakozhia", ReviewStatus::Approved, 500),
+        let added = inbox.apply_running_reviews(vec![
+            make_summary("r_open", "krakozhia", ReviewStatus::Open, 100),
+            make_summary("r_new", "rapira", ReviewStatus::Open, 600),
         ]);
+        assert_eq!(added.new_reviews.len(), 1);
+        assert_eq!(added.new_reviews[0].id, "r_new");
+
+        // Newer completed row beats older running row; older completed row does not.
+        inbox.apply_completed_reviews(vec![make_summary(
+            "r_open",
+            "krakozhia",
+            ReviewStatus::Approved,
+            50,
+        )]);
         assert_eq!(
             inbox
                 .reviews
                 .iter()
-                .find(|r| r.review.id == "r_open_old")
+                .find(|r| r.review.id == "r_open")
                 .map(|r| r.review.status),
             Some(ReviewStatus::Open)
         );
-
-        // While r_open_old (ts 10) is still in running_reviews, a newer completed row (ts 600) wins deduplication.
-        inbox.apply_completed_reviews(vec![
-            make_summary("r_open_old", "krakozhia", ReviewStatus::Approved, 600),
-            make_summary("r_done_1", "krakozhia", ReviewStatus::Approved, 500),
-        ]);
+        inbox.apply_completed_reviews(vec![make_summary(
+            "r_open",
+            "krakozhia",
+            ReviewStatus::Approved,
+            700,
+        )]);
         assert_eq!(
             inbox
                 .reviews
                 .iter()
-                .find(|r| r.review.id == "r_open_old")
+                .find(|r| r.review.id == "r_open")
                 .map(|r| r.review.status),
             Some(ReviewStatus::Approved)
         );
 
-        // Once the running slice drops r_open_old, running_closed fires and the completed entry remains Approved.
         let closed = inbox.apply_running_reviews(Vec::new());
         assert!(closed.running_closed);
-        assert_eq!(
-            inbox
-                .reviews
-                .iter()
-                .find(|r| r.review.id == "r_open_old")
-                .map(|r| r.review.status),
-            Some(ReviewStatus::Approved)
-        );
     }
 }

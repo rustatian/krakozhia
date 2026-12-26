@@ -10,12 +10,13 @@ use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use krakozhia_artifacts::{
-    MAX_SNAPSHOT_ENTRIES, MAX_SNAPSHOT_FILE_BYTES, MAX_SNAPSHOT_METADATA_BYTES,
-    MAX_SNAPSHOT_TOTAL_BYTES, SnapshotFileEntry, validate_relative_path,
+    MAX_SNAPSHOT_FILE_BYTES, MAX_SNAPSHOT_METADATA_BYTES, SnapshotFileEntry, validate_relative_path,
 };
 use krakozhia_protocol::skill::is_review_lockfile;
 
-use super::files::{RepoFilesCollection, UntrackedFileMeta, count_lines, is_binary_review_data};
+use super::files::{
+    BatchBudget, RepoFilesCollection, UntrackedFileMeta, count_lines, is_binary_review_data,
+};
 use super::parse::parse_git_null_list;
 use super::refs::run_git_bytes;
 
@@ -29,6 +30,7 @@ enum WorkingTreeFileRead {
 pub(super) async fn collect_working_tree_repo_files(
     repo_root: &Path,
     untracked: &[String],
+    budget: BatchBudget,
 ) -> Result<RepoFilesCollection> {
     let raw_tracked = run_git_bytes(repo_root, &["ls-files", "-z"])
         .await
@@ -46,7 +48,7 @@ pub(super) async fn collect_working_tree_repo_files(
 
     let root = repo_root.to_path_buf();
     tokio::task::spawn_blocking(move || {
-        let mut repo_files = Vec::with_capacity(all_paths.len().min(MAX_SNAPSHOT_ENTRIES));
+        let mut repo_files = Vec::with_capacity(all_paths.len().min(budget.max_entries));
         let mut verified_dirs: HashSet<PathBuf> = HashSet::new();
         let mut total_bytes = 0usize;
         let mut untracked_raw_bytes = 0usize;
@@ -76,15 +78,17 @@ pub(super) async fn collect_working_tree_repo_files(
                     continue;
                 }
                 WorkingTreeFileRead::Content(content) => {
-                    if repo_files.len() >= MAX_SNAPSHOT_ENTRIES {
+                    if repo_files.len() >= budget.max_entries {
                         bail!(
-                            "repository exceeds maximum of {MAX_SNAPSHOT_ENTRIES} snapshot entries"
+                            "repository exceeds maximum of {} remaining snapshot entries",
+                            budget.max_entries
                         );
                     }
                     total_bytes = total_bytes.saturating_add(content.len());
-                    if total_bytes > MAX_SNAPSHOT_TOTAL_BYTES {
+                    if total_bytes > budget.max_total_bytes {
                         bail!(
-                            "repository snapshot exceeds {MAX_SNAPSHOT_TOTAL_BYTES} bytes total limit"
+                            "repository snapshot exceeds {} remaining bytes total limit",
+                            budget.max_total_bytes
                         );
                     }
                     let idx = repo_files.len();

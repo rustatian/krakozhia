@@ -1,12 +1,11 @@
 //! Shared Temporal workflow, queue, activity, query, and update contracts.
 
-use std::collections::BTreeMap;
-
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::audit::{
-    ReviewAuditMode, ReviewModelConfig, ReviewStep, SpecialistLens, TriageDecisionInput,
+    PlannedSpecialist, ReviewAuditMode, ReviewAuditRun, ReviewModelConfig, ReviewStep,
+    SkippedSpecialist, SynthesizerOutput, TriageDecisionInput,
 };
 use crate::finding::{
     ReviewFinding, ReviewFindingCategory, ReviewFindingLikelihood, ReviewFindingReference,
@@ -15,7 +14,7 @@ use crate::finding::{
 use crate::is_zero_i32;
 use crate::review::{ReviewDetail, ReviewStatus, SnapshotOrigin};
 
-/// Temporal entity workflow type name registered by `krakozhia-server`.
+/// Temporal entity workflow type name registered by `krakozhia-workflow`.
 pub const WORKFLOW_REVIEW: &str = "ReviewWorkflow";
 /// Temporal child workflow type name executing one deterministic audit pass.
 pub const WORKFLOW_AUDIT_PASS: &str = "AuditPassWorkflow";
@@ -37,7 +36,7 @@ pub const UPDATE_STATUS: &str = "update_status";
 /// Temporal update cancelling the active audit execution.
 pub const UPDATE_CANCEL_AUDIT: &str = "cancel_audit";
 
-/// Temporal workflow task queue watched by the always-on server pod.
+/// Temporal workflow task queue watched by the always-on workflow pod.
 pub const WORKFLOW_QUEUE: &str = "krakozhia-review-workflow";
 /// Temporal activity task queue watched by reviewer worker pods and KEDA.
 pub const REVIEW_WORKER_QUEUE: &str = "krakozhia-review-worker";
@@ -64,6 +63,10 @@ pub const MAX_GATE_TOUCHED_PATHS: usize = 80;
 
 /// Retryable error type for rate-limited reviewer calls.
 pub const ERR_TYPE_RATE_LIMITED: &str = "RateLimited";
+/// Non-retryable error type for expired or missing reviewer credentials.
+pub const ERR_TYPE_AUTH_EXPIRED: &str = "AuthExpired";
+/// Non-retryable error type for invalid activity input or corrupted workspace state.
+pub const ERR_TYPE_INVALID_INPUT: &str = "InvalidInput";
 
 /// Default Temporal Frontend gRPC endpoint on the `wodka` LAN.
 pub const DEFAULT_TEMPORAL_ADDRESS: &str = "https://temporal-grpc.lab.rustatian.me";
@@ -229,7 +232,7 @@ pub struct ReviewActivityContext {
     /// Deterministic Stage 0 diff gate metadata.
     #[serde(default)]
     pub gate: AuditManifestGate,
-    /// Model and reasoning-effort configuration for this audit pass.
+    /// Model configuration for this audit pass.
     #[serde(default)]
     pub models: ReviewModelConfig,
 }
@@ -276,28 +279,6 @@ pub struct VerifiedFinding {
     pub references: Vec<ReviewFindingReference>,
 }
 
-/// Specialist step selected by `plan_review`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PlannedSpecialist {
-    /// Fixed specialist lens enum value.
-    pub lens: SpecialistLens,
-    /// Concrete risk focus bullets.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub focus_bullets: Vec<String>,
-    /// Assigned review skill names.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub assigned_skills: Vec<String>,
-}
-
-/// Specialist step skipped by `plan_review`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SkippedSpecialist {
-    /// Fixed specialist lens enum value.
-    pub lens: SpecialistLens,
-    /// Concise skip rationale.
-    pub reason: String,
-}
-
 /// Input payload for `plan_review`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanReviewInput {
@@ -310,9 +291,6 @@ pub struct PlanReviewInput {
 pub struct GeneralReviewInput {
     /// Inline review and snapshot context.
     pub ctx: ReviewActivityContext,
-    /// Optional prior CLI session ID to resume.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub prior_session_id: String,
 }
 
 /// Input payload for each typed specialist activity.
@@ -326,9 +304,6 @@ pub struct SpecialistReviewInput {
     /// Assigned review skill names.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub assigned_skills: Vec<String>,
-    /// Optional prior CLI session ID to resume.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub prior_session_id: String,
 }
 
 /// Input payload for `synthesize_findings`.
@@ -359,9 +334,6 @@ pub struct PlanOutcome {
     /// Omitted specialist lenses with reasons.
     #[serde(default)]
     pub skipped: Vec<SkippedSpecialist>,
-    /// CLI session ID captured during planning.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub session_id: String,
     /// Activity start timestamp.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at: Option<DateTime<Utc>>,
@@ -378,15 +350,9 @@ pub enum StepOutcome {
     Succeeded {
         /// Executed step.
         step: ReviewStep,
-        /// Optional step summary Markdown.
-        #[serde(default, skip_serializing_if = "String::is_empty")]
-        summary_md: String,
         /// Anchor-verified findings emitted by this step.
         #[serde(default)]
         findings: Vec<VerifiedFinding>,
-        /// Latest CLI session ID for resume.
-        #[serde(default, skip_serializing_if = "String::is_empty")]
-        session_id: String,
         /// Activity start timestamp.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         started_at: Option<DateTime<Utc>>,
@@ -394,15 +360,12 @@ pub enum StepOutcome {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         finished_at: Option<DateTime<Utc>>,
     },
-    /// Step hit a terminal error while preserving session ID.
+    /// Step hit a terminal error.
     Failed {
         /// Executed step.
         step: ReviewStep,
-        /// Redacted error summary.
+        /// Error summary.
         error: String,
-        /// Latest CLI session ID, if started.
-        #[serde(default, skip_serializing_if = "String::is_empty")]
-        session_id: String,
         /// Activity start timestamp.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         started_at: Option<DateTime<Utc>>,
@@ -410,84 +373,6 @@ pub enum StepOutcome {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         finished_at: Option<DateTime<Utc>>,
     },
-}
-
-/// Compact reviewer step outcome carried in progress signals and `AuditPassWorkflowOutput`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "outcome", rename_all = "snake_case")]
-pub enum StepRunSummary {
-    /// Step succeeded; full findings are returned once via `AuditPassWorkflowOutput.findings`.
-    Succeeded {
-        /// Executed step.
-        step: ReviewStep,
-        /// Optional step summary Markdown.
-        #[serde(default, skip_serializing_if = "String::is_empty")]
-        summary_md: String,
-        /// Count of anchor-verified findings emitted by this step.
-        #[serde(default)]
-        raw_finding_count: usize,
-        /// Latest CLI session ID for resume.
-        #[serde(default, skip_serializing_if = "String::is_empty")]
-        session_id: String,
-        /// Activity start timestamp.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        started_at: Option<DateTime<Utc>>,
-        /// Activity finish timestamp.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        finished_at: Option<DateTime<Utc>>,
-    },
-    /// Step hit a terminal error while preserving session ID.
-    Failed {
-        /// Executed step.
-        step: ReviewStep,
-        /// Redacted error summary.
-        error: String,
-        /// Latest CLI session ID, if started.
-        #[serde(default, skip_serializing_if = "String::is_empty")]
-        session_id: String,
-        /// Activity start timestamp.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        started_at: Option<DateTime<Utc>>,
-        /// Activity finish timestamp.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        finished_at: Option<DateTime<Utc>>,
-    },
-}
-
-impl StepOutcome {
-    /// Converts this full activity outcome into a lightweight summary without finding payloads.
-    pub fn to_summary(&self) -> StepRunSummary {
-        match self {
-            Self::Succeeded {
-                step,
-                summary_md,
-                findings,
-                session_id,
-                started_at,
-                finished_at,
-            } => StepRunSummary::Succeeded {
-                step: *step,
-                summary_md: summary_md.clone(),
-                raw_finding_count: findings.len(),
-                session_id: session_id.clone(),
-                started_at: *started_at,
-                finished_at: *finished_at,
-            },
-            Self::Failed {
-                step,
-                error,
-                session_id,
-                started_at,
-                finished_at,
-            } => StepRunSummary::Failed {
-                step: *step,
-                error: error.clone(),
-                session_id: session_id.clone(),
-                started_at: *started_at,
-                finished_at: *finished_at,
-            },
-        }
-    }
 }
 
 /// Outcome returned inline by `synthesize_findings`.
@@ -497,10 +382,7 @@ pub enum SynthesisOutcome {
     /// Synthesizer succeeded and returned sanitized `SynthesizerOutput`.
     Succeeded {
         /// Sanitized synthesis result.
-        output: crate::audit::SynthesizerOutput,
-        /// Latest CLI session ID.
-        #[serde(default, skip_serializing_if = "String::is_empty")]
-        session_id: String,
+        output: SynthesizerOutput,
         /// Activity start timestamp.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         started_at: Option<DateTime<Utc>>,
@@ -510,11 +392,8 @@ pub enum SynthesisOutcome {
     },
     /// Synthesizer failed terminally.
     Failed {
-        /// Redacted error summary.
+        /// Error summary.
         error: String,
-        /// Latest CLI session ID, if started.
-        #[serde(default, skip_serializing_if = "String::is_empty")]
-        session_id: String,
         /// Activity start timestamp.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         started_at: Option<DateTime<Utc>>,
@@ -522,7 +401,7 @@ pub enum SynthesisOutcome {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         finished_at: Option<DateTime<Utc>>,
     },
-    /// Synthesizer was skipped (for example when zero findings exist).
+    /// Synthesizer was skipped (when no raw findings exist).
     Skipped {
         /// Short skip reason.
         reason: String,
@@ -536,26 +415,29 @@ pub struct AuditPassWorkflowInput {
     pub ctx: ReviewActivityContext,
     /// First finding ID to assign when assembling raw findings for synthesis.
     pub next_finding_id: i64,
-    /// Prior CLI session IDs keyed by node key for delta resume.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub prior_sessions: BTreeMap<String, String>,
 }
 
 /// Final output returned by child workflow `AuditPassWorkflow` to `ReviewWorkflow`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuditPassWorkflowOutput {
-    /// Optional Stage 1 planner outcome reconciled on completion.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub plan: Option<PlanOutcome>,
-    /// Compact completed or failed reviewer step summaries.
+    /// Final per-node execution state for this pass.
     #[serde(default)]
-    pub steps: Vec<StepRunSummary>,
-    /// Assembled findings with deterministic IDs assigned in the child workflow.
+    pub runs: Vec<ReviewAuditRun>,
+    /// Assembled findings with synthesis applied and deterministic IDs assigned.
     #[serde(default)]
     pub findings: Vec<ReviewFinding>,
-    /// Optional Stage 2 synthesis outcome.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub synthesis: Option<SynthesisOutcome>,
+    /// Optional synthesis summary Markdown.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub summary_md: String,
+    /// Optional error summary when the pass failed or partially failed.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub error_message: String,
+    /// True when at least one reviewer step succeeded.
+    #[serde(default)]
+    pub any_succeeded: bool,
+    /// True when the planner or any reviewer step failed.
+    #[serde(default)]
+    pub any_failed: bool,
     /// Next available finding ID after this pass.
     pub next_finding_id: i64,
     /// True when any step or synthesis was cancelled.
@@ -565,46 +447,14 @@ pub struct AuditPassWorkflowOutput {
 
 /// Live step progress signal sent from `AuditPassWorkflow` to parent `ReviewWorkflow`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "event", rename_all = "snake_case")]
-pub enum AuditProgressEvent {
-    /// A step started executing on a worker queue.
-    StepRunning {
-        /// Owning audit identifier.
-        audit_id: String,
-        /// Step that started.
-        step: ReviewStep,
-        /// Human-readable stage description.
-        stage: String,
-        /// Workflow timestamp.
-        at: DateTime<Utc>,
-    },
-    /// Stage 1 planner finished with selected and skipped lenses.
-    PlanRecorded {
-        /// Owning audit identifier.
-        audit_id: String,
-        /// Planner outcome.
-        plan: PlanOutcome,
-        /// Workflow timestamp.
-        at: DateTime<Utc>,
-    },
-    /// A general or specialist step finished or failed.
-    StepRecorded {
-        /// Owning audit identifier.
-        audit_id: String,
-        /// Compact step outcome without duplicate finding payloads.
-        outcome: StepRunSummary,
-        /// Workflow timestamp.
-        at: DateTime<Utc>,
-    },
-    /// Stage 2 synthesizer finished, failed, or was skipped.
-    SynthRecorded {
-        /// Owning audit identifier.
-        audit_id: String,
-        /// Synthesis outcome.
-        outcome: SynthesisOutcome,
-        /// Workflow timestamp.
-        at: DateTime<Utc>,
-    },
+pub struct AuditProgress {
+    /// Owning audit identifier.
+    pub audit_id: String,
+    /// Current per-node execution state for this pass.
+    pub runs: Vec<ReviewAuditRun>,
+    /// True when `ReviewWorkflow` should refresh the Visibility summary memo.
+    #[serde(default)]
+    pub update_memo: bool,
 }
 
 /// Start input for `ReviewWorkflow` (Revision 1).
@@ -634,9 +484,6 @@ pub struct ReviewWorkflowInput {
     /// Snapshot origin kind.
     #[serde(default)]
     pub snapshot_origin: SnapshotOrigin,
-    /// Optional inline Markdown design document.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub design_doc_md: String,
     /// Structured Markdown summary for Revision 1.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub summary_md: String,
@@ -654,15 +501,9 @@ pub struct ReviewWorkflowInput {
     /// Count of changed files in Revision 1.
     #[serde(default)]
     pub file_count: i32,
-    /// Model and reasoning-effort configuration for audits in this review.
+    /// Model configuration for audits in this review.
     #[serde(default)]
     pub models: ReviewModelConfig,
-    /// Skip starting the automatic audit.
-    #[serde(default)]
-    pub skip_audit: bool,
-    /// Optional source agent identifier.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub source_agent: String,
 }
 
 /// Update input for `push_revision` (Revision N+1).
@@ -683,9 +524,6 @@ pub struct PushRevisionInput {
     /// Snapshot origin kind.
     #[serde(default)]
     pub snapshot_origin: SnapshotOrigin,
-    /// Optional updated inline design document (empty preserves existing value).
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub design_doc_md: String,
     /// Structured Markdown summary of the full branch diff.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub summary_md: String,
@@ -712,12 +550,6 @@ pub struct PushRevisionInput {
     /// Finding IDs marked fixed by this revision.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fixed_finding_ids: Vec<i64>,
-    /// Skip starting the delta audit.
-    #[serde(default)]
-    pub skip_audit: bool,
-    /// Optional source agent identifier.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub source_agent: String,
 }
 
 /// Update input for `submit_triage`.
@@ -763,7 +595,7 @@ pub struct CancelAuditInput {
 }
 
 /// Query snapshot returned by `ReviewWorkflow::get_state` and updates.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewWorkflowState {
     /// Current review workbench detail without raw file bodies.
     pub detail: ReviewDetail,

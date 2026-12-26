@@ -1,4 +1,4 @@
-//! Multi-agent review audit graph, run state, synthesis, and triage DTOs.
+//! Multi-agent review audit state, specialist plans, synthesis, and triage DTOs.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -11,18 +11,12 @@ use crate::is_zero_i32;
 
 /// Default model identifier used across planner, reviewer, and synthesizer steps.
 pub const DEFAULT_REVIEW_MODEL: &str = "gemini-4-neon-high";
-/// Default reasoning effort level used across planner, reviewer, and synthesizer steps.
-pub const DEFAULT_REASONING_EFFORT: &str = "high";
 
 fn default_review_model() -> String {
     DEFAULT_REVIEW_MODEL.to_string()
 }
 
-fn default_reasoning_effort() -> String {
-    DEFAULT_REASONING_EFFORT.to_string()
-}
-
-/// Configurable model and reasoning-effort parameters for an audit pass.
+/// Configurable model parameters for an audit pass.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewModelConfig {
     /// Model used for Stage 1 specialist planning.
@@ -34,9 +28,6 @@ pub struct ReviewModelConfig {
     /// Model used for Stage 2 finding synthesis.
     #[serde(default = "default_review_model")]
     pub synthesizer_model: String,
-    /// Reasoning effort label recorded on audit runs.
-    #[serde(default = "default_reasoning_effort")]
-    pub reasoning_effort: String,
 }
 
 impl Default for ReviewModelConfig {
@@ -45,7 +36,6 @@ impl Default for ReviewModelConfig {
             planner_model: default_review_model(),
             reviewer_model: default_review_model(),
             synthesizer_model: default_review_model(),
-            reasoning_effort: default_reasoning_effort(),
         }
     }
 }
@@ -65,16 +55,6 @@ impl ReviewModelConfig {
         };
         if raw.is_empty() {
             DEFAULT_REVIEW_MODEL
-        } else {
-            raw
-        }
-    }
-
-    /// Returns the configured reasoning effort label, falling back to `DEFAULT_REASONING_EFFORT`.
-    pub fn effort(&self) -> &str {
-        let raw = self.reasoning_effort.trim();
-        if raw.is_empty() {
-            DEFAULT_REASONING_EFFORT
         } else {
             raw
         }
@@ -127,21 +107,6 @@ impl SpecialistLens {
             Self::InfraOps => ReviewStep::InfraOps,
         }
     }
-
-    /// Parses a specialist lens slug.
-    pub fn parse_key(raw: &str) -> Option<Self> {
-        let clean = raw.trim().to_ascii_lowercase();
-        match clean.as_str() {
-            "correctness-security" | "correctness_security" => Some(Self::CorrectnessSecurity),
-            "standards-simplification" | "standards_simplification" => {
-                Some(Self::StandardsSimplification)
-            }
-            "tests-verification" | "tests_verification" => Some(Self::TestsVerification),
-            "performance-systems" | "performance_systems" => Some(Self::PerformanceSystems),
-            "infra-ops" | "infra_ops" => Some(Self::InfraOps),
-            _ => None,
-        }
-    }
 }
 
 /// Deterministic execution step inside `AuditPassWorkflow`.
@@ -167,7 +132,7 @@ pub enum ReviewStep {
 }
 
 impl ReviewStep {
-    /// Returns the canonical graph node key used in DTOs, UI, and URLs.
+    /// Returns the canonical node key used in DTOs and UI.
     pub const fn node_key(self) -> &'static str {
         match self {
             Self::Planner => "planner",
@@ -181,7 +146,7 @@ impl ReviewStep {
         }
     }
 
-    /// Returns the graph node role for this step.
+    /// Returns the node role for this step.
     pub const fn node_kind(self) -> ReviewAuditNodeKind {
         match self {
             Self::Planner => ReviewAuditNodeKind::Planner,
@@ -193,11 +158,6 @@ impl ReviewStep {
             | Self::InfraOps => ReviewAuditNodeKind::Specialist,
             Self::Synthesizer => ReviewAuditNodeKind::Synthesizer,
         }
-    }
-
-    /// Returns the owning worker role slug for audit run metadata.
-    pub const fn reviewer(self) -> &'static str {
-        "reviewer"
     }
 
     /// Returns the human-readable display label for this step.
@@ -247,10 +207,8 @@ impl_str_enum!(ReviewAuditMode, "audit mode", {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReviewAuditStatus {
-    /// Audit created and waiting to run.
-    #[default]
-    Queued,
     /// Audit nodes are executing.
+    #[default]
     Reviewing,
     /// Pass 1 finished and awaits main-agent triage.
     AwaitingTriage,
@@ -267,7 +225,6 @@ pub enum ReviewAuditStatus {
 }
 
 impl_str_enum!(ReviewAuditStatus, "audit status", {
-    Queued => "queued",
     Reviewing => "reviewing",
     AwaitingTriage => "awaiting_triage",
     AwaitingHuman => "awaiting_human",
@@ -284,7 +241,7 @@ impl ReviewAuditStatus {
     }
 }
 
-/// Per-node execution status inside an audit graph.
+/// Per-node execution status inside an audit pass.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReviewAuditRunStatus {
@@ -312,7 +269,7 @@ impl_str_enum!(ReviewAuditRunStatus, "audit run status", {
     Skipped => "skipped",
 });
 
-/// Node role inside the Review Graph execution DAG.
+/// Node role inside an audit pass.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReviewAuditNodeKind {
@@ -362,23 +319,8 @@ pub struct ReviewAuditSummary {
     pub fixed_count: i32,
 }
 
-/// Directed edge inside a Review Graph execution DAG.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReviewAuditGraphEdge {
-    /// Source node key.
-    pub from_node: String,
-    /// Target node key.
-    pub to_node: String,
-    /// Optional edge label.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub label: String,
-    /// Optional edge style (`solid` or `dashed`).
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub style: String,
-}
-
 /// Top-level record for one multi-agent review audit.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewAudit {
     /// Audit identifier.
     pub id: String,
@@ -391,8 +333,6 @@ pub struct ReviewAudit {
     /// Base revision number for delta audits.
     #[serde(default, skip_serializing_if = "is_zero_i32")]
     pub base_revision: i32,
-    /// Temporal workflow identifier.
-    pub workflow_id: String,
     /// Audit lifecycle status.
     pub status: ReviewAuditStatus,
     /// Triage summary Markdown.
@@ -401,24 +341,19 @@ pub struct ReviewAudit {
     /// Terminal or partial error message.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub error_message: String,
-    /// Directed graph edges.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub graph_edges: Vec<ReviewAuditGraphEdge>,
     /// Creation timestamp.
     pub created_at: DateTime<Utc>,
     /// Last update timestamp.
     pub updated_at: DateTime<Utc>,
 }
 
-/// Single node execution record inside an audit graph.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Single node execution record inside an audit pass.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewAuditRun {
-    /// Database row identifier.
+    /// Stable node identifier within the audit pass.
     pub id: i64,
     /// Owning audit identifier.
     pub audit_id: String,
-    /// Reviewer role slug.
-    pub reviewer: String,
     /// Graph node key (for example `correctness-security`).
     pub node_key: String,
     /// Graph node role.
@@ -428,12 +363,6 @@ pub struct ReviewAuditRun {
     /// Model identifier assigned to this node.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub model: String,
-    /// Reasoning effort level assigned to this node.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub reasoning_effort: String,
-    /// Planner focus instructions Markdown.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub focus_md: String,
     /// Assigned review skill names.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub assigned_skills: Vec<String>,
@@ -445,15 +374,9 @@ pub struct ReviewAuditRun {
     pub skip_reason: String,
     /// Node execution status.
     pub status: ReviewAuditRunStatus,
-    /// Latest heartbeat progress text.
+    /// Latest stage progress text.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub stage_message: String,
-    /// CLI session identifier for resume.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub session_id: String,
-    /// Reviewer summary Markdown.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub summary_md: String,
     /// Error text when failed.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub error_message: String,
@@ -479,30 +402,20 @@ impl ReviewAuditRun {
         Self {
             id,
             audit_id: audit_id.to_string(),
-            reviewer: step.reviewer().to_string(),
             node_key: step.node_key().to_string(),
             node_kind: step.node_kind(),
             label: step.label().to_string(),
             model: models.model_for(step).to_string(),
-            reasoning_effort: models.effort().to_string(),
-            focus_md: String::new(),
-            assigned_skills: Vec::new(),
-            raw_finding_count: 0,
-            skip_reason: String::new(),
             status: ReviewAuditRunStatus::Queued,
             stage_message: "Queued".to_string(),
-            session_id: String::new(),
-            summary_md: String::new(),
-            error_message: String::new(),
-            started_at: None,
-            finished_at: None,
             updated_at: now,
+            ..Self::default()
         }
     }
 }
 
 /// Complete audit detail response with runs and findings.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewAuditDetailResponse {
     /// Audit metadata.
     pub audit: ReviewAudit,
@@ -532,12 +445,12 @@ pub struct TriageDecisionInput {
     pub main_agent_note: String,
 }
 
-/// Specialist lens chosen by the planner or deterministic fallback.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AuditPlanSelected {
-    /// Specialist lens slug.
-    pub lens: String,
-    /// Planner focus bullets.
+/// Specialist lens chosen by `plan_review` or deterministic fallback.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PlannedSpecialist {
+    /// Fixed specialist lens enum value.
+    pub lens: SpecialistLens,
+    /// Concrete risk focus bullets.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub focus_bullets: Vec<String>,
     /// Assigned review skill names.
@@ -545,27 +458,27 @@ pub struct AuditPlanSelected {
     pub assigned_skills: Vec<String>,
 }
 
-/// Specialist lens omitted by the planner or deterministic fallback.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AuditPlanSkipped {
-    /// Specialist lens slug.
-    pub lens: String,
-    /// Short skip rationale.
+/// Specialist lens omitted by `plan_review` or deterministic fallback.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SkippedSpecialist {
+    /// Fixed specialist lens enum value.
+    pub lens: SpecialistLens,
+    /// Concise skip rationale.
     pub reason: String,
 }
 
 /// Validated execution plan produced for an audit pass.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct AuditPlan {
     /// Concise plan summary.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub summary: String,
     /// Active specialist lenses.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub selected: Vec<AuditPlanSelected>,
+    pub selected: Vec<PlannedSpecialist>,
     /// Omitted specialist lenses.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub skipped: Vec<AuditPlanSkipped>,
+    pub skipped: Vec<SkippedSpecialist>,
 }
 
 /// Duplicate finding cluster emitted by the synthesizer.
@@ -738,7 +651,7 @@ mod tests {
     #[test]
     fn wire_enums_roundtrip_as_str_and_from_str() {
         for lens in SpecialistLens::ALL {
-            assert_eq!(SpecialistLens::parse_key(lens.as_str()), Some(lens));
+            assert_eq!(SpecialistLens::from_str(lens.as_str()), Ok(lens));
             assert_eq!(lens.to_step().node_key(), lens.as_str());
         }
         let models = ReviewModelConfig::default();
@@ -751,9 +664,7 @@ mod tests {
             models.model_for(ReviewStep::Synthesizer),
             DEFAULT_REVIEW_MODEL
         );
-        assert_eq!(models.effort(), DEFAULT_REASONING_EFFORT);
         for st in [
-            ReviewAuditStatus::Queued,
             ReviewAuditStatus::Reviewing,
             ReviewAuditStatus::AwaitingTriage,
             ReviewAuditStatus::AwaitingHuman,
@@ -778,7 +689,6 @@ mod tests {
             }
         };
 
-        // 1. Higher canonical ID wins over lower duplicate ID.
         let higher_canon = flatten_duplicate_clusters(
             &[cluster(5, vec![1], &[" correctness-security ", ""])],
             &BTreeSet::new(),
@@ -789,7 +699,6 @@ mod tests {
             vec![cluster(5, vec![1], &["correctness-security"])]
         );
 
-        // 2. Higher canonical ID survives when lower duplicate ID is dismissed.
         let dup_dismissed = flatten_duplicate_clusters(
             &[cluster(5, vec![1], &["general"])],
             &BTreeSet::from([1]),
@@ -797,7 +706,6 @@ mod tests {
         );
         assert_eq!(dup_dismissed, vec![cluster(5, vec![1], &["general"])]);
 
-        // 3. Non-dismissed duplicate takes over when declared canonical ID is dismissed.
         let canon_dismissed = flatten_duplicate_clusters(
             &[cluster(1, vec![5], &["general"])],
             &BTreeSet::from([1]),
@@ -805,7 +713,6 @@ mod tests {
         );
         assert_eq!(canon_dismissed, vec![cluster(5, vec![1], &["general"])]);
 
-        // 4. All-dismissed cluster still honors declared canonical ID.
         let all_dismissed = flatten_duplicate_clusters(
             &[cluster(5, vec![1], &["general"])],
             &BTreeSet::from([1, 5]),
@@ -813,7 +720,6 @@ mod tests {
         );
         assert_eq!(all_dismissed, vec![cluster(5, vec![1], &["general"])]);
 
-        // 5. Overlapping cycle + undeclared-as-duplicate canonical (3) + pure 2-cycle (10 <-> 11) + self-loop (20) + unknown (999).
         let valid_ids = BTreeSet::from([1, 2, 3, 4, 10, 11, 20]);
         let complex = flatten_duplicate_clusters(
             &[

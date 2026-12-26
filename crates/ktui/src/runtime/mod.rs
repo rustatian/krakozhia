@@ -1,5 +1,4 @@
 mod keys;
-mod mouse;
 mod rpc;
 mod terminal;
 
@@ -14,7 +13,7 @@ use krakozhia_protocol::review::{ReviewStatus, ReviewSummary};
 use krakozhia_protocol::temporal::ReviewWorkflowState;
 use krakozhia_protocol::temporal_client::{ReviewListScope, ReviewTemporalClient};
 use ktui::rex::{RexResumeToken, RexStatusReport};
-use ktui::state::{AnimClock, AppState, DetailState, ModalState, Route};
+use ktui::state::{AnimClock, AppState, DetailState, Route};
 use ktui::ui::{RenderCache, UiLayout, render_with_cache};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
@@ -22,9 +21,8 @@ use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc;
 
 use self::keys::handle_key_event;
-use self::mouse::{ClickTracker, handle_mouse_event};
 use self::rpc::{
-    InboxRefreshTrigger, apply_action_result, dispatch_effects, spawn_get_review,
+    InboxRefreshTrigger, apply_action_result, dispatch_effects, spawn_connect, spawn_get_review,
     spawn_inbox_refresh, sync_rex_reports, sync_toast_expiry,
 };
 use self::terminal::{
@@ -35,6 +33,7 @@ use self::terminal::{
 pub(super) const TOAST_DURATION: Duration = Duration::from_secs(4);
 const ACTION_CHANNEL_CAPACITY: usize = 64;
 const INBOX_POLL_INTERVAL: Duration = Duration::from_secs(3);
+const DETAIL_INBOX_POLL_INTERVAL: Duration = Duration::from_secs(10);
 const DETAIL_ACTIVE_POLL_INTERVAL: Duration = Duration::from_millis(1500);
 const DETAIL_IDLE_POLL_INTERVAL: Duration = Duration::from_secs(5);
 const DEFAULT_LIST_LIMIT: usize = 100;
@@ -67,7 +66,13 @@ pub(super) enum RuntimeEffect {
     },
 }
 
+pub(super) struct LoadedReviewError {
+    pub(super) message: String,
+    pub(super) is_not_found: bool,
+}
+
 pub(super) enum ActionResult {
+    Connected(Result<ReviewTemporalClient, String>),
     PolledInbox {
         scope: ReviewListScope,
         seq: u64,
@@ -75,7 +80,7 @@ pub(super) enum ActionResult {
     },
     LoadedReview {
         seq: u64,
-        result: Result<Box<ReviewWorkflowState>, String>,
+        result: Result<Box<ReviewWorkflowState>, LoadedReviewError>,
     },
     UpdatedState {
         message: &'static str,
@@ -88,7 +93,10 @@ pub(super) enum ActionResult {
 }
 
 struct RuntimeContext {
-    client: ReviewTemporalClient,
+    temporal_address: String,
+    temporal_namespace: String,
+    client: Option<ReviewTemporalClient>,
+    connecting: bool,
     action_tx: mpsc::Sender<ActionResult>,
     running_poll_seq: u64,
     completed_poll_seq: u64,
@@ -105,21 +113,13 @@ struct RuntimeContext {
 
 /// Clamps active scroll offsets against the latest rendered viewport bounds.
 pub(super) fn clamp_state_scrolls(state: &mut AppState, layout: &UiLayout) {
-    if let Some(activity) = layout.inbox.activity {
-        state.inbox.activity_scroll = state.inbox.activity_scroll.min(activity.max_scroll);
-    }
     if let Some(detail_state) = state.detail.as_mut() {
-        if let Some(region) = layout.findings.detail {
-            detail_state.detail_scroll = detail_state.detail_scroll.min(region.max_scroll);
+        if let Some(max_scroll) = layout.findings_detail_max_scroll {
+            detail_state.detail_scroll = detail_state.detail_scroll.min(max_scroll);
         }
-        if let Some(region) = layout.overview {
-            detail_state.overview_scroll = detail_state.overview_scroll.min(region.max_scroll);
+        if let Some(max_scroll) = layout.overview_max_scroll {
+            detail_state.overview_scroll = detail_state.overview_scroll.min(max_scroll);
         }
-    }
-    if let Some(ModalState::DesignDoc { scroll }) = state.modal.as_mut()
-        && let Some(region) = layout.modal.design_doc
-    {
-        *scroll = (*scroll).min(region.max_scroll);
     }
 }
 
@@ -142,9 +142,6 @@ pub async fn run(
     initial_review_id: Option<String>,
     resume_token: Option<RexResumeToken>,
 ) -> Result<()> {
-    let client = ReviewTemporalClient::connect(&temporal_address, &temporal_namespace)
-        .await
-        .with_context(|| format!("failed to connect to Temporal at {temporal_address}"))?;
     tokio::task::spawn_blocking(ktui::ui::highlight::warm_engine);
 
     install_panic_hook();
@@ -158,8 +155,18 @@ pub async fn run(
 
     let mut state = AppState::new();
     state.inbox.loading = true;
+    if let Some(review_id) = initial_review_id.filter(|id| !id.trim().is_empty()) {
+        state.route = Route::Detail {
+            review_id: review_id.clone(),
+        };
+        state.detail = Some(DetailState::new(review_id));
+    }
+
     let mut ctx = RuntimeContext {
-        client,
+        temporal_address,
+        temporal_namespace,
+        client: None,
+        connecting: false,
         action_tx,
         running_poll_seq: 0,
         completed_poll_seq: 0,
@@ -174,14 +181,7 @@ pub async fn run(
         resume_token,
     };
 
-    spawn_inbox_refresh(&mut ctx, InboxRefreshTrigger::Startup, DEFAULT_LIST_LIMIT);
-    if let Some(review_id) = initial_review_id.filter(|id| !id.trim().is_empty()) {
-        state.route = Route::Detail {
-            review_id: review_id.clone(),
-        };
-        state.detail = Some(DetailState::new(review_id.clone()));
-        spawn_get_review(&mut ctx, review_id);
-    }
+    spawn_connect(&mut ctx);
 
     let mut sigterm = signal(SignalKind::terminate()).context("failed to listen for SIGTERM")?;
     let mut sighup = signal(SignalKind::hangup()).context("failed to listen for SIGHUP")?;
@@ -194,6 +194,10 @@ pub async fn run(
     inbox_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     inbox_timer.tick().await;
 
+    let mut detail_inbox_timer = tokio::time::interval(DETAIL_INBOX_POLL_INTERVAL);
+    detail_inbox_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    detail_inbox_timer.tick().await;
+
     let mut current_detail_interval = detail_poll_interval(&state);
     let mut detail_timer = tokio::time::interval(current_detail_interval);
     detail_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -202,7 +206,6 @@ pub async fn run(
     sync_rex_reports(&state, &mut ctx);
     let mut last_layout = UiLayout::default();
     let mut render_cache = RenderCache::default();
-    let mut click_tracker = ClickTracker::default();
     let exit_reason = loop {
         terminal
             .draw(|frame| {
@@ -246,6 +249,15 @@ pub async fn run(
                     );
                 }
             }
+            _ = detail_inbox_timer.tick() => {
+                if matches!(state.route, Route::Detail { .. }) {
+                    spawn_inbox_refresh(
+                        &mut ctx,
+                        InboxRefreshTrigger::PollTimer,
+                        DEFAULT_LIST_LIMIT,
+                    );
+                }
+            }
             _ = detail_timer.tick() => {
                 if let Route::Detail { review_id } = &state.route
                     && !ctx.detail_poll_in_flight
@@ -256,25 +268,12 @@ pub async fn run(
             maybe_ev = input_rx.recv() => {
                 match maybe_ev {
                     Some(Event::Key(key)) => {
-                        click_tracker.clear();
                         let effects = handle_key_event(&mut state, key);
                         if dispatch_effects(effects, &mut state, &mut ctx) {
                             break ExitReason::CleanQuit;
                         }
                     }
-                    Some(Event::Mouse(mouse)) => {
-                        let effects = handle_mouse_event(
-                            &mut state,
-                            &last_layout,
-                            &mut click_tracker,
-                            mouse,
-                            Instant::now(),
-                        );
-                        if dispatch_effects(effects, &mut state, &mut ctx) {
-                            break ExitReason::CleanQuit;
-                        }
-                    }
-                    Some(Event::Resize(_, _)) | Some(_) => {}
+                    Some(_) => {}
                     None => break exit_reason_on_input_close(),
                 }
             }
@@ -314,36 +313,18 @@ mod tests {
     }
 
     #[test]
-    fn clamp_state_scrolls_caps_findings_and_design_doc() {
-        use ktui::ui::layout::ScrollRegion;
-        use ratatui::layout::Rect;
-
-        let mut layout = UiLayout::default();
-        layout.findings.detail = Some(ScrollRegion {
-            area: Rect::new(0, 0, 40, 10),
-            max_scroll: 12,
-        });
-        layout.overview = Some(ScrollRegion {
-            area: Rect::new(0, 0, 40, 10),
-            max_scroll: 6,
-        });
-        layout.modal.design_doc = Some(ScrollRegion {
-            area: Rect::new(0, 0, 40, 10),
-            max_scroll: 5,
-        });
-
+    fn clamp_state_scrolls_caps_findings_and_overview() {
+        let layout = UiLayout {
+            findings_detail_max_scroll: Some(12),
+            overview_max_scroll: Some(6),
+        };
         let mut state = AppState::new();
         let mut detail = DetailState::new("rev_1");
         detail.detail_scroll = usize::MAX;
         detail.overview_scroll = usize::MAX;
         state.detail = Some(detail);
-        state.modal = Some(ModalState::DesignDoc { scroll: usize::MAX });
         clamp_state_scrolls(&mut state, &layout);
         assert_eq!(state.detail.as_ref().map(|d| d.detail_scroll), Some(12));
         assert_eq!(state.detail.as_ref().map(|d| d.overview_scroll), Some(6));
-        assert!(matches!(
-            state.modal,
-            Some(ModalState::DesignDoc { scroll: 5 })
-        ));
     }
 }

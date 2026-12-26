@@ -13,5 +13,6 @@ pub use prompts::{
     build_synthesizer_prompt,
 };
 pub use schemas::{
-    planner_output_schema_json, review_audit_output_schema_json, synthesizer_output_schema_json,
+    RawReviewOutput, planner_output_schema_json, review_audit_output_schema_json,
+    synthesizer_output_schema_json,
 };

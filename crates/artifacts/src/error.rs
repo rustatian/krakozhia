@@ -36,21 +36,3 @@ pub enum ArtifactError {
     #[error("artifact worker task failed: {0}")]
     Join(#[from] tokio::task::JoinError),
 }
-
-impl ArtifactError {
-    /// Returns true when the error represents a missing object.
-    pub fn is_not_found(&self) -> bool {
-        matches!(
-            self,
-            Self::NotFound(_) | Self::ObjectStore(object_store::Error::NotFound { .. })
-        )
-    }
-
-    /// Returns true when conditional creation rejected an existing key.
-    pub fn is_already_exists(&self) -> bool {
-        matches!(
-            self,
-            Self::AlreadyExists(_) | Self::ObjectStore(object_store::Error::AlreadyExists { .. })
-        )
-    }
-}

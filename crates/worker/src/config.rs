@@ -10,8 +10,7 @@ use thiserror::Error;
 const DEFAULT_WORK_ROOT: &str = "/work";
 const DEFAULT_CLI_BIN: &str = "agy";
 const DEFAULT_CLI_MODE: &str = "plan";
-const DEFAULT_CONCURRENCY: usize = 2;
-const DEFAULT_AUTH_REL_PATH: &str = ".gemini/antigravity-cli/antigravity-oauth-token";
+const DEFAULT_CONCURRENCY: usize = 1;
 
 /// Configuration validation and parsing errors.
 #[derive(Debug, Error)]
@@ -35,7 +34,7 @@ pub struct WorkerConfig {
     pub task_queue: String,
     /// Maximum concurrent review activities executed by this worker.
     pub concurrency: usize,
-    /// Root directory for isolated homes, cached skills bundle, and job workspaces.
+    /// Root directory for cached skills bundle and job workspaces.
     pub work_root: PathBuf,
     /// Reviewer CLI executable name or absolute path.
     pub cli_bin: String,
@@ -43,10 +42,6 @@ pub struct WorkerConfig {
     pub cli_mode: String,
     /// Optional extra constant CLI arguments forwarded on every invocation.
     pub cli_extra_args: Vec<String>,
-    /// Host-HOME-relative auth files symlinked into the isolated worker HOME.
-    pub auth_rel_paths: Vec<String>,
-    /// Optional `AGY_CLI_ALLOW_AUTO_AGENT_MODE_WITHOUT_SANDBOX` value forwarded when set.
-    pub allow_sandbox_flag: Option<String>,
 }
 
 #[derive(Debug, Parser)]
@@ -71,8 +66,6 @@ struct CliArgs {
     cli_mode: Option<String>,
     #[arg(long = "cli-arg", allow_hyphen_values = true)]
     cli_extra_args: Vec<String>,
-    #[arg(long = "auth-rel-path")]
-    auth_rel_paths: Vec<String>,
 }
 
 /// Outcome of parsing CLI arguments and environment variables.
@@ -154,20 +147,6 @@ pub fn parse_config_from(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect();
-    let auth_rel_paths: Vec<String> = if cli.auth_rel_paths.is_empty() {
-        vec![DEFAULT_AUTH_REL_PATH.to_string()]
-    } else {
-        cli.auth_rel_paths
-            .into_iter()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect()
-    };
-
-    let allow_sandbox_flag = env
-        .get("AGY_CLI_ALLOW_AUTO_AGENT_MODE_WITHOUT_SANDBOX")
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty());
 
     Ok(ConfigOutcome::Run(Box::new(WorkerConfig {
         temporal_address,
@@ -178,8 +157,6 @@ pub fn parse_config_from(
         cli_bin,
         cli_mode,
         cli_extra_args,
-        auth_rel_paths,
-        allow_sandbox_flag,
     })))
 }
 
@@ -228,31 +205,18 @@ mod tests {
                 "KRAKOZHIA_CLI_BIN".to_string(),
                 "/usr/local/bin/reviewer-cli".to_string(),
             ),
-            (
-                "AGY_CLI_ALLOW_AUTO_AGENT_MODE_WITHOUT_SANDBOX".to_string(),
-                "1".to_string(),
-            ),
         ]);
-        let ConfigOutcome::Run(cfg) = parse_config_from(
-            &[
-                "krakozhia-worker",
-                "--concurrency",
-                "3",
-                "--cli-arg",
-                "--verbose",
-            ],
-            &env,
-        )
-        .unwrap() else {
+        let ConfigOutcome::Run(cfg) =
+            parse_config_from(&["krakozhia-worker", "--cli-arg", "--verbose"], &env).unwrap()
+        else {
             panic!("expected ConfigOutcome::Run");
         };
         assert_eq!(cfg.temporal_address, "temporal.local:7233");
         assert_eq!(cfg.temporal_namespace, "custom");
         assert_eq!(cfg.task_queue, "custom-worker-q");
-        assert_eq!(cfg.concurrency, 3);
+        assert_eq!(cfg.concurrency, 1);
         assert_eq!(cfg.cli_bin, "/usr/local/bin/reviewer-cli");
         assert_eq!(cfg.cli_extra_args, vec!["--verbose"]);
-        assert_eq!(cfg.allow_sandbox_flag.as_deref(), Some("1"));
 
         assert!(matches!(
             parse_config_from(&["krakozhia-worker", "--concurrency", "0"], &env),

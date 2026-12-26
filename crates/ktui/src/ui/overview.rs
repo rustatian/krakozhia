@@ -9,21 +9,19 @@ use ratatui::widgets::{Block, Borders, Padding, Paragraph};
 
 use crate::state::AppState;
 
-use super::layout::ScrollRegion;
+use super::RenderCache;
 use super::markdown::render_markdown;
 use super::theme::{
-    BG_PANEL, FG_ACCENT, FG_MUTED, FG_PURPLE, border_style, muted_style, render_scrolled_lines,
+    BG_PANEL, FG_ACCENT, FG_MUTED, border_style, muted_style, render_scrolled_lines,
     render_vertical_scrollbar, scroll_title_suffix, truncate_chars, wrap_styled_lines,
 };
 
-use super::RenderCache;
-
-/// Renders the full-width `3:Overview` view with scrollable summaries and design doc hint.
+/// Renders the full-width `3:Overview` view with scrollable step and revision summaries.
 pub fn render_overview(
     frame: &mut Frame<'_>,
     area: Rect,
     state: &AppState,
-    layout: &mut Option<ScrollRegion>,
+    overview_max_scroll: &mut Option<usize>,
     cache: &mut RenderCache,
 ) {
     if area.width < 12 || area.height < 6 {
@@ -38,7 +36,10 @@ pub fn render_overview(
         return;
     };
     if detail_state.detail.is_none() {
-        frame.render_widget(Paragraph::new("Loading review…").style(muted_style()), area);
+        frame.render_widget(
+            Paragraph::new("Loading review...").style(muted_style()),
+            area,
+        );
         return;
     }
 
@@ -48,11 +49,11 @@ pub fn render_overview(
         .constraints([Constraint::Min(4), Constraint::Length(1)])
         .split(area);
 
-    render_notes(frame, outer[0], state, layout, cache);
+    render_notes(frame, outer[0], state, overview_max_scroll, cache);
 
     frame.render_widget(
         Paragraph::new(truncate_chars(
-            " j/k/Wheel:Scroll  d:Design Doc",
+            " j/k/PgUp/PgDn:Scroll",
             outer[1].width as usize,
         ))
         .style(Style::new().bg(BG_PANEL).fg(FG_MUTED)),
@@ -60,11 +61,10 @@ pub fn render_overview(
     );
 }
 
-fn overview_content_hash(step_summary_md: &str, summary_md: &str, design_doc_empty: bool) -> u64 {
+fn overview_content_hash(step_summary_md: &str, summary_md: &str) -> u64 {
     let mut hasher = DefaultHasher::new();
     step_summary_md.hash(&mut hasher);
     summary_md.hash(&mut hasher);
-    design_doc_empty.hash(&mut hasher);
     hasher.finish()
 }
 
@@ -72,7 +72,7 @@ fn render_notes(
     frame: &mut Frame<'_>,
     area: Rect,
     state: &AppState,
-    layout: &mut Option<ScrollRegion>,
+    overview_max_scroll: &mut Option<usize>,
     cache: &mut RenderCache,
 ) {
     let Some(detail_state) = state.detail.as_ref() else {
@@ -82,7 +82,6 @@ fn render_notes(
         return;
     };
     let rev = &detail.revision;
-    let design_doc_empty = detail.review.design_doc_md.trim().is_empty();
     let padding = if area.height < 14 {
         Padding::horizontal(1)
     } else {
@@ -98,7 +97,7 @@ fn render_notes(
         &detail.review.id,
         rev.revision,
         inner.width,
-        overview_content_hash(&rev.step_summary_md, &rev.summary_md, design_doc_empty),
+        overview_content_hash(&rev.step_summary_md, &rev.summary_md),
         || {
             let mut lines = Vec::new();
             if !rev.step_summary_md.trim().is_empty() {
@@ -121,23 +120,12 @@ fn render_notes(
             } else {
                 lines.extend(render_markdown(&rev.summary_md, inner.width));
             }
-            let doc_hint = if design_doc_empty {
-                "Design Doc: none (press d to view)"
-            } else {
-                "Design Doc: available (press d to open)"
-            };
-            lines.push(Line::default());
-            lines.push(Line::from(Span::styled(
-                doc_hint,
-                Style::new().fg(FG_PURPLE),
-            )));
-
             wrap_styled_lines(lines, inner.width)
         },
     );
     let max_scroll = cached.len().saturating_sub(usize::from(inner.height));
     let scroll = detail_state.overview_scroll.min(max_scroll);
-    *layout = Some(ScrollRegion { area, max_scroll });
+    *overview_max_scroll = Some(max_scroll);
     let title = format!(" Overview{} ", scroll_title_suffix(scroll, max_scroll));
     let overview_block = base_block.title(title);
 

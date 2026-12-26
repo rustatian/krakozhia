@@ -1,4 +1,4 @@
-//! Review subcommands (`push`, `triage`, `watch`, `list`, `delete`) over Temporal gRPC and RustFS.
+//! Review subcommands (`push`, `triage`, `watch`, `list`) over Temporal gRPC and RustFS.
 
 mod duration;
 mod push;
@@ -15,9 +15,7 @@ use krakozhia_protocol::error::validate_review_id;
 use krakozhia_protocol::finding::{ReviewFindingHumanDecision, ReviewFindingTriageStatus};
 use krakozhia_protocol::review::ReviewStatus;
 use krakozhia_protocol::temporal::{ReviewWorkflowState, SubmitTriageInput};
-use krakozhia_protocol::temporal_client::{
-    ReviewListScope, ReviewTemporalClient, TemporalClientError,
-};
+use krakozhia_protocol::temporal_client::{ReviewListScope, ReviewTemporalClient};
 use serde::Deserialize;
 
 pub use self::duration::parse_duration;
@@ -37,13 +35,11 @@ pub enum ReviewCommand {
     Watch(WatchArgs),
     /// List code reviews from Temporal Visibility memos.
     List(ListArgs),
-    /// Terminate a review workflow and delete its RustFS snapshot prefix.
-    Delete(DeleteArgs),
 }
 
 /// Returns true when `command` requires a RustFS S3 client.
 pub const fn command_needs_s3(command: &ReviewCommand) -> bool {
-    matches!(command, ReviewCommand::Push(_) | ReviewCommand::Delete(_))
+    matches!(command, ReviewCommand::Push(_))
 }
 
 /// Arguments for `krakozhia review push`.
@@ -67,9 +63,6 @@ pub struct PushArgs {
     /// Review title override.
     #[arg(long)]
     pub title: Option<String>,
-    /// Optional local Markdown file to store inline as design doc.
-    #[arg(long = "design-doc")]
-    pub design_doc: Option<String>,
     /// Inline Markdown summary for the revision.
     #[arg(long, conflicts_with = "summary_file")]
     pub summary: Option<String>,
@@ -85,18 +78,12 @@ pub struct PushArgs {
     /// Finding IDs marked fixed by this revision (repeatable or comma-separated).
     #[arg(long = "fixed")]
     pub fixed: Vec<String>,
-    /// Skip starting an automatic audit.
-    #[arg(long = "skip-audit")]
-    pub skip_audit: bool,
     /// Return immediately without waiting for audit completion.
     #[arg(long = "no-wait")]
     pub no_wait: bool,
     /// Maximum wait duration before timing out (`0` waits indefinitely).
     #[arg(long, default_value = "30m")]
     pub timeout: String,
-    /// Source agent identifier.
-    #[arg(long, default_value = "cli")]
-    pub agent: String,
     /// Print output as indented JSON.
     #[arg(long)]
     pub json: bool,
@@ -146,7 +133,7 @@ pub struct ListArgs {
     /// Filter to project slug.
     #[arg(long)]
     pub project: Option<String>,
-    /// Filter by status: active (default), open, changes_requested, approved, archived, draft, or all.
+    /// Filter by status: active (default), open, changes_requested, approved, archived, or all.
     #[arg(long)]
     pub status: Option<String>,
     /// Maximum number of reviews to fetch from Temporal.
@@ -155,13 +142,6 @@ pub struct ListArgs {
     /// Print output as indented JSON.
     #[arg(long)]
     pub json: bool,
-}
-
-/// Arguments for `krakozhia review delete`.
-#[derive(Debug, Args)]
-pub struct DeleteArgs {
-    /// Review identifier to delete.
-    pub id: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -188,10 +168,6 @@ pub async fn execute(
         ReviewCommand::Triage(args) => run_triage(args, temporal, stdout).await,
         ReviewCommand::Watch(args) => run_watch(args, temporal, stdout).await,
         ReviewCommand::List(args) => run_list(args, temporal, stdout).await,
-        ReviewCommand::Delete(args) => {
-            let store = artifacts.ok_or_else(|| anyhow::anyhow!("RustFS store required"))?;
-            run_delete(args, temporal, store, stdout).await
-        }
     }
 }
 
@@ -312,26 +288,6 @@ async fn run_list(
     Ok(())
 }
 
-async fn run_delete(
-    args: DeleteArgs,
-    temporal: &ReviewTemporalClient,
-    artifacts: &ArtifactStore,
-    stdout: &mut (dyn Write + Send),
-) -> Result<()> {
-    let id = parse_review_id(&args.id)?;
-    match temporal.terminate_review(&id, "deleted by cli").await {
-        Ok(())
-        | Err(TemporalClientError::NotFound(_) | TemporalClientError::AlreadyCompleted(_)) => {}
-        Err(err) => return Err(err.into()),
-    }
-    let deleted = artifacts
-        .delete_prefix(&format!("reviews/{id}/"))
-        .await
-        .with_context(|| format!("delete RustFS objects for review {id}"))?;
-    writeln!(stdout, "deleted review {id} ({deleted} snapshot object(s))")?;
-    Ok(())
-}
-
 pub(super) fn parse_review_id(raw: &str) -> Result<String> {
     let trimmed = raw.trim();
     validate_review_id(trimmed).map_err(|err| anyhow::anyhow!(err.message))?;
@@ -385,12 +341,18 @@ pub(super) fn print_state_summary(
         let confirmed = audit
             .findings
             .iter()
-            .filter(|f| f.triage_status == ReviewFindingTriageStatus::Confirmed)
+            .filter(|f| {
+                f.duplicate_of_id.is_none()
+                    && f.triage_status == ReviewFindingTriageStatus::Confirmed
+            })
             .count();
         let approved = audit
             .findings
             .iter()
-            .filter(|f| f.human_decision == ReviewFindingHumanDecision::Approved)
+            .filter(|f| {
+                f.duplicate_of_id.is_none()
+                    && f.human_decision == ReviewFindingHumanDecision::Approved
+            })
             .count();
         writeln!(
             stdout,
@@ -401,6 +363,9 @@ pub(super) fn print_state_summary(
             confirmed,
             approved
         )?;
+        if !audit.audit.error_message.trim().is_empty() {
+            writeln!(stdout, "Error: {}", audit.audit.error_message.trim())?;
+        }
     }
     Ok(())
 }
@@ -422,7 +387,7 @@ impl StatusFilter {
             Some("all") => Ok(Self::All),
             Some(other) => other.parse::<ReviewStatus>().map(Self::Exact).map_err(|_| {
                 anyhow::anyhow!(
-                    "invalid --status {other:?}: expected active, open, changes_requested, approved, archived, draft, or all"
+                    "invalid --status {other:?}: expected active, open, changes_requested, approved, archived, or all"
                 )
             }),
         }
@@ -434,10 +399,9 @@ impl StatusFilter {
             Self::Exact(ReviewStatus::Approved | ReviewStatus::Archived) => {
                 ReviewListScope::CompletedOnly
             }
-            Self::Active
-            | Self::Exact(
-                ReviewStatus::Open | ReviewStatus::ChangesRequested | ReviewStatus::Draft,
-            ) => ReviewListScope::RunningOnly,
+            Self::Active | Self::Exact(ReviewStatus::Open | ReviewStatus::ChangesRequested) => {
+                ReviewListScope::RunningOnly
+            }
         }
     }
 
@@ -452,28 +416,24 @@ impl StatusFilter {
 
 #[cfg(test)]
 mod tests {
-    use chrono::Utc;
     use clap::Parser;
     use krakozhia_protocol::audit::ReviewModelConfig;
-    use krakozhia_protocol::review::{Review, ReviewRevision, RevisionStatus};
     use krakozhia_protocol::temporal::ReviewPhase;
+    use krakozhia_protocol::temporal_client::TemporalClientError;
 
     use super::push::{
-        MAX_MARKDOWN_FLAG_BYTES, parse_id_list, read_and_scan_file, resolve_model_config,
-        resolve_revision_design_doc, scan_inline_text, should_delete_snapshot_on_error,
+        MAX_MARKDOWN_FLAG_BYTES, parse_id_list, read_markdown_file, resolve_model_config,
+        should_delete_snapshot_on_error,
     };
     use super::*;
 
     #[test]
-    fn review_helpers_validate_models_ids_status_cleanup_secrets_and_completion() {
+    fn review_helpers_validate_models_ids_status_cleanup_and_completion() {
         assert_eq!(resolve_model_config(None), ReviewModelConfig::default());
         let custom = resolve_model_config(Some(" gemini-4-neon-xhigh "));
         assert_eq!(custom.planner_model, "gemini-4-neon-xhigh");
         assert_eq!(custom.reviewer_model, "gemini-4-neon-xhigh");
         assert_eq!(custom.synthesizer_model, "gemini-4-neon-xhigh");
-
-        assert_eq!(resolve_revision_design_doc("", "old doc"), "old doc");
-        assert_eq!(resolve_revision_design_doc("new doc", "old doc"), "new doc");
 
         assert!(!should_delete_snapshot_on_error(&TemporalClientError::Rpc(
             "timeout".to_string()
@@ -505,39 +465,17 @@ mod tests {
             ReviewListScope::CompletedOnly
         );
         assert_eq!(
-            StatusFilter::parse(Some("archived")).unwrap().list_scope(),
-            ReviewListScope::CompletedOnly
-        );
-        assert_eq!(
             StatusFilter::parse(Some("all")).unwrap().list_scope(),
             ReviewListScope::RunningAndCompleted
         );
+        assert!(StatusFilter::parse(Some("draft")).is_err());
         assert!(StatusFilter::parse(Some("bogus")).is_err());
 
-        assert_eq!(read_bounded_utf8(&b"ok"[..], 2, "test").unwrap(), "ok");
-        assert!(read_bounded_utf8(&b"too long"[..], 4, "test").is_err());
-
-        let fake_tok = format!("{}{}", "ghp_", "ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890");
-        assert!(scan_inline_text(Some(&fake_tok), "--summary").is_err());
-        assert_eq!(
-            scan_inline_text(Some("clean note"), "--step-summary").unwrap(),
-            "clean note"
-        );
-
         let tmp = tempfile::TempDir::new().unwrap();
-        let secret_file = tmp.path().join("design.md");
-        fs::write(&secret_file, format!("key={fake_tok}\n")).unwrap();
-        assert!(
-            read_and_scan_file(secret_file.to_str().unwrap(), "--design-doc")
-                .unwrap_err()
-                .to_string()
-                .contains("secret detected")
-        );
-
         let oversized_file = tmp.path().join("huge.md");
         fs::write(&oversized_file, vec![b'a'; MAX_MARKDOWN_FLAG_BYTES + 1]).unwrap();
         assert!(
-            read_and_scan_file(oversized_file.to_str().unwrap(), "--design-doc")
+            read_markdown_file(oversized_file.to_str().unwrap(), "--summary-file")
                 .unwrap_err()
                 .to_string()
                 .contains("exceeds")
@@ -555,23 +493,7 @@ mod tests {
 
         let mut state = ReviewWorkflowState {
             phase: ReviewPhase::Approved,
-            detail: krakozhia_protocol::review::ReviewDetail {
-                review: Review::default(),
-                revisions: Vec::new(),
-                revision: ReviewRevision {
-                    review_id: String::new(),
-                    revision: 1,
-                    base_sha: String::new(),
-                    head_sha: String::new(),
-                    summary_md: String::new(),
-                    step_summary_md: String::new(),
-                    snapshot_origin: krakozhia_protocol::review::SnapshotOrigin::Commit,
-                    status: RevisionStatus::Ready,
-                    source_agent: String::new(),
-                    created_at: Utc::now(),
-                },
-                latest_audit: None,
-            },
+            ..Default::default()
         };
         assert!(is_human_action_complete(&state, false));
         assert!(!is_human_action_complete(&state, true));

@@ -1,14 +1,10 @@
-//! Review, revision, file, diagram, and server metadata DTOs.
+//! Review, revision, and snapshot metadata DTOs.
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::audit::ReviewAuditDetailResponse;
-use crate::audit::ReviewAuditSummary;
+use crate::audit::{ReviewAuditDetailResponse, ReviewAuditSummary};
 use crate::is_zero_i32;
-
-/// Maximum HTTP request and artifact body size in bytes (64 MiB).
-pub const MAX_HTTP_BODY_BYTES: usize = 64 * 1024 * 1024;
 
 /// Normalizes an `owner/repo` string (stripping trailing `.git`), returning empty on invalid input.
 pub fn normalize_repo_full_name(raw: &str) -> String {
@@ -33,34 +29,12 @@ fn is_safe_repo_segment(seg: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
-/// Health endpoint response payload.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HealthResponse {
-    /// Overall service health (`ok` or `unavailable`).
-    pub status: String,
-    /// Database health check status string.
-    pub database: String,
-}
-
-/// Aggregate record counts returned by knowledge base store stats.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StoreStats {
-    /// Total stored knowledge base documents.
-    #[serde(default)]
-    pub kb_documents: i64,
-    /// Total stored knowledge base benchmarks.
-    #[serde(default)]
-    pub kb_benchmarks: i64,
-}
-
 /// Code review lifecycle state.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReviewStatus {
-    /// Review snapshot exists without finalized notes.
-    #[default]
-    Draft,
     /// Review is ready for human inspection.
+    #[default]
     Open,
     /// Human requested changes.
     ChangesRequested,
@@ -71,27 +45,10 @@ pub enum ReviewStatus {
 }
 
 impl_str_enum!(ReviewStatus, "review status", {
-    Draft => "draft",
     Open => "open",
     ChangesRequested => "changes_requested",
     Approved => "approved",
     Archived => "archived",
-});
-
-/// Review revision readiness state.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RevisionStatus {
-    /// Snapshot uploaded without notes.
-    #[default]
-    Draft,
-    /// Notes attached and revision promoted.
-    Ready,
-}
-
-impl_str_enum!(RevisionStatus, "revision status", {
-    Draft => "draft",
-    Ready => "ready",
 });
 
 /// Origin of a review snapshot.
@@ -156,9 +113,6 @@ pub struct Review {
     /// Base commit SHA.
     #[serde(default)]
     pub base_sha: String,
-    /// Optional inline Markdown design document.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub design_doc_md: String,
     /// Lifecycle status.
     pub status: ReviewStatus,
     /// Latest revision number.
@@ -170,7 +124,7 @@ pub struct Review {
 }
 
 /// Compact descriptor for one uploaded review revision.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewRevisionInfo {
     /// 1-based revision number.
     pub revision: i32,
@@ -179,11 +133,6 @@ pub struct ReviewRevisionInfo {
     /// Short summary of changes in this revision.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub step_summary_md: String,
-    /// Revision readiness status.
-    pub status: RevisionStatus,
-    /// Identifier of the agent that uploaded or promoted the revision.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub source_agent: String,
     /// Creation timestamp.
     pub created_at: DateTime<Utc>,
 }
@@ -209,19 +158,14 @@ pub struct ReviewRevision {
     /// Snapshot source kind.
     #[serde(default)]
     pub snapshot_origin: SnapshotOrigin,
-    /// Revision readiness status.
-    pub status: RevisionStatus,
-    /// Source agent identifier.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub source_agent: String,
     /// Creation timestamp.
     pub created_at: DateTime<Utc>,
 }
 
 /// Summary row stored in Temporal Visibility memos and returned by `list_reviews`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewSummary {
-    /// Core review record (with `design_doc_md` cleared for compact memos).
+    /// Core review record.
     pub review: Review,
     /// File count in latest revision.
     pub file_count: i32,
@@ -229,15 +173,13 @@ pub struct ReviewSummary {
     pub added_lines: i32,
     /// Total deleted lines in latest revision.
     pub deleted_lines: i32,
-    /// Latest revision status.
-    pub latest_revision_status: RevisionStatus,
     /// Optional summary of the newest audit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audit_summary: Option<ReviewAuditSummary>,
 }
 
 /// Full review workbench state returned by `ReviewWorkflow::get_state`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewDetail {
     /// Core review record.
     pub review: Review,

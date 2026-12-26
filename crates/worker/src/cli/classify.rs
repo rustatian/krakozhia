@@ -10,7 +10,7 @@ static RETRY_AFTER_SECONDS_RE: LazyLock<Regex> = LazyLock::new(|| {
         .expect("static retry-after regex must compile")
 });
 
-/// Failure classification hints driving Temporal retry and fresh-session fallback policy.
+/// Failure classification hints driving Temporal retry policy.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CliFailureHints {
     /// Credentials expired or missing (`AuthExpired`, non-retryable).
@@ -21,16 +21,9 @@ pub struct CliFailureHints {
     pub rate_limit_delay: Option<Duration>,
 }
 
-impl CliFailureHints {
-    /// Returns true when a failed resume attempt may safely retry with a fresh session.
-    pub const fn can_fallback_to_fresh_session(self) -> bool {
-        !self.auth_expired && !self.invalid_input && self.rate_limit_delay.is_none()
-    }
-}
-
 /// Classifies failure text from exit status, stream error events, and stderr ONLY.
 ///
-/// Reviewer `final_text` is intentionally excluded so reviewed diffs or findings mentioning
+/// Reviewer `final_text` is excluded so reviewed diffs or findings mentioning
 /// `"401 unauthorized"` or `"rate limit"` never trigger false classification.
 pub fn classify_cli_failure_hints(err_text: &str, stderr: &str) -> CliFailureHints {
     let combined = format!("{err_text} {stderr}").to_ascii_lowercase();
@@ -109,8 +102,9 @@ mod tests {
                 .rate_limit_delay,
             Some(Duration::from_secs(12))
         );
-        // Transient error may fall back to a fresh session even if final_text mentions 401.
-        let benign = classify_cli_failure_hints("exit status 1", "session not found");
-        assert!(benign.can_fallback_to_fresh_session());
+        assert_eq!(
+            classify_cli_failure_hints("exit status 1", "transient failure"),
+            CliFailureHints::default()
+        );
     }
 }

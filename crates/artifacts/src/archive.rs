@@ -49,8 +49,6 @@ pub struct RepoSnapshotInput {
     pub meta: RevisionSnapshotMeta,
     /// Unified diff written to `diff.patch`.
     pub diff_patch: String,
-    /// Optional inline `DESIGN_DOC.md` packed at archive root.
-    pub design_doc_md: String,
     /// Full tracked repository files written to `repo/<path>`.
     pub repo_files: Vec<SnapshotFileEntry>,
     /// Pre-change contents of changed or deleted files written to `before/<path>`.
@@ -103,19 +101,7 @@ pub fn pack_repo_snapshot_tar_zst(input: &RepoSnapshotInput) -> Result<Bytes, Ar
     total_bytes = add_bounded(total_bytes, diff_bytes.len(), MAX_SNAPSHOT_TOTAL_BYTES)?;
     append_tar_bytes(&mut builder, "diff.patch", diff_bytes, 0o400)?;
 
-    let mut header_entries = 2usize;
-    let design_doc = input.design_doc_md.trim();
-    if !design_doc.is_empty() {
-        let bytes = design_doc.as_bytes();
-        if bytes.len() > MAX_SNAPSHOT_METADATA_BYTES {
-            return Err(ArtifactError::ArchiveLimit(
-                "DESIGN_DOC.md exceeds limit".to_string(),
-            ));
-        }
-        total_bytes = add_bounded(total_bytes, bytes.len(), MAX_SNAPSHOT_TOTAL_BYTES)?;
-        append_tar_bytes(&mut builder, "DESIGN_DOC.md", bytes, 0o400)?;
-        header_entries += 1;
-    }
+    const HEADER_ENTRIES: usize = 2;
 
     for (prefix, entries) in [("repo", &input.repo_files), ("before", &input.before_files)] {
         for entry in entries {
@@ -129,7 +115,7 @@ pub fn pack_repo_snapshot_tar_zst(input: &RepoSnapshotInput) -> Result<Bytes, Ar
             if !seen.insert(tar_path.clone()) {
                 continue;
             }
-            if seen.len() + header_entries > MAX_SNAPSHOT_ENTRIES {
+            if seen.len() + HEADER_ENTRIES > MAX_SNAPSHOT_ENTRIES {
                 return Err(ArtifactError::ArchiveLimit(format!(
                     "snapshot exceeds {MAX_SNAPSHOT_ENTRIES} entries"
                 )));
@@ -189,7 +175,7 @@ fn extract_repo_snapshot_with_limits(
             extractor.write_new_validated(&entry.rel_path, &entry.bytes, 0o400)?;
             return Ok(());
         }
-        if matches!(entry.rel_path.as_str(), "diff.patch" | "DESIGN_DOC.md") {
+        if entry.rel_path == "diff.patch" {
             extractor.write_new_validated(&entry.rel_path, &entry.bytes, 0o400)?;
             return Ok(());
         }
@@ -234,6 +220,12 @@ pub fn pack_skills_bundle_tar_zst(skills: &[SkillBundleInput]) -> Result<Bytes, 
     let mut seen_skills = BTreeSet::new();
 
     let manifest_bytes = serde_json::to_vec(&manifest)?;
+    if manifest_bytes.len() > MAX_SKILL_FILE_BYTES {
+        return Err(ArtifactError::ArchiveLimit(format!(
+            "skills bundle manifest.json exceeds {} bytes",
+            MAX_SKILL_FILE_BYTES
+        )));
+    }
     total_bytes = add_bounded(total_bytes, manifest_bytes.len(), MAX_BUNDLE_TOTAL_BYTES)?;
     entry_count += 1;
     append_tar_bytes(&mut builder, "manifest.json", &manifest_bytes, 0o400)?;
@@ -469,7 +461,6 @@ mod tests {
                 ..Default::default()
             },
             diff_patch: "--- a/src/lib.rs\n+++ b/src/lib.rs\n".to_string(),
-            design_doc_md: "# Design\n".to_string(),
             repo_files: vec![SnapshotFileEntry {
                 rel_path: "src/lib.rs".to_string(),
                 content: b"pub fn ok() {}\n".to_vec(),

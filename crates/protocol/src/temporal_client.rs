@@ -101,21 +101,12 @@ pub enum TemporalClientError {
     Rpc(String),
 }
 
-/// Normalized Temporal gRPC endpoint URL and TLS flag.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NormalizedTemporalEndpoint {
-    /// Parsed endpoint URL with explicit `http://` or `https://` scheme.
-    pub url: Url,
-    /// True when native-root TLS must be enabled.
-    pub use_tls: bool,
+struct NormalizedTemporalEndpoint {
+    url: Url,
+    use_tls: bool,
 }
 
-/// Normalizes a Temporal address and reports whether TLS must be enabled.
-///
-/// Schemeless addresses default to `http://` so cluster-internal services such as
-/// `temporal-frontend.temporal.svc.cluster.local:7233` work without TLS while LAN
-/// clients use `https://temporal-grpc.lab.rustatian.me`.
-pub fn normalize_temporal_endpoint(
+fn normalize_temporal_endpoint(
     raw: &str,
 ) -> Result<NormalizedTemporalEndpoint, TemporalClientError> {
     let trimmed = raw.trim();
@@ -290,7 +281,7 @@ impl ReviewTemporalClient {
         Ok(reviews)
     }
 
-    /// Appends a new revision and queues a delta audit (unless `skip_audit` is true).
+    /// Appends a new revision and queues a delta audit.
     pub async fn push_revision(
         &self,
         review_id: &str,
@@ -427,6 +418,20 @@ fn map_query_error(wf_id: &str, err: WorkflowQueryError) -> TemporalClientError 
     }
 }
 
+fn map_grpc_status(wf_id: &str, code: i32, message: &str, display: String) -> TemporalClientError {
+    if code == GRPC_CODE_NOT_FOUND {
+        TemporalClientError::NotFound(wf_id.to_string())
+    } else if code == GRPC_CODE_FAILED_PRECONDITION
+        && message
+            .to_ascii_lowercase()
+            .contains("workflow execution already completed")
+    {
+        TemporalClientError::AlreadyCompleted(wf_id.to_string())
+    } else {
+        TemporalClientError::Rpc(display)
+    }
+}
+
 fn map_update_error(wf_id: &str, err: WorkflowUpdateError) -> TemporalClientError {
     match err {
         WorkflowUpdateError::NotFound(_) => TemporalClientError::NotFound(wf_id.to_string()),
@@ -439,19 +444,12 @@ fn map_update_error(wf_id: &str, err: WorkflowUpdateError) -> TemporalClientErro
             }
         }
         WorkflowUpdateError::PayloadConversion(e) => TemporalClientError::Payload(e.to_string()),
-        WorkflowUpdateError::Rpc(status) => {
-            let code = status.code() as i32;
-            let msg = status.message().to_ascii_lowercase();
-            if code == GRPC_CODE_NOT_FOUND {
-                TemporalClientError::NotFound(wf_id.to_string())
-            } else if code == GRPC_CODE_FAILED_PRECONDITION
-                && msg.contains("workflow execution already completed")
-            {
-                TemporalClientError::AlreadyCompleted(wf_id.to_string())
-            } else {
-                TemporalClientError::Rpc(status.to_string())
-            }
-        }
+        WorkflowUpdateError::Rpc(status) => map_grpc_status(
+            wf_id,
+            status.code() as i32,
+            status.message(),
+            status.to_string(),
+        ),
         other => TemporalClientError::Rpc(other.to_string()),
     }
 }
@@ -459,19 +457,12 @@ fn map_update_error(wf_id: &str, err: WorkflowUpdateError) -> TemporalClientErro
 fn map_interaction_error(wf_id: &str, err: WorkflowInteractionError) -> TemporalClientError {
     match err {
         WorkflowInteractionError::NotFound(_) => TemporalClientError::NotFound(wf_id.to_string()),
-        WorkflowInteractionError::Rpc(status) => {
-            let code = status.code() as i32;
-            let msg = status.message().to_ascii_lowercase();
-            if code == GRPC_CODE_NOT_FOUND {
-                TemporalClientError::NotFound(wf_id.to_string())
-            } else if code == GRPC_CODE_FAILED_PRECONDITION
-                && msg.contains("workflow execution already completed")
-            {
-                TemporalClientError::AlreadyCompleted(wf_id.to_string())
-            } else {
-                TemporalClientError::Rpc(status.to_string())
-            }
-        }
+        WorkflowInteractionError::Rpc(status) => map_grpc_status(
+            wf_id,
+            status.code() as i32,
+            status.message(),
+            status.to_string(),
+        ),
         other => TemporalClientError::Rpc(other.to_string()),
     }
 }

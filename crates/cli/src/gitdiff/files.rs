@@ -1,15 +1,13 @@
-//! Full-repo tracked file collection, `before/` snapshots, diffs, and secret scanning.
+//! Full-repo tracked file collection, `before/` snapshots, and bounded diffs.
 
 use std::collections::HashMap;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use krakozhia_artifacts::{
-    MAX_SNAPSHOT_ENTRIES, MAX_SNAPSHOT_FILE_BYTES, MAX_SNAPSHOT_METADATA_BYTES,
-    MAX_SNAPSHOT_TOTAL_BYTES, SnapshotFileEntry,
+    MAX_SNAPSHOT_FILE_BYTES, MAX_SNAPSHOT_METADATA_BYTES, SnapshotFileEntry,
 };
 use krakozhia_protocol::review::FileChangeType;
-use krakozhia_protocol::secrets::scan_secrets;
 use krakozhia_protocol::skill::is_review_lockfile;
 
 use super::cat_file::{CatFileTarget, run_cat_file_batch, run_git_bytes_bounded};
@@ -45,6 +43,7 @@ pub(super) struct UntrackedFileMeta {
 pub(super) async fn collect_commit_repo_files(
     repo_root: &Path,
     tree_ref: &str,
+    budget: BatchBudget,
 ) -> Result<RepoFilesCollection> {
     let raw_tree = run_git_bytes(repo_root, &["ls-tree", "-r", "-l", "-z", tree_ref])
         .await
@@ -86,15 +85,7 @@ pub(super) async fn collect_commit_repo_files(
         });
     }
 
-    let batch = run_cat_file_batch(
-        repo_root,
-        targets,
-        BatchBudget {
-            max_entries: MAX_SNAPSHOT_ENTRIES,
-            max_total_bytes: MAX_SNAPSHOT_TOTAL_BYTES,
-        },
-    )
-    .await?;
+    let batch = run_cat_file_batch(repo_root, targets, budget).await?;
     omitted_by_path.extend(batch.omitted_by_path);
     Ok(RepoFilesCollection {
         files: batch.files,
@@ -200,50 +191,6 @@ pub(super) async fn collect_diff_patch(
         diff_patch.push_str(untracked_diff_patch);
     }
     Ok(diff_patch)
-}
-
-/// Scans changed `after` files, `before` files, and `diff_patch` for secrets before upload.
-pub(super) fn check_snapshot_secrets(
-    changed_after: &[&SnapshotFileEntry],
-    before_files: &[SnapshotFileEntry],
-    diff_patch: &str,
-) -> Result<()> {
-    for entry in changed_after {
-        if let Ok(text) = std::str::from_utf8(&entry.content)
-            && !text.is_empty()
-            && let Some(hit) = scan_secrets(text)
-        {
-            bail!(
-                "secret detected in {} (after) (line {}: {})",
-                entry.rel_path,
-                hit.line,
-                hit.rule
-            );
-        }
-    }
-    for entry in before_files {
-        if let Ok(text) = std::str::from_utf8(&entry.content)
-            && !text.is_empty()
-            && let Some(hit) = scan_secrets(text)
-        {
-            bail!(
-                "secret detected in {} (before) (line {}: {})",
-                entry.rel_path,
-                hit.line,
-                hit.rule
-            );
-        }
-    }
-    if !diff_patch.is_empty()
-        && let Some(hit) = scan_secrets(diff_patch)
-    {
-        bail!(
-            "secret detected in diff.patch (line {}: {})",
-            hit.line,
-            hit.rule
-        );
-    }
-    Ok(())
 }
 
 pub(super) fn is_binary_review_data(data: &[u8]) -> bool {

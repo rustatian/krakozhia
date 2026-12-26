@@ -1,9 +1,9 @@
-//! Structured API error types, HTTP status mapping, and review ID validation.
+//! Structured API error types and review ID validation.
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-/// Machine-readable API error code.
+/// Machine-readable error classification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorCode {
@@ -17,19 +17,7 @@ pub enum ErrorCode {
     Internal,
 }
 
-impl ErrorCode {
-    /// Returns the HTTP status code for this error code.
-    pub const fn http_status(self) -> u16 {
-        match self {
-            Self::NotFound => 404,
-            Self::InvalidArgument => 400,
-            Self::Conflict => 409,
-            Self::Internal => 500,
-        }
-    }
-}
-
-/// Structured error payload returned by the HTTP API.
+/// Structured domain validation or store error.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Error)]
 #[error("{message}")]
 pub struct ApiError {
@@ -73,13 +61,6 @@ impl ApiError {
     }
 }
 
-/// JSON wrapper object for API error responses.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ErrorEnvelope {
-    /// Inner error details.
-    pub error: ApiError,
-}
-
 /// Validates a review identifier (`1..=128` ASCII `[A-Za-z0-9_-]`, first byte not `-`).
 pub fn validate_review_id(id: &str) -> Result<(), ApiError> {
     if id.is_empty() || id.len() > 128 || id.starts_with('-') {
@@ -97,23 +78,6 @@ pub fn validate_review_id(id: &str) -> Result<(), ApiError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn error_code_roundtrips_json_and_http_status() {
-        let cases = [
-            (ErrorCode::NotFound, 404, "\"not_found\""),
-            (ErrorCode::InvalidArgument, 400, "\"invalid_argument\""),
-            (ErrorCode::Conflict, 409, "\"conflict\""),
-            (ErrorCode::Internal, 500, "\"internal\""),
-        ];
-        for (code, want_status, want_json) in cases {
-            assert_eq!(code.http_status(), want_status);
-            let json = serde_json::to_string(&code).expect("serialize error code");
-            assert_eq!(json, want_json);
-            let back: ErrorCode = serde_json::from_str(&json).expect("deserialize error code");
-            assert_eq!(back, code);
-        }
-    }
 
     #[test]
     fn validate_review_id_checks_bounds_and_charset() {

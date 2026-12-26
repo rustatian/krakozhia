@@ -4,39 +4,19 @@ use krakozhia_protocol::audit::ReviewAuditRun;
 use krakozhia_protocol::finding::ReviewFinding;
 use krakozhia_protocol::review::{ReviewStatus, ReviewSummary};
 
-/// Returns the trimmed `node_key`, falling back to `reviewer` for legacy runs.
-pub fn run_effective_node_key(run: &ReviewAuditRun) -> &str {
-    let key = run.node_key.trim();
-    if key.is_empty() {
-        run.reviewer.trim()
-    } else {
-        key
-    }
-}
-
-/// Returns the trimmed display `label`, falling back to `run_effective_node_key`.
+/// Returns the trimmed display `label`, or `node_key` when `label` is empty.
 pub fn run_display_label(run: &ReviewAuditRun) -> &str {
     let lbl = run.label.trim();
     if lbl.is_empty() {
-        run_effective_node_key(run)
+        run.node_key.trim()
     } else {
         lbl
     }
 }
 
-/// Returns the trimmed `node_key`, falling back to `reviewer` for legacy findings.
-pub fn finding_effective_node_key(finding: &ReviewFinding) -> &str {
-    let key = finding.node_key.trim();
-    if key.is_empty() {
-        finding.reviewer.trim()
-    } else {
-        key
-    }
-}
-
 /// Returns true when `finding` originates from `filter_node_key` or lists it in `found_by_nodes`.
 pub fn finding_matches_node_filter(finding: &ReviewFinding, filter_node_key: &str) -> bool {
-    finding_effective_node_key(finding) == filter_node_key
+    finding.node_key.trim() == filter_node_key
         || finding
             .found_by_nodes
             .iter()
@@ -45,7 +25,7 @@ pub fn finding_matches_node_filter(finding: &ReviewFinding, filter_node_key: &st
 
 const fn review_status_sort_rank(status: ReviewStatus) -> u8 {
     match status {
-        ReviewStatus::Open | ReviewStatus::ChangesRequested | ReviewStatus::Draft => 0,
+        ReviewStatus::Open | ReviewStatus::ChangesRequested => 0,
         ReviewStatus::Approved => 1,
         ReviewStatus::Archived => 2,
     }
@@ -62,7 +42,7 @@ pub fn cmp_review_summary_desc(a: &ReviewSummary, b: &ReviewSummary) -> Ordering
 #[cfg(test)]
 mod tests {
     use chrono::{DateTime, Utc};
-    use krakozhia_protocol::review::{Review, RevisionStatus};
+    use krakozhia_protocol::review::Review;
 
     use super::*;
 
@@ -70,19 +50,12 @@ mod tests {
         ReviewSummary {
             review: Review {
                 id: id.to_string(),
-                project: "p".to_string(),
-                title: id.to_string(),
                 status,
                 current_revision: 1,
-                created_at: DateTime::<Utc>::from_timestamp(100, 0).unwrap(),
-                updated_at: DateTime::<Utc>::from_timestamp(updated_secs, 0).unwrap(),
-                ..Review::default()
+                updated_at: DateTime::<Utc>::from_timestamp(updated_secs, 0).expect("ts"),
+                ..Default::default()
             },
-            file_count: 0,
-            added_lines: 0,
-            deleted_lines: 0,
-            latest_revision_status: RevisionStatus::Ready,
-            audit_summary: None,
+            ..Default::default()
         }
     }
 

@@ -1,7 +1,7 @@
 //! Thin Temporal activity runtime and background heartbeat reporter.
 
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use temporalio_sdk::activities::ActivityContext;
@@ -11,11 +11,9 @@ use tokio_util::sync::CancellationToken;
 
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
 
-/// Heartbeat payload stored in Temporal for session resume across retries.
+/// Heartbeat payload recorded in Temporal during reviewer execution.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewerHeartbeat {
-    /// Active CLI session identifier, if known.
-    pub session_id: String,
     /// Human-readable stage description.
     pub stage: String,
 }
@@ -26,8 +24,6 @@ pub trait ActivityRuntime: Clone + Send + Sync + 'static {
     fn attempt(&self) -> u32;
     /// Configured maximum attempts (falls back to `default_max` when unset).
     fn max_attempts(&self, default_max: u32) -> u32;
-    /// Optional absolute activity deadline.
-    fn deadline(&self) -> Option<SystemTime>;
     /// Returns true if the activity or host has been cancelled.
     fn is_cancelled(&self) -> bool;
     /// Waits until the activity is cancelled.
@@ -37,8 +33,6 @@ pub trait ActivityRuntime: Clone + Send + Sync + 'static {
         &self,
         hb: ReviewerHeartbeat,
     ) -> impl std::future::Future<Output = ()> + Send;
-    /// Returns the last recorded heartbeat session ID, if any.
-    fn last_heartbeat_session_id(&self) -> String;
 }
 
 /// Production `ActivityRuntime` backed by Temporal's `ActivityContext`.
@@ -60,10 +54,6 @@ impl ActivityRuntime for TemporalActivityRuntime {
             .unwrap_or(default_max)
     }
 
-    fn deadline(&self) -> Option<SystemTime> {
-        self.0.info().deadline
-    }
-
     fn is_cancelled(&self) -> bool {
         self.0.is_cancelled()
     }
@@ -75,20 +65,9 @@ impl ActivityRuntime for TemporalActivityRuntime {
     async fn record_heartbeat(&self, hb: ReviewerHeartbeat) {
         let _ = self.0.record_heartbeat(hb).await;
     }
-
-    fn last_heartbeat_session_id(&self) -> String {
-        self.0
-            .heartbeat_details()
-            .deserialize::<ReviewerHeartbeat>()
-            .ok()
-            .flatten()
-            .map(|hb| hb.session_id)
-            .unwrap_or_default()
-    }
 }
 
 struct HeartbeatState {
-    session_id: String,
     stage: String,
     bg_task: Option<JoinHandle<()>>,
 }
@@ -103,16 +82,14 @@ pub struct HeartbeatReporter<R: ActivityRuntime> {
 
 impl<R: ActivityRuntime> HeartbeatReporter<R> {
     /// Starts background Temporal heartbeating and sends an initial heartbeat.
-    pub async fn start(runtime: R, session_id: String, stage: &str) -> Self {
+    pub async fn start(runtime: R, stage: &str) -> Self {
         runtime
             .record_heartbeat(ReviewerHeartbeat {
-                session_id: session_id.clone(),
                 stage: stage.to_string(),
             })
             .await;
 
         let state = Arc::new(Mutex::new(HeartbeatState {
-            session_id,
             stage: stage.to_string(),
             bg_task: None,
         }));
@@ -139,7 +116,6 @@ impl<R: ActivityRuntime> HeartbeatReporter<R> {
                 let snap = {
                     let guard = bg_state.lock().unwrap_or_else(PoisonError::into_inner);
                     ReviewerHeartbeat {
-                        session_id: guard.session_id.clone(),
                         stage: guard.stage.clone(),
                     }
                 };
@@ -156,41 +132,22 @@ impl<R: ActivityRuntime> HeartbeatReporter<R> {
         }
     }
 
-    /// Updates tracked session ID and stage message, nudging the heartbeat loop on session change.
-    pub fn note_progress(&self, session_id: &str, stage: &str) {
-        if self.stop.is_cancelled() {
+    /// Updates tracked stage message and nudges the background heartbeat loop on change.
+    pub fn note_progress(&self, stage: &str) {
+        if self.stop.is_cancelled() || stage.is_empty() {
             return;
         }
-        let session_changed = {
+        let changed = {
             let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            let changed = !session_id.is_empty() && session_id != guard.session_id;
-            if !session_id.is_empty() {
-                guard.session_id = session_id.to_string();
-            }
-            if !stage.is_empty() {
+            let changed = stage != guard.stage;
+            if changed {
                 guard.stage = stage.to_string();
             }
             changed
         };
-        if session_changed {
+        if changed {
             self.notify.notify_one();
         }
-    }
-
-    /// Clears the tracked session ID before a fresh-session fallback attempt.
-    pub async fn reset_session(&self, stage: &str) {
-        let hb = {
-            let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            guard.session_id.clear();
-            if !stage.is_empty() {
-                guard.stage = stage.to_string();
-            }
-            ReviewerHeartbeat {
-                session_id: String::new(),
-                stage: guard.stage.clone(),
-            }
-        };
-        self.runtime.record_heartbeat(hb).await;
     }
 
     /// Records one immediate heartbeat with `stage`.
@@ -201,7 +158,6 @@ impl<R: ActivityRuntime> HeartbeatReporter<R> {
                 guard.stage = stage.to_string();
             }
             ReviewerHeartbeat {
-                session_id: guard.session_id.clone(),
                 stage: guard.stage.clone(),
             }
         };
@@ -242,7 +198,6 @@ impl<R: ActivityRuntime> Drop for HeartbeatReporter<R> {
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::SystemTime;
 
     use super::*;
 
@@ -267,12 +222,6 @@ mod tests {
         }
         fn max_attempts(&self, default: u32) -> u32 {
             default
-        }
-        fn deadline(&self) -> Option<SystemTime> {
-            None
-        }
-        fn last_heartbeat_session_id(&self) -> String {
-            String::new()
         }
         async fn record_heartbeat(&self, _hb: ReviewerHeartbeat) {
             let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
@@ -301,7 +250,6 @@ mod tests {
                 second_entered: Arc::clone(&second_entered),
                 second_aborted: Arc::clone(&second_aborted),
             },
-            String::new(),
             "init",
         )
         .await;
@@ -309,8 +257,7 @@ mod tests {
 
         let stop = reporter.stop.clone();
         let state = Arc::clone(&reporter.state);
-        // Trigger a background heartbeat that blocks inside record_heartbeat, where stop.cancel() alone cannot exit.
-        reporter.note_progress("session-1", "running");
+        reporter.note_progress("running");
         tokio::time::timeout(Duration::from_secs(2), second_entered.notified())
             .await
             .expect("background task must enter second heartbeat");

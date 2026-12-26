@@ -1,4 +1,4 @@
-//! Shared domain DTOs, wire enums, validation helpers, URL resolution, and secret scanning.
+//! Shared domain DTOs, wire enums, validation, and text utilities.
 
 /// Implements `as_str`, `Display`, and `FromStr` for snake_case wire enums.
 #[macro_export]
@@ -45,13 +45,64 @@ pub mod finding;
 pub mod kb;
 pub mod lang;
 pub mod review;
-pub mod secrets;
 pub mod skill;
 pub mod temporal;
 #[cfg(feature = "temporal-client")]
 pub mod temporal_client;
-pub mod url;
 
 pub(crate) fn is_zero_i32(value: &i32) -> bool {
     *value == 0
+}
+
+/// Returns the longest valid UTF-8 prefix of `raw` with byte length at most `max_bytes`.
+pub fn truncate_utf8(raw: &str, max_bytes: usize) -> &str {
+    if raw.len() <= max_bytes {
+        return raw;
+    }
+    let mut cut = max_bytes;
+    while cut > 0 && !raw.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    &raw[..cut]
+}
+
+/// Normalizes untrusted inline text into a single line with safe quotes and optional byte limit.
+pub fn sanitize_inline(raw: &str, max_bytes: Option<usize>) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| match c {
+            '\r' | '\n' | '\t' => ' ',
+            '`' | '"' => '\'',
+            c if c.is_control() => ' ',
+            c => c,
+        })
+        .collect();
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    let Some(limit) = max_bytes else {
+        return collapsed;
+    };
+    if collapsed.len() <= limit {
+        return collapsed;
+    }
+    if limit <= 3 {
+        return truncate_utf8(&collapsed, limit).to_string();
+    }
+    format!("{}...", truncate_utf8(&collapsed, limit - 3))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncate_utf8_and_sanitize_inline_respect_char_boundaries() {
+        assert_eq!(truncate_utf8("héllo", 2), "h");
+        assert_eq!(truncate_utf8("héllo", 3), "hé");
+        assert_eq!(
+            sanitize_inline("  line1\n`code` \"q\"\x07\tline2  ", None),
+            "line1 'code' 'q' line2"
+        );
+        assert_eq!(sanitize_inline("abcdef", Some(5)), "ab...");
+        assert_eq!(sanitize_inline("abcdef", Some(3)), "abc");
+    }
 }

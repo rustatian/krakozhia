@@ -7,11 +7,8 @@ use serde::{Deserialize, Serialize};
 use crate::error::ApiError;
 use crate::is_zero_i32;
 
-const MAX_CODE_REFERENCES: usize = 12;
-const MAX_REFERENCE_SNIPPET_BYTES: usize = 8 * 1024;
-
 /// Cross-file code reference excerpt attached to a review finding.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ReviewFindingReference {
     /// Repository-relative file path.
     pub file_path: String,
@@ -170,9 +167,9 @@ impl_str_enum!(ReviewFindingHumanDecision, "human decision", {
 });
 
 /// Structured finding with triage and human fix-queue state.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewFinding {
-    /// Database row identifier.
+    /// Unique finding identifier within this review.
     pub id: i64,
     /// Owning audit identifier.
     pub audit_id: String,
@@ -180,8 +177,6 @@ pub struct ReviewFinding {
     pub review_id: String,
     /// Audited revision number.
     pub revision: i32,
-    /// Originating reviewer slug.
-    pub reviewer: String,
     /// Originating node key.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub node_key: String,
@@ -326,25 +321,17 @@ pub fn normalize_review_path(raw: &str) -> Result<String, ApiError> {
     Ok(stack.join("/"))
 }
 
-/// Validates and bounds cross-file code references attached to a finding.
+/// Validates cross-file code references attached to a finding without truncating excerpts.
 pub fn normalize_code_references(
     refs: &[ReviewFindingReference],
 ) -> Result<Vec<ReviewFindingReference>, ApiError> {
-    let mut out = Vec::with_capacity(refs.len().min(MAX_CODE_REFERENCES));
-    for item in refs.iter().take(MAX_CODE_REFERENCES) {
+    let mut out = Vec::with_capacity(refs.len());
+    for item in refs {
         let file_path = item.file_path.trim();
         if file_path.is_empty() {
             continue;
         }
         let clean_path = normalize_review_path(file_path)?;
-        let mut snippet = item.snippet.clone();
-        if snippet.len() > MAX_REFERENCE_SNIPPET_BYTES {
-            let mut cut = MAX_REFERENCE_SNIPPET_BYTES;
-            while !snippet.is_char_boundary(cut) {
-                cut -= 1;
-            }
-            snippet.truncate(cut);
-        }
         let start_line = item.start_line.max(0);
         let end_line = if item.end_line > 0 {
             item.end_line.max(start_line)
@@ -356,7 +343,7 @@ pub fn normalize_code_references(
             symbol: item.symbol.trim().to_string(),
             start_line,
             end_line,
-            snippet,
+            snippet: item.snippet.clone(),
         });
     }
     Ok(out)
@@ -383,14 +370,15 @@ mod tests {
     }
 
     #[test]
-    fn normalize_code_references_truncates_utf8_and_caps_count() {
+    fn normalize_code_references_preserves_full_references_and_clamps_lines() {
+        let long_snippet = "é".repeat(5000);
         let mut refs: Vec<ReviewFindingReference> = (0..15)
             .map(|i| ReviewFindingReference {
                 file_path: format!("src/f{i}.rs"),
                 symbol: " f ".to_string(),
                 start_line: -1,
                 end_line: 0,
-                snippet: "é".repeat(5000),
+                snippet: long_snippet.clone(),
             })
             .collect();
         refs.push(ReviewFindingReference {
@@ -401,10 +389,10 @@ mod tests {
             snippet: String::new(),
         });
         let out = normalize_code_references(&refs).unwrap();
-        assert_eq!(out.len(), MAX_CODE_REFERENCES);
+        assert_eq!(out.len(), 15);
         assert_eq!(out[0].symbol, "f");
         assert_eq!(out[0].start_line, 0);
         assert_eq!(out[0].end_line, 0);
-        assert!(out[0].snippet.len() <= MAX_REFERENCE_SNIPPET_BYTES);
+        assert_eq!(out[0].snippet, long_snippet);
     }
 }
