@@ -7,9 +7,7 @@ use krakozhia_protocol::audit::{
 use krakozhia_protocol::review::{ReviewDetail, ReviewStatus, ReviewSummary};
 
 use super::detail::DetailState;
-use super::guards::{
-    can_approve_detail, can_approve_summary, is_blocking_audit_status, is_review_closed,
-};
+use super::guards::{can_approve_detail, can_approve_summary, is_blocking_audit_status};
 use super::inbox::{InboxState, RunningPollUpdate};
 
 const ACTIVE_TICK_INTERVAL: Duration = Duration::from_millis(85);
@@ -109,7 +107,7 @@ fn rex_report(
 }
 
 fn detail_has_blocking_audit(detail: &ReviewDetail) -> bool {
-    !is_review_closed(detail.review.status)
+    !detail.review.status.is_closed()
         && detail
             .latest_audit
             .as_ref()
@@ -117,7 +115,7 @@ fn detail_has_blocking_audit(detail: &ReviewDetail) -> bool {
 }
 
 fn summary_has_blocking_audit(summary: &ReviewSummary) -> bool {
-    !is_review_closed(summary.review.status)
+    !summary.review.status.is_closed()
         && summary
             .audit_summary
             .as_ref()
@@ -231,7 +229,7 @@ fn derive_inbox_rex_status(reviews: &[ReviewSummary]) -> RexStatusReport {
         );
     }
     if let Some(failed) = reviews.iter().find(|summary| {
-        !is_review_closed(summary.review.status)
+        !summary.review.status.is_closed()
             && summary.audit_summary.as_ref().is_some_and(|audit| {
                 audit.status == ReviewAuditStatus::Failed || audit.failed_reviewers > 0
             })
@@ -243,7 +241,7 @@ fn derive_inbox_rex_status(reviews: &[ReviewSummary]) -> RexStatusReport {
         );
     }
     if let Some(blocked) = reviews.iter().find(|summary| {
-        !is_review_closed(summary.review.status)
+        !summary.review.status.is_closed()
             && (summary
                 .audit_summary
                 .as_ref()

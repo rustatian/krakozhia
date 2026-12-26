@@ -286,6 +286,13 @@ impl_str_enum!(ReviewAuditNodeKind, "audit node kind", {
     Synthesizer => "synthesizer",
 });
 
+impl ReviewAuditNodeKind {
+    /// Returns true when the node runs a general or specialist reviewer.
+    pub const fn is_reviewer(self) -> bool {
+        matches!(self, Self::Reviewer | Self::Specialist)
+    }
+}
+
 /// Compact audit progress summary attached to review list rows.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewAuditSummary {
@@ -628,6 +635,14 @@ mod tests {
         }
         assert!(ReviewAuditStatus::Completed.is_terminal());
         assert!(!ReviewAuditStatus::Reviewing.is_terminal());
+        for (kind, expected) in [
+            (ReviewAuditNodeKind::Planner, false),
+            (ReviewAuditNodeKind::Reviewer, true),
+            (ReviewAuditNodeKind::Specialist, true),
+            (ReviewAuditNodeKind::Synthesizer, false),
+        ] {
+            assert_eq!(kind.is_reviewer(), expected, "{kind}");
+        }
     }
 
     #[test]

@@ -59,10 +59,7 @@ pub(super) async fn run_push(
                 .get_state(id)
                 .await
                 .with_context(|| format!("load existing review {id}"))?;
-            if matches!(
-                current.detail.review.status,
-                ReviewStatus::Approved | ReviewStatus::Archived
-            ) {
+            if current.detail.review.status.is_closed() {
                 bail!("cannot push a revision to closed review {id}");
             }
             if current.phase == ReviewPhase::Reviewing {

@@ -51,6 +51,13 @@ impl_str_enum!(ReviewStatus, "review status", {
     Archived => "archived",
 });
 
+impl ReviewStatus {
+    /// Returns true when the review is approved or archived.
+    pub const fn is_closed(self) -> bool {
+        matches!(self, Self::Approved | Self::Archived)
+    }
+}
+
 /// Origin of a review snapshot.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -193,4 +200,22 @@ pub struct RevisionSnapshotMeta {
     pub tracked_file_count: usize,
     #[serde(default)]
     pub skipped_repo_files: usize,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn review_status_is_closed_matches_terminal_states() {
+        let cases = [
+            (ReviewStatus::Open, false),
+            (ReviewStatus::ChangesRequested, false),
+            (ReviewStatus::Approved, true),
+            (ReviewStatus::Archived, true),
+        ];
+        for (status, expected) in cases {
+            assert_eq!(status.is_closed(), expected, "{status}");
+        }
+    }
 }

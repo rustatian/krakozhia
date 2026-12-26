@@ -369,12 +369,8 @@ impl StatusFilter {
     const fn list_scope(self) -> ReviewListScope {
         match self {
             Self::All => ReviewListScope::RunningAndCompleted,
-            Self::Exact(ReviewStatus::Approved | ReviewStatus::Archived) => {
-                ReviewListScope::CompletedOnly
-            }
-            Self::Active | Self::Exact(ReviewStatus::Open | ReviewStatus::ChangesRequested) => {
-                ReviewListScope::RunningOnly
-            }
+            Self::Exact(status) if status.is_closed() => ReviewListScope::CompletedOnly,
+            Self::Active | Self::Exact(_) => ReviewListScope::RunningOnly,
         }
     }
 

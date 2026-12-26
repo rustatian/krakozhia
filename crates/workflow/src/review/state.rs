@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Utc};
 use krakozhia_protocol::audit::{
-    ReviewAudit, ReviewAuditDetailResponse, ReviewAuditMode, ReviewAuditNodeKind,
-    ReviewAuditRunStatus, ReviewAuditStatus, ReviewAuditSummary,
+    ReviewAudit, ReviewAuditDetailResponse, ReviewAuditMode, ReviewAuditRunStatus,
+    ReviewAuditStatus, ReviewAuditSummary,
 };
 use krakozhia_protocol::finding::{ReviewFindingHumanDecision, ReviewFindingTriageStatus};
 use krakozhia_protocol::review::{ReviewRevision, ReviewRevisionInfo, ReviewStatus, ReviewSummary};
@@ -37,10 +37,7 @@ pub(crate) struct EnqueueAuditRequest {
 
 impl ReviewWorkflow {
     pub(crate) fn is_closed(&self) -> bool {
-        matches!(
-            self.detail.review.status,
-            ReviewStatus::Approved | ReviewStatus::Archived
-        )
+        self.detail.review.status.is_closed()
     }
 
     pub(crate) fn sync_memo_sync(&self, ctx: &mut SyncWorkflowContext<Self>) {
@@ -210,11 +207,7 @@ impl ReviewWorkflow {
             let mut done_reviewers = 0i32;
             let mut failed_reviewers = 0i32;
             for run in &detail.runs {
-                if matches!(
-                    run.node_kind,
-                    ReviewAuditNodeKind::Reviewer | ReviewAuditNodeKind::Specialist
-                ) && run.status != ReviewAuditRunStatus::Skipped
-                {
+                if run.node_kind.is_reviewer() && run.status != ReviewAuditRunStatus::Skipped {
                     total_reviewers += 1;
                     match run.status {
                         ReviewAuditRunStatus::Completed => done_reviewers += 1,

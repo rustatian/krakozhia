@@ -4,10 +4,6 @@ use krakozhia_protocol::finding::{
 };
 use krakozhia_protocol::review::{ReviewDetail, ReviewStatus, ReviewSummary};
 
-pub fn is_review_closed(status: ReviewStatus) -> bool {
-    matches!(status, ReviewStatus::Approved | ReviewStatus::Archived)
-}
-
 pub fn is_blocking_audit_status(status: ReviewAuditStatus) -> bool {
     matches!(
         status,
@@ -75,7 +71,7 @@ pub fn send_confirmed_block_reason(
             "Wait for audit triage before sending.",
         ));
     }
-    if is_review_closed(review_status) {
+    if review_status.is_closed() {
         return Some(SendConfirmedBlock::Warning(
             "Cannot send findings for a closed review.",
         ));
@@ -124,7 +120,7 @@ pub(super) fn can_approve_detail(detail: &ReviewDetail) -> bool {
 }
 
 pub fn approve_summary_disabled_reason(summary: &ReviewSummary) -> Option<&'static str> {
-    if is_review_closed(summary.review.status) {
+    if summary.review.status.is_closed() {
         return Some("Review is already closed.");
     }
     summary.audit_summary.as_ref().and_then(|audit| {

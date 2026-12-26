@@ -6,12 +6,11 @@ license.workspace = true
 
 [features]
 default = []
-test-support = ["tokio/macros", "tokio/rt-multi-thread"]
+test-support = []
 
 [dependencies]
 anyhow.workspace = true
 axum.workspace = true
-chrono.workspace = true
 futures.workspace = true
 hex.workspace = true
 krakozhia-protocol = { path = "../protocol" }

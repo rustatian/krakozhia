@@ -3,8 +3,8 @@ use krakozhia_protocol::review::ReviewStatus;
 use ktui::state::{
     AppState, ConfirmSendConfirmedModal, DetailState, DetailTab, FindingsPane, InboxStatusFilter,
     ModalState, Route, SendConfirmedBlock, ToastLevel, approve_summary_disabled_reason,
-    build_review_graph_layout, is_blocking_audit_status, is_review_closed,
-    send_confirmed_block_reason, sorted_confirmed_finding_ids,
+    build_review_graph_layout, is_blocking_audit_status, send_confirmed_block_reason,
+    sorted_confirmed_finding_ids,
 };
 
 use super::RuntimeEffect;
@@ -176,7 +176,7 @@ fn handle_inbox_key(state: &mut AppState, key: KeyEvent, effects: &mut Vec<Runti
     let Some(summary) = state.inbox.selected_review() else {
         return;
     };
-    let closed = is_review_closed(summary.review.status);
+    let closed = summary.review.status.is_closed();
     match key.code {
         KeyCode::Enter => {
             let review_id = summary.review.id.clone();

@@ -51,13 +51,6 @@ impl GraphLayout {
     }
 }
 
-const fn is_reviewer_kind(kind: ReviewAuditNodeKind) -> bool {
-    matches!(
-        kind,
-        ReviewAuditNodeKind::Reviewer | ReviewAuditNodeKind::Specialist
-    )
-}
-
 const fn stage_bucket(kind: ReviewAuditNodeKind) -> usize {
     match kind {
         ReviewAuditNodeKind::Planner => 0,
@@ -90,7 +83,7 @@ fn effective_raw_finding_count(run: &ReviewAuditRun, audit: &ReviewAuditDetailRe
     if run.raw_finding_count > 0 {
         return run.raw_finding_count;
     }
-    if is_reviewer_kind(run.node_kind) {
+    if run.node_kind.is_reviewer() {
         let key = run.node_key.trim();
         return audit
             .findings
@@ -156,7 +149,7 @@ pub fn build_review_graph_layout(audit: &ReviewAuditDetailResponse) -> GraphLayo
                 ReviewAuditRunStatus::Cancelled => {}
             }
             let raw_count = effective_raw_finding_count(run, audit);
-            if is_reviewer_kind(run.node_kind) {
+            if run.node_kind.is_reviewer() {
                 layout.raw_findings += raw_count;
             }
             nodes.push(GraphNodeView {
@@ -169,7 +162,7 @@ pub fn build_review_graph_layout(audit: &ReviewAuditDetailResponse) -> GraphLayo
                 raw_finding_count: raw_count,
                 note: node_status_note(run),
                 can_filter_findings: run.status == ReviewAuditRunStatus::Completed
-                    && is_reviewer_kind(run.node_kind),
+                    && run.node_kind.is_reviewer(),
                 column: col_index,
                 row: row_index,
                 started_at: run.started_at.map(|ts| ts.timestamp()),

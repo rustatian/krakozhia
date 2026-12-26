@@ -372,12 +372,7 @@ fn node_status_glyph(status: ReviewAuditRunStatus, spinner: char) -> char {
 fn shows_finding_count(node: &GraphNodeView) -> bool {
     node.raw_finding_count > 0
         || (node.status == ReviewAuditRunStatus::Completed
-            && matches!(
-                node.node_kind,
-                ReviewAuditNodeKind::Reviewer
-                    | ReviewAuditNodeKind::Specialist
-                    | ReviewAuditNodeKind::Synthesizer
-            ))
+            && (node.node_kind.is_reviewer() || node.node_kind == ReviewAuditNodeKind::Synthesizer))
 }
 
 fn format_finding_badge(count: i32, compact: bool) -> String {
