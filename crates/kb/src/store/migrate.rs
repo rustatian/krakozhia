@@ -7,13 +7,18 @@ use sqlx::{Connection, Executor};
 
 use super::{Store, StoreError};
 
-const MIGRATIONS: &[(&str, &str)] = &[(
-    "044_kb_schema.sql",
-    include_str!("migrations/044_kb_schema.sql"),
-)];
+struct Migration {
+    version: &'static str,
+    sql: &'static str,
+}
+
+const MIGRATIONS: &[Migration] = &[Migration {
+    version: "044_kb_schema.sql",
+    sql: include_str!("migrations/044_kb_schema.sql"),
+}];
 
 impl Store {
-    /// Applies embedded SQL migrations in filename order under a schema-scoped advisory lock.
+    /// Applies embedded SQL migrations in order under a schema-scoped advisory lock.
     pub async fn migrate(&self) -> Result<(), StoreError> {
         let mut conn = self.pool.acquire().await?;
         conn.close_on_drop();
@@ -57,26 +62,28 @@ async fn apply_migrations(conn: &mut PgConnection) -> Result<(), StoreError> {
     )
     .await?;
 
-    for &(version, sql) in MIGRATIONS {
-        let (exists,): (bool,) =
-            sqlx::query_as("SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = $1)")
-                .bind(version)
-                .fetch_one(&mut *conn)
-                .await?;
+    for migration in MIGRATIONS {
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = $1)",
+        )
+        .bind(migration.version)
+        .fetch_one(&mut *conn)
+        .await?;
         if exists {
             continue;
         }
 
         let mut tx = conn.begin().await?;
-        if let Err(err) = sqlx::raw_sql(sql).execute(&mut *tx).await {
-            let _ = tx.rollback().await;
-            return Err(StoreError::Database(err));
+        let applied = async {
+            sqlx::raw_sql(migration.sql).execute(&mut *tx).await?;
+            sqlx::query("INSERT INTO schema_migrations (version) VALUES ($1)")
+                .bind(migration.version)
+                .execute(&mut *tx)
+                .await?;
+            Ok::<_, sqlx::Error>(())
         }
-        if let Err(err) = sqlx::query("INSERT INTO schema_migrations (version) VALUES ($1)")
-            .bind(version)
-            .execute(&mut *tx)
-            .await
-        {
+        .await;
+        if let Err(err) = applied {
             let _ = tx.rollback().await;
             return Err(StoreError::Database(err));
         }
@@ -98,13 +105,12 @@ mod tests {
             .await
             .expect("second migrate call must be idempotent");
 
-        let tables: Vec<(String,)> = sqlx::query_as(
+        let names: Vec<String> = sqlx::query_scalar(
             "SELECT tablename FROM pg_tables WHERE schemaname = current_schema() ORDER BY tablename",
         )
         .fetch_all(db.store.pool())
         .await
         .expect("list tables");
-        let names: Vec<&str> = tables.iter().map(|(t,)| t.as_str()).collect();
         assert_eq!(
             names,
             vec![

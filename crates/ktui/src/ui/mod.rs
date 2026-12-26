@@ -1,12 +1,15 @@
-pub mod findings;
-pub mod graph;
-pub mod header;
-pub mod highlight;
-pub mod inbox;
-pub mod markdown;
-pub mod modals;
-pub mod overview;
-pub mod theme;
+mod findings;
+mod graph;
+mod header;
+mod highlight;
+mod inbox;
+mod markdown;
+mod modals;
+mod overview;
+mod theme;
+
+pub use highlight::warm_engine;
+pub use theme::sanitize_terminal_text;
 
 use chrono::{DateTime, Utc};
 use ratatui::Frame;
@@ -15,11 +18,20 @@ use ratatui::text::Line;
 
 use crate::state::{AppState, DetailTab, Route};
 
-/// Maximum scroll bounds returned by `ui::render` for clamping keyboard scroll offsets.
+/// Maximum scroll bounds from `ui::render` for clamping scroll offsets.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct UiLayout {
     pub findings_detail_max_scroll: Option<usize>,
     pub overview_max_scroll: Option<usize>,
+}
+
+#[derive(Clone, Copy)]
+struct RenderKeyRef<'a> {
+    id: &'a str,
+    rev_or_finding: i64,
+    updated_at: Option<DateTime<Utc>>,
+    width: u16,
+    content_hash: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,19 +44,12 @@ struct RenderKey {
 }
 
 impl RenderKey {
-    fn matches(
-        &self,
-        id: &str,
-        rev_or_finding: i64,
-        updated_at: Option<DateTime<Utc>>,
-        width: u16,
-        content_hash: u64,
-    ) -> bool {
-        self.id == id
-            && self.rev_or_finding == rev_or_finding
-            && self.updated_at == updated_at
-            && self.width == width
-            && self.content_hash == content_hash
+    fn matches(&self, other: RenderKeyRef<'_>) -> bool {
+        self.id == other.id
+            && self.rev_or_finding == other.rev_or_finding
+            && self.updated_at == other.updated_at
+            && self.width == other.width
+            && self.content_hash == other.content_hash
     }
 }
 
@@ -64,23 +69,11 @@ struct CacheSlot {
 }
 
 impl CacheSlot {
-    fn get_or_build<F>(
-        &mut self,
-        id: &str,
-        rev_or_finding: i64,
-        updated_at: Option<DateTime<Utc>>,
-        width: u16,
-        content_hash: u64,
-        build: F,
-    ) -> &[Line<'static>]
+    fn get_or_build<F>(&mut self, key: RenderKeyRef<'_>, build: F) -> &[Line<'static>]
     where
         F: FnOnce() -> Vec<Line<'static>>,
     {
-        let hit = self.entry.as_ref().is_some_and(|e| {
-            e.key
-                .matches(id, rev_or_finding, updated_at, width, content_hash)
-        });
-        if hit {
+        if self.entry.as_ref().is_some_and(|e| e.key.matches(key)) {
             #[cfg(test)]
             {
                 self.hits += 1;
@@ -96,11 +89,11 @@ impl CacheSlot {
             .entry
             .get_or_insert_with(|| CachedEntry {
                 key: RenderKey {
-                    id: id.to_string(),
-                    rev_or_finding,
-                    updated_at,
-                    width,
-                    content_hash,
+                    id: key.id.to_string(),
+                    rev_or_finding: key.rev_or_finding,
+                    updated_at: key.updated_at,
+                    width: key.width,
+                    content_hash: key.content_hash,
                 },
                 value: build(),
             })
@@ -108,7 +101,7 @@ impl CacheSlot {
     }
 }
 
-/// Reusable render cache owned by the runtime loop to avoid re-highlighting on ticks or scrolls.
+/// Render cache that avoids re-highlighting on ticks and scrolls.
 #[derive(Debug, Default)]
 pub struct RenderCache {
     finding_detail: CacheSlot,
@@ -129,11 +122,13 @@ impl RenderCache {
         F: FnOnce() -> Vec<Line<'static>>,
     {
         self.finding_detail.get_or_build(
-            audit_id,
-            finding_id,
-            Some(updated_at),
-            width,
-            content_hash,
+            RenderKeyRef {
+                id: audit_id,
+                rev_or_finding: finding_id,
+                updated_at: Some(updated_at),
+                width,
+                content_hash,
+            },
             build,
         )
     }
@@ -150,23 +145,23 @@ impl RenderCache {
         F: FnOnce() -> Vec<Line<'static>>,
     {
         self.overview.get_or_build(
-            review_id,
-            i64::from(revision),
-            None,
-            width,
-            content_hash,
+            RenderKeyRef {
+                id: review_id,
+                rev_or_finding: i64::from(revision),
+                updated_at: None,
+                width,
+                content_hash,
+            },
             build,
         )
     }
 }
 
 pub(super) fn inset_body(area: Rect) -> Rect {
-    let horizontal = if area.width >= 100 {
-        2
-    } else if area.width >= 84 {
-        1
-    } else {
-        0
+    let horizontal = match area.width {
+        100.. => 2,
+        84..100 => 1,
+        _ => 0,
     };
     let vertical = u16::from(area.height >= 26);
     area.inner(Margin {
@@ -175,13 +170,11 @@ pub(super) fn inset_body(area: Rect) -> Rect {
     })
 }
 
-/// Renders the active screen, footer, and any open modal overlay using a fresh temporary cache.
 pub fn render(frame: &mut Frame<'_>, state: &AppState) -> UiLayout {
     let mut cache = RenderCache::default();
     render_with_cache(frame, state, &mut cache)
 }
 
-/// Renders the active screen, footer, and any open modal overlay while reusing `cache`.
 pub fn render_with_cache(
     frame: &mut Frame<'_>,
     state: &AppState,

@@ -4,12 +4,6 @@ use krakozhia_protocol::finding::{
 };
 use krakozhia_protocol::review::{ReviewDetail, ReviewStatus, ReviewSummary};
 
-/// Returns true when a review is closed (`Approved` or `Archived`) and its workflow has completed.
-pub fn is_review_closed(status: ReviewStatus) -> bool {
-    matches!(status, ReviewStatus::Approved | ReviewStatus::Archived)
-}
-
-/// Returns true when an audit status blocks approving the review.
 pub fn is_blocking_audit_status(status: ReviewAuditStatus) -> bool {
     matches!(
         status,
@@ -17,15 +11,21 @@ pub fn is_blocking_audit_status(status: ReviewAuditStatus) -> bool {
     )
 }
 
-/// Returns true when a finding is active in the main findings view.
-pub fn is_actionable_finding(finding: &ReviewFinding) -> bool {
+pub(super) fn finding_matches_node_filter(finding: &ReviewFinding, filter_node_key: &str) -> bool {
+    finding.node_key.trim() == filter_node_key
+        || finding
+            .found_by_nodes
+            .iter()
+            .any(|node| node.trim() == filter_node_key)
+}
+
+pub(super) fn is_actionable_finding(finding: &ReviewFinding) -> bool {
     finding.duplicate_of_id.is_none()
         && finding.fixed_in_revision == 0
         && (finding.triage_status != ReviewFindingTriageStatus::Dismissed
             || finding.human_decision == ReviewFindingHumanDecision::Approved)
 }
 
-/// Returns sorted IDs of actionable confirmed findings.
 pub fn sorted_confirmed_finding_ids(findings: &[ReviewFinding]) -> Vec<i64> {
     let mut ids: Vec<i64> = findings
         .iter()
@@ -38,30 +38,26 @@ pub fn sorted_confirmed_finding_ids(findings: &[ReviewFinding]) -> Vec<i64> {
     ids
 }
 
-/// Returns true when an audit's findings are cleared from the default list.
-pub fn is_audit_findings_cleared(status: ReviewAuditStatus) -> bool {
+pub(crate) fn is_audit_findings_cleared(status: ReviewAuditStatus) -> bool {
     matches!(
         status,
         ReviewAuditStatus::FixesApproved | ReviewAuditStatus::Completed
     )
 }
 
-/// Returns true when a finding is visible in the default `2:Findings` view.
-pub fn is_finding_visible_by_default(
+pub(crate) fn is_finding_visible_by_default(
     audit_status: ReviewAuditStatus,
     finding: &ReviewFinding,
 ) -> bool {
     !is_audit_findings_cleared(audit_status) && is_actionable_finding(finding)
 }
 
-/// Blocking reason and severity returned when `S:Send Confirmed` cannot run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SendConfirmedBlock {
     Info(&'static str),
     Warning(&'static str),
 }
 
-/// Returns the blocking reason when `S:Send Confirmed` cannot send findings for the audit.
 pub fn send_confirmed_block_reason(
     review_status: ReviewStatus,
     audit_status: ReviewAuditStatus,
@@ -75,7 +71,7 @@ pub fn send_confirmed_block_reason(
             "Wait for audit triage before sending.",
         ));
     }
-    if is_review_closed(review_status) {
+    if review_status.is_closed() {
         return Some(SendConfirmedBlock::Warning(
             "Cannot send findings for a closed review.",
         ));
@@ -91,48 +87,52 @@ pub fn send_confirmed_block_reason(
     None
 }
 
-/// Returns the blocking reason when review approval must stay disabled.
-pub fn approve_disabled_reason(detail: &ReviewDetail) -> Option<&'static str> {
-    if detail.review.status == ReviewStatus::Archived {
-        return Some("Cannot approve an archived review.");
+fn current_rev_audit_approve_block(
+    current_revision: i32,
+    audit_revision: i32,
+    status: ReviewAuditStatus,
+) -> Option<&'static str> {
+    if audit_revision != current_revision {
+        return None;
     }
-    if let Some(audit) = detail
-        .latest_audit
-        .as_ref()
-        .filter(|a| a.audit.revision == detail.review.current_revision)
-    {
-        if is_blocking_audit_status(audit.audit.status) {
-            return Some("Wait for or cancel the running audit before approving.");
-        }
-        if audit.audit.status == ReviewAuditStatus::FixesApproved {
-            return Some("Wait for the approved fixes revision before approving.");
-        }
+    if is_blocking_audit_status(status) {
+        return Some("Wait for the running audit before approving.");
+    }
+    if status == ReviewAuditStatus::FixesApproved {
+        return Some("Wait for the approved fixes revision before approving.");
     }
     None
 }
 
-/// Returns the blocking reason when inbox approval must stay disabled.
+pub(super) fn can_approve_detail(detail: &ReviewDetail) -> bool {
+    !detail.review.status.is_closed()
+        && detail
+            .latest_audit
+            .as_ref()
+            .and_then(|a| {
+                current_rev_audit_approve_block(
+                    detail.review.current_revision,
+                    a.audit.revision,
+                    a.audit.status,
+                )
+            })
+            .is_none()
+}
+
 pub fn approve_summary_disabled_reason(summary: &ReviewSummary) -> Option<&'static str> {
-    if is_review_closed(summary.review.status) {
+    if summary.review.status.is_closed() {
         return Some("Review is already closed.");
     }
-    if let Some(audit) = summary
-        .audit_summary
-        .as_ref()
-        .filter(|audit| audit.revision == summary.review.current_revision)
-    {
-        if is_blocking_audit_status(audit.status) {
-            return Some("Wait for the running audit before approving.");
-        }
-        if audit.status == ReviewAuditStatus::FixesApproved {
-            return Some("Wait for the approved fixes revision before approving.");
-        }
-    }
-    None
+    summary.audit_summary.as_ref().and_then(|audit| {
+        current_rev_audit_approve_block(
+            summary.review.current_revision,
+            audit.revision,
+            audit.status,
+        )
+    })
 }
 
-/// Returns true when the inline Approve action can appear on an inbox row.
-pub fn can_approve_summary(summary: &ReviewSummary) -> bool {
+pub(crate) fn can_approve_summary(summary: &ReviewSummary) -> bool {
     approve_summary_disabled_reason(summary).is_none()
 }
 
@@ -310,11 +310,43 @@ mod tests {
                 true,
             ),
             (
-                "archived review blocks approve",
+                "archived review beats blocking audit",
                 ReviewStatus::Archived,
                 2,
                 Some((2, ReviewAuditStatus::Reviewing)),
-                Some("Cannot approve an archived review."),
+                Some("Review is already closed."),
+                false,
+            ),
+            (
+                "archived review with completed audit blocks approve",
+                ReviewStatus::Archived,
+                2,
+                Some((2, ReviewAuditStatus::Completed)),
+                Some("Review is already closed."),
+                false,
+            ),
+            (
+                "archived review without audit blocks approve",
+                ReviewStatus::Archived,
+                2,
+                None,
+                Some("Review is already closed."),
+                false,
+            ),
+            (
+                "approved review with completed audit blocks approve",
+                ReviewStatus::Approved,
+                2,
+                Some((2, ReviewAuditStatus::Completed)),
+                Some("Review is already closed."),
+                false,
+            ),
+            (
+                "approved review without audit blocks approve",
+                ReviewStatus::Approved,
+                2,
+                None,
+                Some("Review is already closed."),
                 false,
             ),
             (
@@ -322,7 +354,7 @@ mod tests {
                 ReviewStatus::Open,
                 2,
                 Some((2, ReviewAuditStatus::AwaitingTriage)),
-                Some("Wait for or cancel the running audit before approving."),
+                Some("Wait for the running audit before approving."),
                 false,
             ),
             (
@@ -342,7 +374,14 @@ mod tests {
                 true,
             ),
         ];
-        for (name, status, current_revision, audit_info, expected_reason, expected_summary) in cases
+        for (
+            name,
+            status,
+            current_revision,
+            audit_info,
+            expected_summary_reason,
+            expected_allowed,
+        ) in cases
         {
             let detail = ReviewDetail {
                 review: Review {
@@ -360,7 +399,7 @@ mod tests {
                 }),
                 ..Default::default()
             };
-            assert_eq!(approve_disabled_reason(&detail), expected_reason, "{name}");
+            assert_eq!(can_approve_detail(&detail), expected_allowed, "{name}");
 
             let summary = ReviewSummary {
                 review: Review {
@@ -375,7 +414,12 @@ mod tests {
                 }),
                 ..Default::default()
             };
-            assert_eq!(can_approve_summary(&summary), expected_summary, "{name}");
+            assert_eq!(
+                approve_summary_disabled_reason(&summary),
+                expected_summary_reason,
+                "{name}"
+            );
+            assert_eq!(can_approve_summary(&summary), expected_allowed, "{name}");
         }
     }
 }

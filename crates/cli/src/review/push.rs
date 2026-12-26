@@ -14,10 +14,16 @@ use uuid::Uuid;
 
 use super::duration::parse_duration;
 use super::watch::{poll_until, write_timeout_json};
-use super::{PushArgs, parse_review_id, print_state_summary, read_bounded_utf8};
+use super::{PushArgs, parse_review_id, read_bounded_utf8, write_state_output};
 use crate::gitdiff::{ReviewOptions, collect_review_snapshot, evaluate_diff_gate};
+use crate::non_empty;
 
 pub(super) const MAX_MARKDOWN_FLAG_BYTES: usize = 256 * 1024;
+
+struct PushTarget {
+    review_id: String,
+    revision: i32,
+}
 
 pub(super) async fn run_push(
     args: PushArgs,
@@ -26,19 +32,10 @@ pub(super) async fn run_push(
     artifacts: &ArtifactStore,
     stdout: &mut (dyn Write + Send),
 ) -> Result<()> {
-    let model_override = args
-        .model
-        .as_deref()
-        .map(str::trim)
-        .filter(|m| !m.is_empty())
-        .map(|m| resolve_model_config(Some(m)));
+    let model_override = non_empty(args.model.as_deref()).map(|m| resolve_model_config(Some(m)));
     let fixed_finding_ids = parse_id_list(&args.fixed)?;
     let timeout = parse_duration(&args.timeout)?;
-    let existing_id = args
-        .review
-        .as_deref()
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
+    let existing_id = non_empty(args.review.as_deref())
         .map(parse_review_id)
         .transpose()?;
     let step_summary_md = args
@@ -56,37 +53,45 @@ pub(super) async fn run_push(
         }
     }
 
-    let (review_id, revision) = match &existing_id {
+    let target = match &existing_id {
         Some(id) => {
             let current = temporal
                 .get_state(id)
                 .await
                 .with_context(|| format!("load existing review {id}"))?;
-            if matches!(
-                current.detail.review.status,
-                ReviewStatus::Approved | ReviewStatus::Archived
-            ) {
+            if current.detail.review.status.is_closed() {
                 bail!("cannot push a revision to closed review {id}");
             }
             if current.phase == ReviewPhase::Reviewing {
                 bail!("cannot push a revision while review {id} has an active audit");
             }
-            (id.clone(), current.detail.review.current_revision + 1)
+            PushTarget {
+                review_id: id.clone(),
+                revision: current.detail.review.current_revision + 1,
+            }
         }
         None => {
             let short = &Uuid::new_v4().simple().to_string()[..12];
-            (format!("rev-{short}"), 1)
+            PushTarget {
+                review_id: format!("rev-{short}"),
+                revision: 1,
+            }
         }
     };
 
-    let summary_md = if let Some(path) = args.summary_file.clone() {
-        read_optional_file_async(Some(path), "--summary-file").await?
-    } else {
-        args.summary
+    let summary_md = match non_empty(args.summary_file.as_deref()) {
+        Some(path) => {
+            let path = path.to_string();
+            tokio::task::spawn_blocking(move || read_markdown_file(&path, "--summary-file"))
+                .await
+                .context("join markdown flag reader")??
+        }
+        None => args
+            .summary
             .as_deref()
             .map(str::trim)
             .unwrap_or_default()
-            .to_string()
+            .to_string(),
     };
 
     let snap = collect_review_snapshot(&ReviewOptions {
@@ -102,7 +107,8 @@ pub(super) async fn run_push(
     let gate = evaluate_diff_gate(&snap.snapshot_input.meta.changed_files);
 
     let attempt = &Uuid::new_v4().simple().to_string()[..12];
-    let snapshot_key = ArtifactKey::revision_snapshot_attempt(&review_id, revision, attempt)?;
+    let snapshot_key =
+        ArtifactKey::revision_snapshot_attempt(&target.review_id, target.revision, attempt)?;
     let archive_bytes = pack_repo_snapshot_tar_zst_async(snap.snapshot_input)
         .await
         .context("pack full-repo snapshot")?;
@@ -114,7 +120,7 @@ pub(super) async fn run_push(
     let mut state = match existing_id {
         Some(id) => {
             let input = PushRevisionInput {
-                expected_revision: Some(revision),
+                expected_revision: Some(target.revision),
                 title: args.title.unwrap_or_default(),
                 base_sha: snap.base_sha,
                 head_sha: snap.head_sha,
@@ -142,7 +148,7 @@ pub(super) async fn run_push(
         None => {
             let now = Utc::now();
             let input = ReviewWorkflowInput {
-                review_id: review_id.clone(),
+                review_id: target.review_id.clone(),
                 project: snap.project.clone(),
                 repo_full_name: snap.repo_full_name.clone(),
                 title: snap.title.clone(),
@@ -161,7 +167,7 @@ pub(super) async fn run_push(
             };
             let initial_memo = ReviewSummary {
                 review: Review {
-                    id: review_id.clone(),
+                    id: target.review_id.clone(),
                     project: snap.project,
                     repo_full_name: snap.repo_full_name,
                     title: snap.title,
@@ -185,32 +191,28 @@ pub(super) async fn run_push(
                 if should_delete_snapshot_on_error(&err) {
                     let _ = artifacts.delete_key(&snapshot_key).await;
                 }
-                return Err(err).with_context(|| format!("start ReviewWorkflow for {review_id}"));
+                return Err(err)
+                    .with_context(|| format!("start ReviewWorkflow for {}", target.review_id));
             }
             temporal
-                .get_state(&review_id)
+                .get_state(&target.review_id)
                 .await
-                .with_context(|| format!("query initial state for {review_id}"))?
+                .with_context(|| format!("query initial state for {}", target.review_id))?
         }
     };
 
     if !args.no_wait {
-        if let Some(waited) = poll_until(&review_id, temporal, timeout, |s| {
+        let Some(waited) = poll_until(&target.review_id, temporal, timeout, |s| {
             s.phase != ReviewPhase::Reviewing
         })
         .await?
-        {
-            state = waited;
-        } else {
-            return write_timeout_json(stdout, &review_id);
-        }
+        else {
+            return write_timeout_json(stdout, &target.review_id);
+        };
+        state = waited;
     }
 
-    if args.json {
-        writeln!(stdout, "{}", serde_json::to_string_pretty(&state)?)?;
-        return Ok(());
-    }
-    print_state_summary(stdout, &state)
+    write_state_output(stdout, &state, args.json)
 }
 
 pub(super) const fn should_delete_snapshot_on_error(err: &TemporalClientError) -> bool {
@@ -227,7 +229,7 @@ pub(super) const fn should_delete_snapshot_on_error(err: &TemporalClientError) -
 }
 
 pub(super) fn resolve_model_config(override_model: Option<&str>) -> ReviewModelConfig {
-    let Some(model) = override_model.map(str::trim).filter(|v| !v.is_empty()) else {
+    let Some(model) = non_empty(override_model) else {
         return ReviewModelConfig::default();
     };
     ReviewModelConfig {
@@ -235,15 +237,6 @@ pub(super) fn resolve_model_config(override_model: Option<&str>) -> ReviewModelC
         reviewer_model: model.to_string(),
         synthesizer_model: model.to_string(),
     }
-}
-
-async fn read_optional_file_async(path: Option<String>, flag_name: &'static str) -> Result<String> {
-    let Some(raw_path) = path.map(|v| v.trim().to_string()).filter(|v| !v.is_empty()) else {
-        return Ok(String::new());
-    };
-    tokio::task::spawn_blocking(move || read_markdown_file(&raw_path, flag_name))
-        .await
-        .context("join markdown flag reader")?
 }
 
 pub(super) fn read_markdown_file(raw_path: &str, flag_name: &str) -> Result<String> {

@@ -22,6 +22,7 @@ use krakozhia_protocol::temporal::{
 
 use super::ReviewWorkflow;
 use super::render::render_prior_triage_summary;
+use super::state::AuditedSnapshotBaseline;
 use crate::audit_pass::{AuditOpError, AuditOps, execute_audit_pass};
 
 struct FakeAuditOps {
@@ -259,10 +260,11 @@ async fn full_lifecycle_triage_validators_memo_gating_and_delta_push() {
     let wf = ops.wf.borrow();
     assert_eq!(wf.derive_phase(), ReviewPhase::AwaitingTriage);
     assert_eq!(
-        wf.last_audited_baseline
-            .as_ref()
-            .map(|b| (b.revision, b.snapshot_key.as_str())),
-        Some((1, "reviews/rev-test1/rev-1-a1.tar.zst"))
+        wf.last_audited_baseline,
+        Some(AuditedSnapshotBaseline {
+            revision: 1,
+            snapshot_key: "reviews/rev-test1/rev-1-a1.tar.zst".to_string(),
+        })
     );
     let audit = wf.detail.latest_audit.as_ref().unwrap();
     assert_eq!(audit.findings.len(), 3);
@@ -347,7 +349,7 @@ async fn full_lifecycle_triage_validators_memo_gating_and_delta_push() {
         ReviewFindingHumanDecision::Approved
     );
 
-    // Push Revision 2 with fixed finding #1 -> starts Delta audit with sanitized PRIOR_TRIAGE.md.
+    // Pushing Revision 2 with fixed finding #1 starts a Delta audit with sanitized PRIOR_TRIAGE.md.
     let rev2 = PushRevisionInput {
         expected_revision: Some(2),
         head_sha: "head2".to_string(),
@@ -456,10 +458,11 @@ async fn tiny_diff_and_cancel_and_status_guards_work() {
         let wf = ops.wf.borrow();
         assert_eq!(wf.derive_phase(), ReviewPhase::AwaitingHuman);
         assert_eq!(
-            wf.last_audited_baseline
-                .as_ref()
-                .map(|b| (b.revision, b.snapshot_key.as_str())),
-            Some((1, "reviews/rev-test1/rev-1-a1.tar.zst"))
+            wf.last_audited_baseline,
+            Some(AuditedSnapshotBaseline {
+                revision: 1,
+                snapshot_key: "reviews/rev-test1/rev-1-a1.tar.zst".to_string(),
+            })
         );
         let audit = wf.detail.latest_audit.as_ref().unwrap();
         assert!(audit.runs.iter().any(|r| r.node_key == "general"));
@@ -584,7 +587,7 @@ async fn partial_failure_on_rev2_falls_back_to_full_on_rev3_instead_of_mismatche
     let now = Utc::now();
     let mut ops = FakeAuditOps::new(base_wf(now, false), now);
 
-    // Rev 1 completes cleanly -> baseline = (1, rev-1).
+    // Revision 1 completes cleanly and sets the baseline to revision 1.
     ops.run_pending().await;
     assert_eq!(
         ops.wf
@@ -595,7 +598,7 @@ async fn partial_failure_on_rev2_falls_back_to_full_on_rev3_instead_of_mismatche
         Some(1)
     );
 
-    // Push Rev 2 and fail one specialist -> prior_audit becomes Rev 2, baseline stays Rev 1.
+    // Revision 2 fails one specialist, so prior_audit becomes revision 2 while the baseline stays at revision 1.
     ops.wf.borrow_mut().apply_push_revision(
         now,
         PushRevisionInput {
@@ -616,7 +619,7 @@ async fn partial_failure_on_rev2_falls_back_to_full_on_rev3_instead_of_mismatche
         Some(1)
     );
 
-    // Push Rev 3 -> base_revision (2) != baseline.revision (1), so Rev 3 must run Full without Rev 1 snapshot.
+    // Revision 3 falls back to Full mode because base_revision (2) does not match baseline.revision (1).
     ops.wf.borrow_mut().apply_push_revision(
         now,
         PushRevisionInput {

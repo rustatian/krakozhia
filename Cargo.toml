@@ -23,7 +23,6 @@ bytes = "1.12.2"
 chrono = { version = "0.4.46", features = ["serde"] }
 clap = { version = "4.6.10", features = ["derive", "env"] }
 futures = "0.3"
-futures-util = "0.3.34"
 hex = "0.4.3"
 libc = "0.2.192"
 object_store = { version = "0.14.3", default-features = false, features = ["aws"] }

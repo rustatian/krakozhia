@@ -15,30 +15,15 @@ const MAX_APP_BYTES: usize = 32;
 const MAX_TITLE_DECODED_BYTES: usize = 192;
 const MAX_MSG_DECODED_BYTES: usize = 2048;
 
-/// Reason a program is blocked in an `OSC 7501` status report.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RexBlockedKind {
-    Permission,
-    Question,
-    Auth,
-}
-
-impl RexBlockedKind {
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::Permission => "permission",
-            Self::Question => "question",
-            Self::Auth => "auth",
-        }
-    }
-}
-
-/// Program status state emitted via `OSC 7501`.
+/// Program status state for `OSC 7501` reports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RexStatusState {
     Idle,
-    Working { progress: Option<u8> },
-    Blocked { kind: RexBlockedKind },
+    Working {
+        progress: Option<u8>,
+    },
+    /// Waiting for human permission or action.
+    Blocked,
     Done,
     Error,
     Clear,
@@ -49,7 +34,7 @@ impl RexStatusState {
         match self {
             Self::Idle => "idle",
             Self::Working { .. } => "working",
-            Self::Blocked { .. } => "blocked",
+            Self::Blocked => "blocked",
             Self::Done => "done",
             Self::Error => "error",
             Self::Clear => "clear",
@@ -57,7 +42,7 @@ impl RexStatusState {
     }
 }
 
-/// Payload for an `OSC 7501` program status escape sequence.
+/// Payload for an `OSC 7501` status escape sequence.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RexStatusReport {
     pub state: RexStatusState,
@@ -90,9 +75,7 @@ pub fn format_osc_7501(report: &RexStatusReport) -> String {
         } => {
             let _ = write!(&mut body, ":progress={}", pct.min(100));
         }
-        RexStatusState::Blocked { kind } => {
-            let _ = write!(&mut body, ":kind={}", kind.as_str());
-        }
+        RexStatusState::Blocked => body.push_str(":kind=permission"),
         RexStatusState::Idle
         | RexStatusState::Working { progress: None }
         | RexStatusState::Done
@@ -111,8 +94,8 @@ pub fn format_osc_7501(report: &RexStatusReport) -> String {
         let stripped = strip_control_chars(title);
         let bounded = truncate_utf8(&stripped, MAX_TITLE_DECODED_BYTES);
         if !bounded.is_empty() {
-            let encoded = STANDARD.encode(bounded.as_bytes());
-            let _ = write!(&mut body, ":title={encoded}");
+            body.push_str(":title=");
+            STANDARD.encode_string(bounded.as_bytes(), &mut body);
         }
     }
 
@@ -126,8 +109,8 @@ pub fn format_osc_7501(report: &RexStatusReport) -> String {
             let stripped = strip_control_chars(msg);
             let bounded = truncate_utf8(&stripped, max_decoded);
             if !bounded.is_empty() {
-                let encoded = STANDARD.encode(bounded.as_bytes());
-                let _ = write!(&mut body, ":msg={encoded}");
+                body.push_str(":msg=");
+                STANDARD.encode_string(bounded.as_bytes(), &mut body);
             }
         }
     }
@@ -139,24 +122,7 @@ fn has_control_chars(input: &str) -> bool {
     input.chars().any(char::is_control)
 }
 
-fn parse_resume_token(raw: Option<String>) -> Option<RexResumeToken> {
-    let value = raw?;
-    if value.trim().is_empty() || has_control_chars(&value) {
-        return None;
-    }
-    Some(RexResumeToken { token: value })
-}
-
-fn sha256_hex(input: &[u8]) -> String {
-    let digest = Sha256::digest(input);
-    let mut hex = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        let _ = write!(&mut hex, "{byte:02x}");
-    }
-    hex
-}
-
-/// Secret session token used to sign `OSC 7577` resume reports.
+/// Secret session token that signs `OSC 7577` resume reports.
 #[derive(Clone, PartialEq, Eq)]
 pub struct RexResumeToken {
     token: String,
@@ -171,29 +137,31 @@ impl fmt::Debug for RexResumeToken {
 }
 
 impl RexResumeToken {
-    /// Captures and immediately removes `OSC7577_TOKEN` from the process environment.
+    /// Captures and removes `OSC7577_TOKEN` from the process environment.
     ///
     /// # Safety
     ///
-    /// The caller must invoke this function once during single-threaded process
-    /// startup before spawning any threads, Tokio runtimes, or child processes.
-    /// Concurrent environment access from other threads is undefined behavior on POSIX.
+    /// Call this function once during single-threaded process startup before
+    /// spawning threads, Tokio runtimes, or child processes.
     pub unsafe fn take_from_env() -> Option<Self> {
         let raw = std::env::var(OSC_7577_TOKEN_ENV).ok();
-        // SAFETY: Caller guarantees single-threaded startup before spawning
-        // any threads, Tokio runtimes, or child processes.
+        // SAFETY: The caller guarantees single-threaded startup before spawning
+        // threads, Tokio runtimes, or child processes.
         unsafe {
             std::env::remove_var(OSC_7577_TOKEN_ENV);
         }
-        parse_resume_token(raw)
+        raw.and_then(Self::from_raw)
     }
 
-    /// Creates a token from a raw string if it is non-empty and has no control chars.
     pub fn from_raw(raw: impl Into<String>) -> Option<Self> {
-        parse_resume_token(Some(raw.into()))
+        let value = raw.into();
+        if value.trim().is_empty() || has_control_chars(&value) {
+            return None;
+        }
+        Some(Self { token: value })
     }
 
-    /// Formats a signed `OSC 7577` resume report with `mac=<sha256>` appended last.
+    /// Formats a signed `OSC 7577` resume report and appends `mac=<sha256>` last.
     pub fn format_osc_7577(
         &self,
         pid: u32,
@@ -201,30 +169,49 @@ impl RexResumeToken {
         argv: &[&str],
         cwd: Option<&str>,
     ) -> String {
-        let encoded_args: Vec<String> = argv
-            .iter()
-            .map(|arg| STANDARD.encode(arg.as_bytes()))
-            .collect();
-        let mut body = format!("pid={pid}:time={unix_secs}:argv={}", encoded_args.join(","));
+        let mut body = format!("pid={pid}:time={unix_secs}:argv=");
+        for (idx, arg) in argv.iter().enumerate() {
+            if idx > 0 {
+                body.push(',');
+            }
+            STANDARD.encode_string(arg.as_bytes(), &mut body);
+        }
         if let Some(dir) = cwd
             && dir.starts_with('/')
             && !has_control_chars(dir)
         {
-            let _ = write!(&mut body, ":cwd={}", STANDARD.encode(dir.as_bytes()));
+            body.push_str(":cwd=");
+            STANDARD.encode_string(dir.as_bytes(), &mut body);
         }
         self.sign_body(&body)
     }
 
-    /// Formats a signed `OSC 7577` clear report with `clear=1` and without `argv`.
+    /// Formats a signed `OSC 7577` clear report with `clear=1` and no `argv`.
     pub fn format_clear(&self, pid: u32, unix_secs: u64) -> String {
         let body = format!("pid={pid}:time={unix_secs}:clear=1");
         self.sign_body(&body)
     }
 
     fn sign_body(&self, body: &str) -> String {
-        let mac_input = format!("{body}:{}", self.token);
-        let mac = sha256_hex(mac_input.as_bytes());
-        format!("{OSC_7577_PREFIX}{body}:mac={mac}{OSC_TERMINATOR}")
+        let mut hasher = Sha256::new();
+        hasher.update(body.as_bytes());
+        hasher.update(b":");
+        hasher.update(self.token.as_bytes());
+        let digest = hasher.finalize();
+
+        let mut seq = String::with_capacity(
+            OSC_7577_PREFIX.len()
+                + body.len()
+                + ":mac=".len()
+                + digest.len() * 2
+                + OSC_TERMINATOR.len(),
+        );
+        let _ = write!(&mut seq, "{OSC_7577_PREFIX}{body}:mac=");
+        for byte in digest {
+            let _ = write!(&mut seq, "{byte:02x}");
+        }
+        seq.push_str(OSC_TERMINATOR);
+        seq
     }
 }
 
@@ -284,9 +271,7 @@ mod tests {
     #[test]
     fn format_osc_7501_blocked_and_clear() {
         let blocked = format_osc_7501(&RexStatusReport {
-            state: RexStatusState::Blocked {
-                kind: RexBlockedKind::Permission,
-            },
+            state: RexStatusState::Blocked,
             app: None,
             title: None,
             msg: None,
@@ -343,8 +328,8 @@ mod tests {
     #[test]
     fn take_from_env_captures_and_removes_token_before_child_spawn() {
         if std::env::var_os("KRAKOZHIA_REX_ENV_CHILD").is_some() {
-            // SAFETY: This branch runs in an isolated child process invoked with
-            // `--exact` and `--test-threads=1`, before spawning any child process.
+            // SAFETY: Run this branch in an isolated child process with `--exact`
+            // and `--test-threads=1` before spawning any child process.
             let token = unsafe { RexResumeToken::take_from_env() };
             assert!(token.is_some());
             assert!(std::env::var_os(OSC_7577_TOKEN_ENV).is_none());

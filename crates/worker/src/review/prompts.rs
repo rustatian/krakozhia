@@ -12,45 +12,28 @@ use super::lenses::{
     AUDIT_REVIEW_RULES, MAX_ACTIVE_SPECIALIST_LENSES, PLANNER_RULES, SPECIALIST_LENS_CATALOG,
     SPECIALIST_REVIEW_RULES, SYNTHESIZER_RULES, spec_for_lens,
 };
+use super::plan::MAX_FOCUS_BULLETS_PER_LENS;
 
 const MAX_PLANNER_PATHS_LISTED: usize = 80;
 
 /// Shared metadata rendered into reviewer, specialist, planner, and synthesizer prompts.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
 pub struct AuditPromptInput {
-    /// Review identifier.
     pub review_id: String,
-    /// Review title.
     pub title: String,
-    /// Project slug.
     pub project: String,
-    /// Optional `owner/repo` slug.
     pub repo_full_name: String,
-    /// Branch name.
     pub branch: String,
-    /// Base ref name.
     pub base_ref: String,
-    /// Base commit SHA.
     pub base_sha: String,
-    /// Revision number.
     pub revision: i32,
-    /// Base revision number for delta reviews.
     pub base_revision: i32,
-    /// Materialized read-only snapshot directory path.
     pub snapshot_dir: String,
-    /// Fresh `review.json` materialized inside the job directory.
     pub review_json_path: String,
-    /// Optional base revision snapshot directory path.
     pub base_snapshot_dir: String,
-    /// Optional `PRIOR_TRIAGE.md` path.
     pub prior_triage_path: String,
-    /// Path to `KRAKOZHIA_SKILL.md`.
     pub krakozhia_skill_path: String,
-    /// Skill count label.
-    pub host_skill_count_label: String,
-    /// Path to `HOST_SKILLS.md`.
     pub host_skills_path: String,
-    /// Read-only cached skill directories.
     pub skill_dirs: Vec<String>,
 }
 
@@ -72,7 +55,7 @@ pub fn build_audit_prompt(input: &AuditPromptInput) -> String {
             review_id, input.revision
         );
     }
-    write_audit_metadata(&mut out, input, &[]);
+    write_audit_metadata(&mut out, input);
     out.push('\n');
     out.push_str(AUDIT_REVIEW_RULES);
     out
@@ -82,7 +65,7 @@ pub fn build_audit_prompt(input: &AuditPromptInput) -> String {
 pub fn build_specialist_audit_prompt(
     input: &AuditPromptInput,
     lens: SpecialistLens,
-    focus_md: &str,
+    focus_bullets: &[String],
     assigned_skills: &[String],
 ) -> String {
     let spec = spec_for_lens(lens);
@@ -108,7 +91,7 @@ pub fn build_specialist_audit_prompt(
             input.revision
         );
     }
-    write_audit_metadata(&mut out, input, &[]);
+    write_audit_metadata(&mut out, input);
     let _ = write!(
         out,
         "\n## Specialist Lens Scope ({label})\n\n{}\n",
@@ -121,14 +104,15 @@ pub fn build_specialist_audit_prompt(
             .collect();
         let _ = writeln!(out, "\nAssigned Skills: {}", clean_skills.join(", "));
     }
-    let focus_bullets: Vec<String> = focus_md
-        .lines()
-        .map(|line| sanitize_inline(line.trim().trim_start_matches('-').trim(), None))
+    let clean_bullets: Vec<String> = focus_bullets
+        .iter()
+        .map(|raw| sanitize_inline(raw.trim().trim_start_matches('-').trim(), None))
         .filter(|line| !line.is_empty())
+        .take(MAX_FOCUS_BULLETS_PER_LENS)
         .collect();
-    if !focus_bullets.is_empty() {
+    if !clean_bullets.is_empty() {
         out.push_str("\n## Planner Risk Focus\n\n");
-        for bullet in focus_bullets {
+        for bullet in clean_bullets {
             let _ = writeln!(out, "- {bullet}");
         }
     }
@@ -151,7 +135,7 @@ pub fn build_planner_prompt(
         sanitize_inline(&input.title, None),
         input.revision
     );
-    write_audit_metadata(&mut out, input, &[]);
+    write_audit_metadata(&mut out, input);
     let _ = writeln!(
         out,
         "\n## Diff Summary\n\n- Non-doc changed files: {}\n- Changed lines: {}\n- Docs/config-only: {}\n- Max active lenses: {MAX_ACTIVE_SPECIALIST_LENSES}",
@@ -223,17 +207,18 @@ pub fn build_synthesizer_prompt(
         sanitize_inline(&input.title, None),
         input.revision
     );
-    let extra = vec![format!(
+    write_audit_metadata(&mut out, input);
+    let _ = writeln!(
+        out,
         "- Raw findings JSON (read-only): {}",
         raw_findings_path.display()
-    )];
-    write_audit_metadata(&mut out, input, &extra);
+    );
     out.push('\n');
     out.push_str(SYNTHESIZER_RULES);
     out
 }
 
-fn write_audit_metadata(out: &mut String, input: &AuditPromptInput, extra: &[String]) {
+fn write_audit_metadata(out: &mut String, input: &AuditPromptInput) {
     let _ = writeln!(
         out,
         "Metadata:\n- Project: {}",
@@ -279,7 +264,8 @@ fn write_audit_metadata(out: &mut String, input: &AuditPromptInput, extra: &[Str
     let _ = writeln!(
         out,
         "- Available host skills catalog ({} skills): {}",
-        input.host_skill_count_label, input.host_skills_path
+        input.skill_dirs.len() + 1,
+        input.host_skills_path
     );
     if !input.skill_dirs.is_empty() {
         let _ = writeln!(
@@ -294,11 +280,6 @@ fn write_audit_metadata(out: &mut String, input: &AuditPromptInput, extra: &[Str
             "- Previous revision {} snapshot (read-only): {}",
             input.base_revision, input.base_snapshot_dir
         );
-    }
-    for line in extra {
-        if !line.is_empty() {
-            let _ = writeln!(out, "{line}");
-        }
     }
 }
 
@@ -338,10 +319,15 @@ mod tests {
         let spec = build_specialist_audit_prompt(
             &input,
             SpecialistLens::CorrectnessSecurity,
-            "- Check `foo`\n## New Heading\n",
+            &[
+                "- Check `foo`\n## New Heading".to_string(),
+                "## Second Heading".to_string(),
+            ],
             &["rust-c-rules".to_string()],
         );
         assert!(!spec.contains("\n## New Heading"));
-        assert!(spec.contains("- ## New Heading"));
+        assert!(!spec.contains("\n## Second Heading"));
+        assert!(spec.contains("- Check 'foo' ## New Heading"));
+        assert!(spec.contains("- ## Second Heading"));
     }
 }

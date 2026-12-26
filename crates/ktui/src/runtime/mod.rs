@@ -14,7 +14,7 @@ use krakozhia_protocol::temporal::ReviewWorkflowState;
 use krakozhia_protocol::temporal_client::{ReviewListScope, ReviewTemporalClient};
 use ktui::rex::{RexResumeToken, RexStatusReport};
 use ktui::state::{AnimClock, AppState, DetailState, Route};
-use ktui::ui::{RenderCache, UiLayout, render_with_cache};
+use ktui::ui::{RenderCache, UiLayout, render_with_cache, warm_engine};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use tokio::signal::unix::{SignalKind, signal};
@@ -111,7 +111,6 @@ struct RuntimeContext {
     resume_token: Option<RexResumeToken>,
 }
 
-/// Clamps active scroll offsets against the latest rendered viewport bounds.
 pub(super) fn clamp_state_scrolls(state: &mut AppState, layout: &UiLayout) {
     if let Some(detail_state) = state.detail.as_mut() {
         if let Some(max_scroll) = layout.findings_detail_max_scroll {
@@ -123,9 +122,14 @@ pub(super) fn clamp_state_scrolls(state: &mut AppState, layout: &UiLayout) {
     }
 }
 
-/// Maps `input_rx` closure to `SignalTerminate` so the `OSC 7577` resume record stays intact.
-fn exit_reason_on_input_close() -> ExitReason {
-    ExitReason::SignalTerminate
+fn make_skip_interval(period: Duration, defer_first: bool) -> tokio::time::Interval {
+    let mut timer = if defer_first {
+        tokio::time::interval_at(tokio::time::Instant::now() + period, period)
+    } else {
+        tokio::time::interval(period)
+    };
+    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    timer
 }
 
 fn detail_poll_interval(state: &AppState) -> Duration {
@@ -142,7 +146,7 @@ pub async fn run(
     initial_review_id: Option<String>,
     resume_token: Option<RexResumeToken>,
 ) -> Result<()> {
-    tokio::task::spawn_blocking(ktui::ui::highlight::warm_engine);
+    tokio::task::spawn_blocking(warm_engine);
 
     install_panic_hook();
     let _terminal_guard = TerminalGuard::enter()?;
@@ -187,21 +191,11 @@ pub async fn run(
     let mut sighup = signal(SignalKind::hangup()).context("failed to listen for SIGHUP")?;
 
     let mut current_anim_interval = AnimClock::tick_interval(state.has_active_audit());
-    let mut tick_timer = tokio::time::interval(current_anim_interval);
-    tick_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-
-    let mut inbox_timer = tokio::time::interval(INBOX_POLL_INTERVAL);
-    inbox_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    inbox_timer.tick().await;
-
-    let mut detail_inbox_timer = tokio::time::interval(DETAIL_INBOX_POLL_INTERVAL);
-    detail_inbox_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    detail_inbox_timer.tick().await;
-
+    let mut tick_timer = make_skip_interval(current_anim_interval, false);
+    let mut inbox_timer = make_skip_interval(INBOX_POLL_INTERVAL, true);
+    let mut detail_inbox_timer = make_skip_interval(DETAIL_INBOX_POLL_INTERVAL, true);
     let mut current_detail_interval = detail_poll_interval(&state);
-    let mut detail_timer = tokio::time::interval(current_detail_interval);
-    detail_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    detail_timer.tick().await;
+    let mut detail_timer = make_skip_interval(current_detail_interval, true);
 
     sync_rex_reports(&state, &mut ctx);
     let mut last_layout = UiLayout::default();
@@ -217,21 +211,13 @@ pub async fn run(
         let desired_anim = AnimClock::tick_interval(state.has_active_audit());
         if desired_anim != current_anim_interval {
             current_anim_interval = desired_anim;
-            tick_timer = tokio::time::interval_at(
-                tokio::time::Instant::now() + current_anim_interval,
-                current_anim_interval,
-            );
-            tick_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            tick_timer = make_skip_interval(current_anim_interval, true);
         }
 
         let desired_detail = detail_poll_interval(&state);
         if desired_detail != current_detail_interval {
             current_detail_interval = desired_detail;
-            detail_timer = tokio::time::interval_at(
-                tokio::time::Instant::now() + current_detail_interval,
-                current_detail_interval,
-            );
-            detail_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            detail_timer = make_skip_interval(current_detail_interval, true);
         }
 
         tokio::select! {
@@ -280,7 +266,8 @@ pub async fn run(
                         }
                     }
                     Some(_) => {}
-                    None => break exit_reason_on_input_close(),
+                    // Preserve the OSC 7577 resume record when the input channel closes.
+                    None => break ExitReason::SignalTerminate,
                 }
             }
             maybe_action = action_rx.recv() => {
@@ -308,15 +295,6 @@ pub async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn input_channel_eof_preserves_resume_record() {
-        let reason = exit_reason_on_input_close();
-        assert_eq!(reason, ExitReason::SignalTerminate);
-        let token = RexResumeToken::from_raw("tok-eof").expect("token");
-        let seqs = build_exit_sequences(reason, Some(&token), 42, 1_760_000_000);
-        assert!(seqs.is_empty());
-    }
 
     #[test]
     fn clamp_state_scrolls_caps_findings_and_overview() {

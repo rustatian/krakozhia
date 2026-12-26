@@ -1,10 +1,18 @@
-use krakozhia_protocol::finding::ReviewFinding;
+use krakozhia_protocol::finding::{ReviewFinding, ReviewFindingTriageStatus};
 use krakozhia_protocol::review::ReviewDetail;
 
-use super::guards::is_finding_visible_by_default;
-use super::helpers::finding_matches_node_filter;
+use super::guards::{
+    finding_matches_node_filter, is_actionable_finding, is_audit_findings_cleared,
+    is_finding_visible_by_default,
+};
 
-/// Tabs available on the review detail screen.
+/// Counts actionable primary unfixed findings relevant to `S:Send Confirmed`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ConfirmedSendCounts {
+    pub confirmed: usize,
+    pub pending: usize,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum DetailTab {
     #[default]
@@ -16,7 +24,6 @@ pub enum DetailTab {
 impl DetailTab {
     pub const ALL: [Self; 3] = [Self::Graph, Self::Findings, Self::Overview];
 
-    /// Display label for the detail tab bar.
     pub const fn label(self) -> &'static str {
         match self {
             Self::Graph => "Graph",
@@ -26,7 +33,6 @@ impl DetailTab {
     }
 }
 
-/// Active sub-window inside the `2:Findings` view.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum FindingsPane {
     #[default]
@@ -35,7 +41,6 @@ pub enum FindingsPane {
 }
 
 impl FindingsPane {
-    /// Switches focus between the findings list and detail pane.
     pub const fn toggle(self) -> Self {
         match self {
             Self::List => Self::Detail,
@@ -44,7 +49,6 @@ impl FindingsPane {
     }
 }
 
-/// State owned by the active review detail workbench.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DetailState {
     pub review_id: String,
@@ -60,7 +64,6 @@ pub struct DetailState {
 }
 
 impl DetailState {
-    /// Creates an empty detail state for `review_id`.
     pub fn new(review_id: impl Into<String>) -> Self {
         Self {
             review_id: review_id.into(),
@@ -76,7 +79,6 @@ impl DetailState {
         }
     }
 
-    /// Switches the active detail tab.
     pub fn select_tab(&mut self, tab: DetailTab) {
         if self.active_tab != tab {
             self.findings_pane = FindingsPane::List;
@@ -84,7 +86,7 @@ impl DetailState {
         }
     }
 
-    /// Replaces the loaded detail, prunes stale node filters, and syncs finding selection.
+    /// Replaces loaded detail, prunes stale node filters, and clamps selection.
     pub fn apply_detail(&mut self, detail: ReviewDetail) {
         if !detail.review.id.is_empty() {
             self.review_id = detail.review.id.clone();
@@ -94,7 +96,7 @@ impl DetailState {
         self.sync_finding_selection_after_update();
     }
 
-    /// Iterates findings visible under the active audit status, node filter, and hidden toggle.
+    /// Iterates findings visible under the current audit status, node filter, and hidden toggle.
     pub fn visible_findings_iter(&self) -> impl Iterator<Item = &ReviewFinding> {
         let audit = self.detail.as_ref().and_then(|d| d.latest_audit.as_ref());
         let node_filter = self.findings_node_filter.as_deref();
@@ -111,6 +113,28 @@ impl DetailState {
                     node_filter.is_none_or(|key| finding_matches_node_filter(finding, key))
                 })
         })
+    }
+
+    /// Counts actionable confirmed and pending findings for the loaded audit.
+    pub fn confirmed_send_counts(&self) -> ConfirmedSendCounts {
+        let mut counts = ConfirmedSendCounts::default();
+        let Some(audit) = self.detail.as_ref().and_then(|d| d.latest_audit.as_ref()) else {
+            return counts;
+        };
+        if is_audit_findings_cleared(audit.audit.status) {
+            return counts;
+        }
+        for finding in &audit.findings {
+            if !is_actionable_finding(finding) {
+                continue;
+            }
+            match finding.triage_status {
+                ReviewFindingTriageStatus::Confirmed => counts.confirmed += 1,
+                ReviewFindingTriageStatus::Pending => counts.pending += 1,
+                ReviewFindingTriageStatus::Dismissed => {}
+            }
+        }
+        counts
     }
 
     fn sync_finding_selection_after_update(&mut self) {
@@ -201,5 +225,70 @@ mod tests {
         state.apply_detail(detail_with_findings(ReviewAuditStatus::AwaitingHuman, 2));
         assert_eq!(state.selected_finding_index, 1);
         assert_eq!(state.detail_scroll, 0);
+    }
+
+    #[test]
+    fn confirmed_send_counts_filters_actionable_and_cleared_audits() {
+        let make_finding = |id, triage_status, duplicate_of_id, fixed_in_revision| ReviewFinding {
+            id,
+            node_key: "general".to_string(),
+            triage_status,
+            duplicate_of_id,
+            fixed_in_revision,
+            ..Default::default()
+        };
+        let state_with_audit = |status, findings| {
+            let mut state = DetailState::new("rev_1");
+            state.apply_detail(ReviewDetail {
+                review: Review {
+                    id: "rev_1".to_string(),
+                    current_revision: 1,
+                    ..Default::default()
+                },
+                latest_audit: Some(ReviewAuditDetailResponse {
+                    audit: ReviewAudit {
+                        id: "aud_1".to_string(),
+                        review_id: "rev_1".to_string(),
+                        revision: 1,
+                        status,
+                        ..Default::default()
+                    },
+                    runs: Vec::new(),
+                    findings,
+                }),
+                ..Default::default()
+            });
+            state
+        };
+
+        let findings = vec![
+            make_finding(1, ReviewFindingTriageStatus::Confirmed, None, 0),
+            make_finding(2, ReviewFindingTriageStatus::Confirmed, None, 0),
+            make_finding(3, ReviewFindingTriageStatus::Pending, None, 0),
+            make_finding(4, ReviewFindingTriageStatus::Dismissed, None, 0),
+            make_finding(5, ReviewFindingTriageStatus::Confirmed, Some(1), 0),
+            make_finding(6, ReviewFindingTriageStatus::Confirmed, None, 2),
+        ];
+
+        let active = state_with_audit(ReviewAuditStatus::AwaitingHuman, findings.clone());
+        assert_eq!(
+            active.confirmed_send_counts(),
+            ConfirmedSendCounts {
+                confirmed: 2,
+                pending: 1,
+            }
+        );
+
+        for cleared in [
+            ReviewAuditStatus::FixesApproved,
+            ReviewAuditStatus::Completed,
+        ] {
+            let state = state_with_audit(cleared, findings.clone());
+            assert_eq!(
+                state.confirmed_send_counts(),
+                ConfirmedSendCounts::default(),
+                "{cleared:?}"
+            );
+        }
     }
 }

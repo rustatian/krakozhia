@@ -6,7 +6,7 @@ use crate::store::{StoreError, api_err};
 
 /// Prepends the recursive `scope_projects` CTE expecting `$1 = project_slug`, `$2 = include_parents`, `$3 = include_children`.
 macro_rules! with_project_scope_cte {
-    ($body:literal) => {
+    ($($body:expr),+ $(,)?) => {
         concat!(
             "WITH RECURSIVE\n\
              ancestors AS (\n\
@@ -36,29 +36,27 @@ macro_rules! with_project_scope_cte {
                  UNION\n\
                  SELECT slug FROM descendants\n\
              )\n",
-            $body
+            $($body),+
         )
     };
 }
 
-pub mod benchmarks;
-pub mod docs;
-pub mod projects;
-pub mod search;
+mod benchmarks;
+mod docs;
+mod projects;
+mod search;
 
 pub use docs::{KbChunkWrite, KbDocUpsertInput, KbExistingDocCheck, KbUnchangedDocResult};
 pub use search::KbSearchParams;
 
 const PG_FOREIGN_KEY_VIOLATION: &str = "23503";
 
-pub(crate) fn is_pg_code(err: &sqlx::Error, target: &str) -> bool {
-    err.as_database_error()
-        .and_then(|db_err| db_err.code())
-        .is_some_and(|code| code == target)
-}
-
 pub(crate) fn map_missing_project_fk(err: sqlx::Error, project_slug: &str) -> StoreError {
-    if is_pg_code(&err, PG_FOREIGN_KEY_VIOLATION) {
+    let is_fk_violation = err
+        .as_database_error()
+        .and_then(|db_err| db_err.code())
+        .is_some_and(|code| code == PG_FOREIGN_KEY_VIOLATION);
+    if is_fk_violation {
         StoreError::NotFound(format!("kb project \"{project_slug}\" not found"))
     } else {
         StoreError::Database(err)
@@ -78,8 +76,7 @@ pub(crate) fn normalize_optional_trimmed(raw: Option<&str>) -> Option<&str> {
 }
 
 pub(crate) fn normalize_optional_slug(raw: Option<&str>) -> Result<Option<String>, StoreError> {
-    raw.map(str::trim)
-        .filter(|s| !s.is_empty())
+    normalize_optional_trimmed(raw)
         .map(|s| validate_kb_project_slug(s).map_err(api_err))
         .transpose()
 }

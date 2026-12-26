@@ -169,72 +169,48 @@ impl_str_enum!(ReviewFindingHumanDecision, "human decision", {
 /// Structured finding with triage and human fix-queue state.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewFinding {
-    /// Unique finding identifier within this review.
     pub id: i64,
-    /// Owning audit identifier.
     pub audit_id: String,
-    /// Owning review identifier.
     pub review_id: String,
-    /// Audited revision number.
     pub revision: i32,
-    /// Originating node key.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub node_key: String,
-    /// All nodes that reported this canonical finding.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub found_by_nodes: Vec<String>,
-    /// Result of deterministic anchor verification.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anchor_verified: Option<bool>,
     /// Canonical finding identifier when deduplicated.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duplicate_of_id: Option<i64>,
-    /// Severity level.
     pub severity: ReviewFindingSeverity,
-    /// Likelihood level.
     pub likelihood: ReviewFindingLikelihood,
-    /// Finding category.
     pub category: ReviewFindingCategory,
-    /// Repository-relative file path.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub file_path: String,
-    /// Diff side anchor.
     pub side: ReviewFindingSide,
-    /// 1-based start line.
+    /// 1-based start line (`0` for general findings).
     #[serde(default, skip_serializing_if = "is_zero_i32")]
     pub start_line: i32,
-    /// 1-based end line.
+    /// 1-based end line (`0` for general findings).
     #[serde(default, skip_serializing_if = "is_zero_i32")]
     pub end_line: i32,
-    /// Anchored code snippet.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub code_snippet: String,
-    /// Short finding title.
     pub title: String,
-    /// Detailed finding explanation Markdown.
     pub body_md: String,
-    /// Optional reproduction trigger Markdown.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub trigger_md: String,
-    /// Optional suggested fix Markdown.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub suggested_fix_md: String,
-    /// Optional cross-file code references.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub references: Vec<ReviewFindingReference>,
-    /// Main-agent triage status.
     pub triage_status: ReviewFindingTriageStatus,
-    /// Main-agent verification note.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub main_agent_note: String,
-    /// Human fix-queue decision.
     pub human_decision: ReviewFindingHumanDecision,
-    /// Revision number where the fix landed.
     #[serde(default, skip_serializing_if = "is_zero_i32")]
     pub fixed_in_revision: i32,
-    /// Creation timestamp.
     pub created_at: DateTime<Utc>,
-    /// Last update timestamp.
     pub updated_at: DateTime<Utc>,
 }
 
@@ -287,13 +263,9 @@ pub fn normalize_review_path(raw: &str) -> Result<String, ApiError> {
             "invalid file path \"{raw}\""
         )));
     }
-    if trimmed.starts_with('/') {
-        return Err(ApiError::invalid_argument(format!(
-            "file path \"{raw}\" must be repository-relative"
-        )));
-    }
     let bytes = trimmed.as_bytes();
-    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+    let is_drive_prefixed = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    if trimmed.starts_with('/') || is_drive_prefixed {
         return Err(ApiError::invalid_argument(format!(
             "file path \"{raw}\" must be repository-relative"
         )));

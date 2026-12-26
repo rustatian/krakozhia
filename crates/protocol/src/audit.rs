@@ -9,8 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::finding::{ReviewFinding, ReviewFindingLikelihood, ReviewFindingTriageStatus};
 use crate::is_zero_i32;
 
-/// Default model identifier used across planner, reviewer, and synthesizer steps.
-pub const DEFAULT_REVIEW_MODEL: &str = "gemini-4-neon-high";
+const DEFAULT_REVIEW_MODEL: &str = "gemini-4-neon-high";
 
 fn default_review_model() -> String {
     DEFAULT_REVIEW_MODEL.to_string()
@@ -19,13 +18,10 @@ fn default_review_model() -> String {
 /// Configurable model parameters for an audit pass.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewModelConfig {
-    /// Model used for Stage 1 specialist planning.
     #[serde(default = "default_review_model")]
     pub planner_model: String,
-    /// Model used for general and specialist review steps.
     #[serde(default = "default_review_model")]
     pub reviewer_model: String,
-    /// Model used for Stage 2 finding synthesis.
     #[serde(default = "default_review_model")]
     pub synthesizer_model: String,
 }
@@ -146,8 +142,7 @@ impl ReviewStep {
         }
     }
 
-    /// Returns the node role for this step.
-    pub const fn node_kind(self) -> ReviewAuditNodeKind {
+    const fn node_kind(self) -> ReviewAuditNodeKind {
         match self {
             Self::Planner => ReviewAuditNodeKind::Planner,
             Self::General => ReviewAuditNodeKind::Reviewer,
@@ -291,107 +286,79 @@ impl_str_enum!(ReviewAuditNodeKind, "audit node kind", {
     Synthesizer => "synthesizer",
 });
 
+impl ReviewAuditNodeKind {
+    /// Returns true when the node runs a general or specialist reviewer.
+    pub const fn is_reviewer(self) -> bool {
+        matches!(self, Self::Reviewer | Self::Specialist)
+    }
+}
+
 /// Compact audit progress summary attached to review list rows.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewAuditSummary {
-    /// Audit identifier.
     pub audit_id: String,
-    /// Revision number audited.
     pub revision: i32,
-    /// Audit lifecycle status.
     pub status: ReviewAuditStatus,
-    /// Total reviewer and specialist nodes.
     pub total_reviewers: i32,
-    /// Completed reviewer and specialist nodes.
     pub done_reviewers: i32,
-    /// Failed reviewer and specialist nodes.
     #[serde(default, skip_serializing_if = "is_zero_i32")]
     pub failed_reviewers: i32,
-    /// Total primary findings.
     pub total_findings: i32,
-    /// Confirmed findings count.
     pub confirmed_count: i32,
-    /// Dismissed findings count.
     pub dismissed_count: i32,
-    /// Approved fixes count.
     pub approved_fix_count: i32,
-    /// Fixed findings count.
     pub fixed_count: i32,
 }
 
 /// Top-level record for one multi-agent review audit.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewAudit {
-    /// Audit identifier.
     pub id: String,
-    /// Review identifier.
     pub review_id: String,
-    /// Audited revision number.
     pub revision: i32,
-    /// Full or delta mode.
     pub mode: ReviewAuditMode,
     /// Base revision number for delta audits.
     #[serde(default, skip_serializing_if = "is_zero_i32")]
     pub base_revision: i32,
-    /// Audit lifecycle status.
     pub status: ReviewAuditStatus,
-    /// Triage summary Markdown.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub triage_summary_md: String,
-    /// Terminal or partial error message.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub error_message: String,
-    /// Creation timestamp.
     pub created_at: DateTime<Utc>,
-    /// Last update timestamp.
     pub updated_at: DateTime<Utc>,
 }
 
 /// Single node execution record inside an audit pass.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewAuditRun {
-    /// Stable node identifier within the audit pass.
     pub id: i64,
-    /// Owning audit identifier.
     pub audit_id: String,
-    /// Graph node key (for example `correctness-security`).
     pub node_key: String,
-    /// Graph node role.
     pub node_kind: ReviewAuditNodeKind,
-    /// Human-readable display label.
     pub label: String,
-    /// Model identifier assigned to this node.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub model: String,
-    /// Assigned review skill names.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub assigned_skills: Vec<String>,
-    /// Count of raw findings emitted by this node.
     #[serde(default, skip_serializing_if = "is_zero_i32")]
     pub raw_finding_count: i32,
-    /// Explanation when status is `skipped`.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub skip_reason: String,
-    /// Node execution status.
     pub status: ReviewAuditRunStatus,
-    /// Latest stage progress text.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub stage_message: String,
-    /// Error text when failed.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub error_message: String,
-    /// Node start timestamp.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at: Option<DateTime<Utc>>,
-    /// Node finish timestamp.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finished_at: Option<DateTime<Utc>>,
-    /// Last update timestamp.
     pub updated_at: DateTime<Utc>,
 }
 
 impl ReviewAuditRun {
-    /// Builds a queued run record with canonical metadata derived from `step` and `models`.
+    /// Builds a queued run record with canonical metadata from `step` and `models`.
     pub fn queued(
         id: i64,
         audit_id: &str,
@@ -417,12 +384,9 @@ impl ReviewAuditRun {
 /// Complete audit detail response with runs and findings.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewAuditDetailResponse {
-    /// Audit metadata.
     pub audit: ReviewAudit,
-    /// Per-node execution records.
     #[serde(default)]
     pub runs: Vec<ReviewAuditRun>,
-    /// Findings recorded for this audit.
     #[serde(default)]
     pub findings: Vec<ReviewFinding>,
 }
@@ -530,12 +494,13 @@ pub fn flatten_duplicate_clusters(
     dismissed_ids: &BTreeSet<i64>,
     valid_ids: Option<&BTreeSet<i64>>,
 ) -> Vec<SynthesizerCluster> {
-    let mut uf: BTreeMap<i64, i64> = BTreeMap::new();
-    let mut declared_canonicals: BTreeSet<i64> = BTreeSet::new();
-    let mut listed_as_duplicate: BTreeSet<i64> = BTreeSet::new();
-    let mut nodes_by_id: BTreeMap<i64, BTreeSet<String>> = BTreeMap::new();
+    #[derive(PartialEq, Eq, PartialOrd, Ord)]
+    struct RootRank {
+        tier: u8,
+        id: i64,
+    }
 
-    let find_root = |uf: &mut BTreeMap<i64, i64>, mut id: i64| -> i64 {
+    fn find_root(uf: &mut BTreeMap<i64, i64>, mut id: i64) -> i64 {
         let mut path = Vec::new();
         while let Some(&parent) = uf.get(&id) {
             if parent == id {
@@ -548,7 +513,12 @@ pub fn flatten_duplicate_clusters(
             uf.insert(node, id);
         }
         id
-    };
+    }
+
+    let mut uf: BTreeMap<i64, i64> = BTreeMap::new();
+    let mut declared_canonicals: BTreeSet<i64> = BTreeSet::new();
+    let mut listed_as_duplicate: BTreeSet<i64> = BTreeSet::new();
+    let mut nodes_by_id: BTreeMap<i64, BTreeSet<String>> = BTreeMap::new();
 
     for cluster in clusters {
         let canon = cluster.canonical_finding_id;
@@ -579,12 +549,7 @@ pub fn flatten_duplicate_clusters(
             let r_canon = find_root(&mut uf, canon);
             let r_dup = find_root(&mut uf, dup_id);
             if r_canon != r_dup {
-                let (root, child) = if r_canon < r_dup {
-                    (r_canon, r_dup)
-                } else {
-                    (r_dup, r_canon)
-                };
-                uf.insert(child, root);
+                uf.insert(r_canon.max(r_dup), r_canon.min(r_dup));
             }
         }
     }
@@ -602,27 +567,20 @@ pub fn flatten_duplicate_clusters(
             if group.len() < 2 {
                 return None;
             }
-            let root = group
-                .iter()
-                .copied()
-                .find(|id| {
-                    !dismissed_ids.contains(id)
-                        && declared_canonicals.contains(id)
-                        && !listed_as_duplicate.contains(id)
-                })
-                .or_else(|| {
-                    group
-                        .iter()
-                        .copied()
-                        .find(|id| !dismissed_ids.contains(id) && declared_canonicals.contains(id))
-                })
-                .or_else(|| group.iter().copied().find(|id| !dismissed_ids.contains(id)))
-                .or_else(|| {
-                    group.iter().copied().find(|id| {
-                        declared_canonicals.contains(id) && !listed_as_duplicate.contains(id)
-                    })
-                })
-                .or_else(|| group.iter().copied().next())?;
+            let root = group.iter().copied().min_by_key(|&id| {
+                let tier = match (
+                    dismissed_ids.contains(&id),
+                    declared_canonicals.contains(&id),
+                    listed_as_duplicate.contains(&id),
+                ) {
+                    (false, true, false) => 0,
+                    (false, true, true) => 1,
+                    (false, false, _) => 2,
+                    (true, true, false) => 3,
+                    (true, _, _) => 4,
+                };
+                RootRank { tier, id }
+            })?;
 
             let duplicate_ids: Vec<i64> = group.iter().copied().filter(|&id| id != root).collect();
             let mut found_by_nodes = BTreeSet::new();
@@ -677,6 +635,14 @@ mod tests {
         }
         assert!(ReviewAuditStatus::Completed.is_terminal());
         assert!(!ReviewAuditStatus::Reviewing.is_terminal());
+        for (kind, expected) in [
+            (ReviewAuditNodeKind::Planner, false),
+            (ReviewAuditNodeKind::Reviewer, true),
+            (ReviewAuditNodeKind::Specialist, true),
+            (ReviewAuditNodeKind::Synthesizer, false),
+        ] {
+            assert_eq!(kind.is_reviewer(), expected, "{kind}");
+        }
     }
 
     #[test]

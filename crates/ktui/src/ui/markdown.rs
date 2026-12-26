@@ -21,6 +21,9 @@ struct ListState {
 }
 
 const MIN_TABLE_COL_WIDTH: usize = 4;
+const MARKDOWN_OPTIONS: Options = Options::ENABLE_STRIKETHROUGH
+    .union(Options::ENABLE_TABLES)
+    .union(Options::ENABLE_TASKLISTS);
 
 struct TableBuffer {
     in_head: bool,
@@ -70,33 +73,18 @@ impl TableBuffer {
 
         let avail = max_width - chrome;
         let mut natural = vec![1usize; col_count];
-        for (idx, cell) in self.headers.iter().enumerate() {
-            natural[idx] = natural[idx].max(display_width(cell));
-        }
-        for row in &self.rows {
+        for row in std::iter::once(&self.headers).chain(&self.rows) {
             for (idx, cell) in row.iter().enumerate() {
                 natural[idx] = natural[idx].max(display_width(cell));
             }
         }
         let widths = fit_table_column_widths(&natural, avail);
 
-        let wrapped_headers: Vec<Vec<String>> = (0..col_count)
-            .map(|idx| {
-                let text = self.headers.get(idx).map_or("", String::as_str);
-                wrap_cell_text(text, widths[idx])
-            })
-            .collect();
+        let wrapped_headers = wrap_table_row(&self.headers, &widths);
         let wrapped_rows: Vec<Vec<Vec<String>>> = self
             .rows
             .iter()
-            .map(|row| {
-                (0..col_count)
-                    .map(|idx| {
-                        let text = row.get(idx).map_or("", String::as_str);
-                        wrap_cell_text(text, widths[idx])
-                    })
-                    .collect()
-            })
+            .map(|row| wrap_table_row(row, &widths))
             .collect();
         let any_multiline = wrapped_rows
             .iter()
@@ -293,6 +281,23 @@ fn split_long_token(token: &str, max_width: usize) -> Vec<String> {
     pieces
 }
 
+struct PendingWs {
+    start: usize,
+    end: usize,
+    width: usize,
+}
+
+fn wrap_table_row(row: &[String], widths: &[usize]) -> Vec<Vec<String>> {
+    widths
+        .iter()
+        .enumerate()
+        .map(|(idx, &width)| {
+            let text = row.get(idx).map_or("", String::as_str);
+            wrap_cell_text(text, width)
+        })
+        .collect()
+}
+
 fn wrap_cell_text(text: &str, max_width: usize) -> Vec<String> {
     let max_w = max_width.max(1);
     if display_width(text) <= max_w {
@@ -301,9 +306,7 @@ fn wrap_cell_text(text: &str, max_width: usize) -> Vec<String> {
     let mut lines = Vec::new();
     let mut current = String::new();
     let mut current_w = 0usize;
-    let mut pending_ws_start = 0usize;
-    let mut pending_ws_end = 0usize;
-    let mut pending_ws_w = 0usize;
+    let mut pending_ws: Option<PendingWs> = None;
     let mut iter = UnicodeSegmentation::grapheme_indices(text, true).peekable();
 
     while let Some((run_start, first)) = iter.next() {
@@ -323,28 +326,28 @@ fn wrap_cell_text(text: &str, max_width: usize) -> Vec<String> {
                 current.push_str(token_str);
                 current_w += token_w;
             } else {
-                pending_ws_start = run_start;
-                pending_ws_end = run_end;
-                pending_ws_w = token_w;
+                pending_ws = Some(PendingWs {
+                    start: run_start,
+                    end: run_end,
+                    width: token_w,
+                });
             }
             continue;
         }
-        if !current.is_empty() && current_w + pending_ws_w + token_w <= max_w {
-            current.push_str(&text[pending_ws_start..pending_ws_end]);
+        let ws = pending_ws.take();
+        let ws_w = ws.as_ref().map_or(0, |w| w.width);
+        if !current.is_empty() && current_w + ws_w + token_w <= max_w {
+            if let Some(ws) = ws {
+                current.push_str(&text[ws.start..ws.end]);
+            }
             current.push_str(token_str);
-            current_w += pending_ws_w + token_w;
-            pending_ws_start = 0;
-            pending_ws_end = 0;
-            pending_ws_w = 0;
+            current_w += ws_w + token_w;
             continue;
         }
         if !current.is_empty() {
             lines.push(std::mem::take(&mut current));
             current_w = 0;
         }
-        pending_ws_start = 0;
-        pending_ws_end = 0;
-        pending_ws_w = 0;
         if token_w <= max_w {
             current.push_str(token_str);
             current_w = token_w;
@@ -522,7 +525,7 @@ impl<'a> MarkdownRenderer<'a> {
         let Some(block) = self.code_block.take() else {
             return;
         };
-        if block.text.is_empty() || block.text == "\n" || block.text == "\r\n" {
+        if block.text.is_empty() || block.text == "\n" {
             return;
         }
         let prefix_w =
@@ -747,29 +750,25 @@ impl<'a> MarkdownRenderer<'a> {
     }
 }
 
-/// Renders Markdown into styled Ratatui lines with terminal escape sanitization.
-pub fn render_markdown(input: &str, width: u16) -> Vec<Line<'static>> {
+pub(super) fn render_markdown(input: &str, width: u16) -> Vec<Line<'static>> {
     render_markdown_with_lang(input, width, None)
 }
 
-/// Renders Markdown into styled Ratatui lines, using `fallback_file_path` for untagged code blocks.
-pub fn render_markdown_with_lang(
+pub(super) fn render_markdown_with_lang(
     input: &str,
     width: u16,
     fallback_file_path: Option<&str>,
 ) -> Vec<Line<'static>> {
     // Sanitize each line before parsing so escape sequences cannot split across Markdown events.
     let clean_input = sanitize_lines(input);
-    let options =
-        Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS;
-    let parser = Parser::new_ext(&clean_input, options);
+    let parser = Parser::new_ext(&clean_input, MARKDOWN_OPTIONS);
     let mut renderer = MarkdownRenderer::new(width, fallback_file_path);
 
     for event in parser {
         match event {
             Event::Start(tag) => renderer.handle_start(tag),
             Event::End(tag) => renderer.handle_end(tag),
-            Event::Text(text) => {
+            Event::Text(text) | Event::Html(text) | Event::InlineHtml(text) => {
                 if renderer.code_block.is_some() {
                     renderer.push_code_block_text(&text);
                 } else {
@@ -779,14 +778,6 @@ pub fn render_markdown_with_lang(
             }
             Event::Code(code) => {
                 renderer.push_text_span(&code, Style::new().fg(FG_ACCENT).bg(BG_PANEL));
-            }
-            Event::Html(html) | Event::InlineHtml(html) => {
-                if renderer.code_block.is_some() {
-                    renderer.push_code_block_text(&html);
-                } else {
-                    let style = renderer.current_style();
-                    renderer.push_text_span(&html, style);
-                }
             }
             Event::SoftBreak | Event::HardBreak => {
                 if let Some(table) = renderer.table.as_mut() {
@@ -824,13 +815,10 @@ pub fn render_markdown_with_lang(
     renderer.finish()
 }
 
-/// Converts Markdown into a sanitized single-line plain-text excerpt.
-pub fn markdown_plain_excerpt(input: &str, max_chars: usize) -> String {
+pub(super) fn markdown_plain_excerpt(input: &str, max_chars: usize) -> String {
     let clean_input = sanitize_lines(input);
-    let options =
-        Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS;
     let mut raw = String::new();
-    for event in Parser::new_ext(&clean_input, options) {
+    for event in Parser::new_ext(&clean_input, MARKDOWN_OPTIONS) {
         match event {
             Event::Text(text) | Event::Code(text) => {
                 raw.push_str(&sanitize_terminal_text(&text));

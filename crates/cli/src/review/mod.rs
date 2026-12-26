@@ -18,15 +18,15 @@ use krakozhia_protocol::temporal::{ReviewWorkflowState, SubmitTriageInput};
 use krakozhia_protocol::temporal_client::{ReviewListScope, ReviewTemporalClient};
 use serde::Deserialize;
 
-pub use self::duration::parse_duration;
+use self::duration::parse_duration;
 use self::push::run_push;
 use self::watch::{is_human_action_complete, poll_until, run_watch, write_timeout_json};
+use crate::non_empty;
 
 const MAX_TRIAGE_JSON_BYTES: usize = 4 << 20;
 
-/// Review command group.
 #[derive(Debug, Subcommand)]
-pub enum ReviewCommand {
+pub(crate) enum ReviewCommand {
     /// Pack a full-repo snapshot, upload to RustFS, start or update ReviewWorkflow, and wait.
     Push(Box<PushArgs>),
     /// Submit verified main-agent triage verdicts and wait for the human decision.
@@ -37,111 +37,102 @@ pub enum ReviewCommand {
     List(ListArgs),
 }
 
-/// Returns true when `command` requires a RustFS S3 client.
-pub const fn command_needs_s3(command: &ReviewCommand) -> bool {
-    matches!(command, ReviewCommand::Push(_))
-}
-
-/// Arguments for `krakozhia review push`.
 #[derive(Debug, Args)]
-pub struct PushArgs {
+pub(crate) struct PushArgs {
     /// Existing review ID to push revision N+1 into.
     #[arg(long)]
-    pub review: Option<String>,
+    pub(super) review: Option<String>,
     /// Project slug override (defaults to canonical repository name).
     #[arg(long)]
-    pub project: Option<String>,
+    pub(super) project: Option<String>,
     /// Base branch or ref (defaults to origin/HEAD, main, or master).
     #[arg(long)]
-    pub base: Option<String>,
+    pub(super) base: Option<String>,
     /// Explicit git revision range `<base>..<head>`.
     #[arg(long)]
-    pub range: Option<String>,
+    pub(super) range: Option<String>,
     /// Include staged, unstaged, and untracked non-ignored changes against base.
     #[arg(long)]
-    pub working_tree: bool,
+    pub(super) working_tree: bool,
     /// Review title override.
     #[arg(long)]
-    pub title: Option<String>,
+    pub(super) title: Option<String>,
     /// Inline Markdown summary for the revision.
     #[arg(long, conflicts_with = "summary_file")]
-    pub summary: Option<String>,
+    pub(super) summary: Option<String>,
     /// Local Markdown file containing the revision summary.
     #[arg(long = "summary-file")]
-    pub summary_file: Option<String>,
+    pub(super) summary_file: Option<String>,
     /// Concise Markdown summary of changes in this revision step.
     #[arg(long = "step-summary")]
-    pub step_summary: Option<String>,
+    pub(super) step_summary: Option<String>,
     /// Optional model override for all review steps (defaults to gemini-4-neon-high).
     #[arg(long)]
-    pub model: Option<String>,
+    pub(super) model: Option<String>,
     /// Finding IDs marked fixed by this revision (repeatable or comma-separated).
     #[arg(long = "fixed")]
-    pub fixed: Vec<String>,
+    pub(super) fixed: Vec<String>,
     /// Return immediately without waiting for audit completion.
     #[arg(long = "no-wait")]
-    pub no_wait: bool,
+    pub(super) no_wait: bool,
     /// Maximum wait duration before timing out (`0` waits indefinitely).
     #[arg(long, default_value = "30m")]
-    pub timeout: String,
+    pub(super) timeout: String,
     /// Print output as indented JSON.
     #[arg(long)]
-    pub json: bool,
+    pub(super) json: bool,
 }
 
-/// Arguments for `krakozhia review triage`.
 #[derive(Debug, Args)]
-pub struct TriageArgs {
+pub(crate) struct TriageArgs {
     /// Review identifier.
-    pub id: String,
+    id: String,
     /// Target audit ID (defaults to latest audit from workflow state).
     #[arg(long = "audit-id")]
-    pub audit_id: Option<String>,
+    audit_id: Option<String>,
     /// Path to JSON file containing `{ "summary_md": "...", "decisions": [...] }`.
     #[arg(long)]
-    pub file: Option<String>,
+    file: Option<String>,
     /// Read triage JSON from stdin.
     #[arg(long)]
-    pub stdin: bool,
+    stdin: bool,
     /// Return immediately without waiting for human action.
     #[arg(long = "no-wait")]
-    pub no_wait: bool,
+    no_wait: bool,
     /// Maximum wait duration before timing out (`0` waits indefinitely).
     #[arg(long, default_value = "30m")]
-    pub timeout: String,
+    timeout: String,
     /// Print output as indented JSON.
     #[arg(long)]
-    pub json: bool,
+    json: bool,
 }
 
-/// Arguments for `krakozhia review watch`.
 #[derive(Debug, Args)]
-pub struct WatchArgs {
+pub(crate) struct WatchArgs {
     /// Review identifier to watch.
-    pub id: String,
+    pub(super) id: String,
     /// Maximum wait duration before emitting timeout JSON (`0` waits indefinitely).
     #[arg(long, default_value = "30m")]
-    pub timeout: String,
+    pub(super) timeout: String,
     /// Keep watching when the review is already approved.
     #[arg(long = "ignore-approved")]
-    pub ignore_approved: bool,
+    pub(super) ignore_approved: bool,
 }
 
-/// Arguments for `krakozhia review list`.
 #[derive(Debug, Args)]
-pub struct ListArgs {
+pub(crate) struct ListArgs {
     /// Filter to project slug.
     #[arg(long)]
-    pub project: Option<String>,
+    project: Option<String>,
     /// Filter by status: active (default), open, changes_requested, approved, archived, or all.
     #[arg(long)]
-    pub status: Option<String>,
+    status: Option<String>,
     /// Maximum number of reviews to fetch from Temporal.
     #[arg(short = 'k', long, default_value_t = 50)]
-    pub limit: usize,
+    limit: usize,
     /// Print output as indented JSON.
     #[arg(long)]
-    pub json: bool,
+    json: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -152,8 +143,7 @@ struct TriageFilePayload {
     decisions: Vec<TriageDecisionInput>,
 }
 
-/// Dispatches a `review` subcommand.
-pub async fn execute(
+pub(crate) async fn execute(
     command: ReviewCommand,
     temporal: &ReviewTemporalClient,
     temporal_task_queue: &str,
@@ -182,19 +172,14 @@ async fn run_triage(
     } else {
         parse_duration(&args.timeout)?
     };
-    let file_path = args.file.clone();
+    let file_path = args.file;
     let use_stdin = args.stdin;
     let raw_json = tokio::task::spawn_blocking(move || read_triage_source(file_path, use_stdin))
         .await
         .context("join triage reader")??;
     let payload: TriageFilePayload =
         serde_json::from_str(&raw_json).context("parse triage JSON payload")?;
-    let audit_id = match args
-        .audit_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-    {
+    let audit_id = match non_empty(args.audit_id.as_deref()) {
         Some(id) => id.to_string(),
         None => {
             let current = temporal.get_state(&review_id).await?;
@@ -218,22 +203,17 @@ async fn run_triage(
         .with_context(|| format!("submit triage for {review_id}"))?;
 
     if !args.no_wait {
-        if let Some(waited) = poll_until(&review_id, temporal, timeout, |s| {
+        let Some(waited) = poll_until(&review_id, temporal, timeout, |s| {
             is_human_action_complete(s, false)
         })
         .await?
-        {
-            state = waited;
-        } else {
+        else {
             return write_timeout_json(stdout, &review_id);
-        }
+        };
+        state = waited;
     }
 
-    if args.json {
-        writeln!(stdout, "{}", serde_json::to_string_pretty(&state)?)?;
-        return Ok(());
-    }
-    print_state_summary(stdout, &state)
+    write_state_output(stdout, &state, args.json)
 }
 
 async fn run_list(
@@ -245,12 +225,7 @@ async fn run_list(
     let mut rows = temporal
         .list_reviews_with_scope(0, status_filter.list_scope())
         .await?;
-    if let Some(proj) = args
-        .project
-        .as_deref()
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-    {
+    if let Some(proj) = non_empty(args.project.as_deref()) {
         rows.retain(|r| r.review.project == proj);
     }
     rows.retain(|r| status_filter.matches(r.review.status));
@@ -290,7 +265,7 @@ async fn run_list(
 
 pub(super) fn parse_review_id(raw: &str) -> Result<String> {
     let trimmed = raw.trim();
-    validate_review_id(trimmed).map_err(|err| anyhow::anyhow!(err.message))?;
+    validate_review_id(trimmed)?;
     Ok(trimmed.to_string())
 }
 
@@ -319,10 +294,15 @@ fn read_triage_source(file_path: Option<String>, use_stdin: bool) -> Result<Stri
     }
 }
 
-pub(super) fn print_state_summary(
+pub(super) fn write_state_output(
     stdout: &mut (dyn Write + Send),
     state: &ReviewWorkflowState,
+    json: bool,
 ) -> Result<()> {
+    if json {
+        writeln!(stdout, "{}", serde_json::to_string_pretty(state)?)?;
+        return Ok(());
+    }
     writeln!(
         stdout,
         "Review ID: {}\nProject: {}\nRevision: {}\nStatus: {}\nPhase: {}",
@@ -333,27 +313,22 @@ pub(super) fn print_state_summary(
         state.phase.as_str()
     )?;
     if let Some(audit) = &state.detail.latest_audit {
-        let total = audit
+        let mut total = 0usize;
+        let mut confirmed = 0usize;
+        let mut approved = 0usize;
+        for finding in audit
             .findings
             .iter()
             .filter(|f| f.duplicate_of_id.is_none())
-            .count();
-        let confirmed = audit
-            .findings
-            .iter()
-            .filter(|f| {
-                f.duplicate_of_id.is_none()
-                    && f.triage_status == ReviewFindingTriageStatus::Confirmed
-            })
-            .count();
-        let approved = audit
-            .findings
-            .iter()
-            .filter(|f| {
-                f.duplicate_of_id.is_none()
-                    && f.human_decision == ReviewFindingHumanDecision::Approved
-            })
-            .count();
+        {
+            total += 1;
+            if finding.triage_status == ReviewFindingTriageStatus::Confirmed {
+                confirmed += 1;
+            }
+            if finding.human_decision == ReviewFindingHumanDecision::Approved {
+                approved += 1;
+            }
+        }
         writeln!(
             stdout,
             "Audit ID: {} ({})\nFindings: {} primary ({} confirmed, {} approved)",
@@ -379,9 +354,7 @@ enum StatusFilter {
 
 impl StatusFilter {
     fn parse(raw: Option<&str>) -> Result<Self> {
-        let normalized = raw
-            .map(|s| s.trim().to_ascii_lowercase())
-            .filter(|s| !s.is_empty());
+        let normalized = non_empty(raw).map(str::to_ascii_lowercase);
         match normalized.as_deref() {
             None | Some("active") => Ok(Self::Active),
             Some("all") => Ok(Self::All),
@@ -396,12 +369,8 @@ impl StatusFilter {
     const fn list_scope(self) -> ReviewListScope {
         match self {
             Self::All => ReviewListScope::RunningAndCompleted,
-            Self::Exact(ReviewStatus::Approved | ReviewStatus::Archived) => {
-                ReviewListScope::CompletedOnly
-            }
-            Self::Active | Self::Exact(ReviewStatus::Open | ReviewStatus::ChangesRequested) => {
-                ReviewListScope::RunningOnly
-            }
+            Self::Exact(status) if status.is_closed() => ReviewListScope::CompletedOnly,
+            Self::Active | Self::Exact(_) => ReviewListScope::RunningOnly,
         }
     }
 

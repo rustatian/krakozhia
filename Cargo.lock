@@ -1821,11 +1821,10 @@ name = "krakozhia-artifacts"
 version = "0.1.0"
 dependencies = [
  "bytes",
- "futures-util",
+ "futures",
  "krakozhia-protocol",
  "libc",
  "object_store",
- "serde",
  "serde_json",
  "tar",
  "tempfile",
@@ -1841,7 +1840,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
- "chrono",
  "futures",
  "hex",
  "krakozhia-kb",
@@ -1914,13 +1912,11 @@ dependencies = [
  "chrono",
  "futures",
  "krakozhia-protocol",
- "temporalio-client",
  "temporalio-common",
  "temporalio-macros",
  "temporalio-sdk",
  "temporalio-workflow",
  "tokio",
- "tokio-util",
  "tracing",
  "tracing-subscriber",
 ]

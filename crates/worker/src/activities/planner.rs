@@ -12,11 +12,7 @@ use crate::review::{
     build_deterministic_fallback_steps, build_planner_prompt, planner_output_schema_json,
     validate_plan_to_steps,
 };
-use crate::runner::{
-    CliExecutionMeta, CliJobHandle, FailureAction, JobSetup, ResolvedJobCli,
-    classify_output_failure, failure_to_activity_error, prepare_cli_job, resolve_job_cli,
-    run_reviewer_cli_job,
-};
+use crate::runner::{CliJobHandle, CliRunOutcome, ExecutionTimes, JobSetup, prepare_cli_job};
 
 const DEFAULT_PLANNER_MAX_ATTEMPTS: u32 = 2;
 
@@ -56,54 +52,50 @@ pub async fn run_plan_review<R: ActivityRuntime>(
     .await?;
 
     let prompt_input = job.prompt_input();
-    let prompt = build_planner_prompt(&prompt_input, &job.ctx.gate, &job.candidate_skills);
-    let exec = run_reviewer_cli_job(state, &job, prompt).await;
+    let prompt = build_planner_prompt(&prompt_input, &job.ctx.gate, &job.ws.staged_skills);
 
-    let (job, cli_res, meta) = match resolve_job_cli(job, exec, fallback_outcome).await? {
-        ResolvedJobCli::Succeeded { job, cli_res, meta } => (job, cli_res, meta),
-        ResolvedJobCli::Terminal(outcome) => return Ok(outcome),
+    let (job, final_text, times) = match job.run_cli(state, prompt, fallback_outcome).await? {
+        CliRunOutcome::Succeeded {
+            job,
+            final_text,
+            times,
+        } => (*job, final_text, times),
+        CliRunOutcome::Terminal(outcome) => return Ok(outcome),
     };
 
-    let outcome = match decode_structured_json::<AuditPlan>(&cli_res.final_text)
-        .map_err(|e| format!("{e}: {}", cli_res.final_text))
-        .and_then(|audit_plan| {
-            validate_plan_to_steps(&audit_plan, &job.ctx.gate, &job.candidate_skills)
-        }) {
-        Ok(valid) => PlanOutcome {
-            summary: valid.summary,
-            used_fallback: valid.used_fallback,
-            error_message: String::new(),
-            steps: valid.steps,
-            skipped: valid.skipped,
-            started_at: Some(meta.started_at),
-            finished_at: Some(meta.finished_at),
-        },
-        Err(err) => match classify_output_failure(job.attempt, job.max_attempts, &err) {
-            FailureAction::Terminal(clean_err) => fallback_outcome(&job, clean_err, meta),
-            retryable => {
-                job.cleanup().await;
-                return Err(failure_to_activity_error(retryable));
-            }
-        },
+    let valid = match decode_structured_json::<AuditPlan>(&final_text)
+        .map_err(|e| format!("{e}: {final_text}"))
+        .and_then(|plan| validate_plan_to_steps(&plan, &job.ctx.gate, &job.ws.staged_skills))
+    {
+        Ok(valid) => valid,
+        Err(err) => return job.finish_output_error(&err, times, fallback_outcome).await,
     };
 
     job.cleanup().await;
-    Ok(outcome)
+    Ok(PlanOutcome {
+        summary: valid.summary,
+        used_fallback: valid.used_fallback,
+        error_message: String::new(),
+        steps: valid.steps,
+        skipped: valid.skipped,
+        started_at: Some(times.started_at),
+        finished_at: Some(times.finished_at),
+    })
 }
 
 fn fallback_outcome<R: ActivityRuntime>(
     job: &CliJobHandle<R>,
     error: String,
-    meta: CliExecutionMeta,
+    times: ExecutionTimes,
 ) -> PlanOutcome {
-    let plan = build_deterministic_fallback_steps(&job.ctx.gate, &job.candidate_skills, &error);
+    let plan = build_deterministic_fallback_steps(&job.ctx.gate, &job.ws.staged_skills, &error);
     PlanOutcome {
         summary: plan.summary,
         used_fallback: plan.used_fallback,
         error_message: error,
         steps: plan.steps,
         skipped: plan.skipped,
-        started_at: Some(meta.started_at),
-        finished_at: Some(meta.finished_at),
+        started_at: Some(times.started_at),
+        finished_at: Some(times.finished_at),
     }
 }

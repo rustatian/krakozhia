@@ -1,9 +1,10 @@
 use std::io::{self, Write as _};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use anyhow::{Context as _, Result};
+use chrono::Utc;
 use crossterm::event::{self, Event};
 use crossterm::execute;
 use crossterm::terminal::{
@@ -22,9 +23,7 @@ pub(super) enum ExitReason {
     SignalTerminate,
 }
 
-pub(super) struct TerminalGuard {
-    active: bool,
-}
+pub(super) struct TerminalGuard;
 
 impl TerminalGuard {
     pub(super) fn enter() -> Result<Self> {
@@ -33,16 +32,13 @@ impl TerminalGuard {
             restore_terminal();
             return Err(err).context("failed to enter alternate screen");
         }
-        Ok(Self { active: true })
+        Ok(Self)
     }
 }
 
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
-        if self.active {
-            restore_terminal();
-            self.active = false;
-        }
+        restore_terminal();
     }
 }
 
@@ -60,9 +56,7 @@ pub(super) fn install_panic_hook() {
 }
 
 pub(super) fn current_unix_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
+    Utc::now().timestamp().max(0) as u64
 }
 
 pub(super) fn emit_raw_sequences(seqs: &[String]) {
@@ -76,7 +70,7 @@ pub(super) fn emit_raw_sequences(seqs: &[String]) {
     let _ = out.flush();
 }
 
-/// Builds terminal escape sequences emitted during shutdown.
+/// Builds terminal escape sequences for shutdown.
 pub(super) fn build_exit_sequences(
     reason: ExitReason,
     resume_token: Option<&RexResumeToken>,

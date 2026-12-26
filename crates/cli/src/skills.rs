@@ -22,25 +22,23 @@ use krakozhia_protocol::skill::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-/// Skills command group.
 #[derive(Debug, Subcommand)]
-pub enum SkillsCommand {
+pub(crate) enum SkillsCommand {
     /// Package all skills from a manifest JSON file into `skills/bundle.tar.zst`.
     Upload(UploadArgs),
 }
 
-/// Arguments for `krakozhia skills upload`.
 #[derive(Debug, Args)]
-pub struct UploadArgs {
+pub(crate) struct UploadArgs {
     /// Path to the review skills manifest JSON file.
     #[arg(long, default_value = "kb/review-skills.json")]
-    pub manifest: PathBuf,
+    manifest: PathBuf,
     /// Validate and pack the bundle locally without uploading to RustFS.
     #[arg(long = "dry-run")]
-    pub dry_run: bool,
+    pub(crate) dry_run: bool,
     /// Print summary as JSON.
     #[arg(long)]
-    pub json: bool,
+    json: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -69,9 +67,15 @@ struct UploadSummary {
     key: String,
     skill_count: usize,
     archive_bytes: usize,
-    #[serde(skip_serializing_if = "is_false")]
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     dry_run: bool,
     skills: Vec<String>,
+}
+
+#[derive(Debug)]
+struct BuiltSkillsBundle {
+    bytes: bytes::Bytes,
+    summary: UploadSummary,
 }
 
 struct SkillWalkState {
@@ -80,31 +84,27 @@ struct SkillWalkState {
     skill_md_index: Option<usize>,
 }
 
-/// Validates and packs `skills/bundle.tar.zst` locally without uploading.
-pub fn execute_upload_dry_run(args: &UploadArgs, stdout: &mut (dyn Write + Send)) -> Result<()> {
-    let (bundle_bytes, summary) = build_bundle(&args.manifest, true)?;
-    let _ = bundle_bytes;
-    write_summary(stdout, &summary, args.json)
-}
-
-/// Validates, packs, and uploads `skills/bundle.tar.zst` to RustFS.
-pub async fn execute_upload(
+pub(crate) async fn execute_upload(
     args: &UploadArgs,
-    artifacts: &ArtifactStore,
+    artifacts: Option<&ArtifactStore>,
     stdout: &mut (dyn Write + Send),
 ) -> Result<()> {
     let manifest_path = args.manifest.clone();
-    let (bundle_bytes, summary) =
-        tokio::task::spawn_blocking(move || build_bundle(&manifest_path, false)).await??;
-    let key = ArtifactKey::skills_bundle();
-    artifacts
-        .put_bytes(&key, bundle_bytes)
-        .await
-        .with_context(|| format!("upload {key} to RustFS"))?;
-    write_summary(stdout, &summary, args.json)
+    let dry_run = args.dry_run;
+    let built =
+        tokio::task::spawn_blocking(move || build_bundle(&manifest_path, dry_run)).await??;
+    if !dry_run {
+        let store = artifacts.ok_or_else(|| anyhow::anyhow!("RustFS store required"))?;
+        let key = ArtifactKey::skills_bundle();
+        store
+            .put_bytes(&key, built.bytes)
+            .await
+            .with_context(|| format!("upload {key} to RustFS"))?;
+    }
+    write_summary(stdout, &built.summary, args.json)
 }
 
-fn build_bundle(manifest_path: &Path, dry_run: bool) -> Result<(bytes::Bytes, UploadSummary)> {
+fn build_bundle(manifest_path: &Path, dry_run: bool) -> Result<BuiltSkillsBundle> {
     let raw = fs::read_to_string(manifest_path)
         .with_context(|| format!("read skills manifest {}", manifest_path.display()))?;
     let manifest: BundleManifestFile =
@@ -120,16 +120,14 @@ fn build_bundle(manifest_path: &Path, dry_run: bool) -> Result<(bytes::Bytes, Up
 
     let mut inputs = Vec::with_capacity(manifest.skills.len());
     let mut seen_names = BTreeSet::new();
-    let mut skill_names = Vec::with_capacity(manifest.skills.len());
 
     for entry in &manifest.skills {
-        let name = validate_skill_name(&entry.name).map_err(|err| anyhow::anyhow!(err.message))?;
+        let name = validate_skill_name(&entry.name)?;
         if !seen_names.insert(name.clone()) {
             bail!("duplicate skill {name:?} in manifest");
         }
         let source_root = expand_manifest_path(&entry.source, &repo_root, &agents_skills)?;
-        let skill_dir = source_root.join(&name);
-        let resolved_dir = resolve_skill_dir(&skill_dir, &name)?;
+        let resolved_dir = resolve_skill_dir(&source_root.join(&name), &name)?;
 
         let mut walk = SkillWalkState {
             files: Vec::new(),
@@ -157,17 +155,8 @@ fn build_bundle(manifest_path: &Path, dry_run: bool) -> Result<(bytes::Bytes, Up
         };
 
         let project = normalize_project(&entry.project)?;
-        let languages = if entry.languages.is_empty() {
-            Vec::new()
-        } else {
-            normalize_languages(&entry.languages).map_err(|err| anyhow::anyhow!(err.message))?
-        };
-        let path_patterns = if entry.path_patterns.is_empty() {
-            Vec::new()
-        } else {
-            normalize_path_patterns(&entry.path_patterns)
-                .map_err(|err| anyhow::anyhow!(err.message))?
-        };
+        let languages = normalize_languages(&entry.languages)?;
+        let path_patterns = normalize_path_patterns(&entry.path_patterns)?;
         let lenses = normalize_lenses(&entry.lenses)?;
 
         let digests: Vec<ReviewSkillFileDigest> = walk
@@ -181,7 +170,6 @@ fn build_bundle(manifest_path: &Path, dry_run: bool) -> Result<(bytes::Bytes, Up
             .collect();
         let content_hash = compute_skill_content_hash(&overlay_md, &digests);
 
-        skill_names.push(name.clone());
         inputs.push(SkillBundleInput {
             meta: SkillsBundleEntry {
                 name,
@@ -198,16 +186,15 @@ fn build_bundle(manifest_path: &Path, dry_run: bool) -> Result<(bytes::Bytes, Up
     }
 
     inputs.sort_by(|a, b| a.meta.name.cmp(&b.meta.name));
-    skill_names.sort();
-    let bundle_bytes = pack_skills_bundle_tar_zst(&inputs).context("pack skills bundle")?;
+    let bytes = pack_skills_bundle_tar_zst(&inputs).context("pack skills bundle")?;
     let summary = UploadSummary {
         key: ArtifactKey::skills_bundle().to_string(),
         skill_count: inputs.len(),
-        archive_bytes: bundle_bytes.len(),
+        archive_bytes: bytes.len(),
         dry_run,
-        skills: skill_names,
+        skills: seen_names.into_iter().collect(),
     };
-    Ok((bundle_bytes, summary))
+    Ok(BuiltSkillsBundle { bytes, summary })
 }
 
 fn write_summary(
@@ -330,15 +317,15 @@ fn walk_skill_dir(
         if base == ".DS_Store" || base == "Thumbs.db" || rel_slash == "CHANGELOG.md" {
             continue;
         }
-        let ext = path
+        if path
             .extension()
             .and_then(|e| e.to_str())
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        if matches!(
-            ext.as_str(),
-            "png" | "jpg" | "jpeg" | "gif" | "webp" | "ico"
-        ) {
+            .is_some_and(|ext| {
+                ["png", "jpg", "jpeg", "gif", "webp", "ico"]
+                    .iter()
+                    .any(|ignored| ext.eq_ignore_ascii_case(ignored))
+            })
+        {
             continue;
         }
         if meta.len() > MAX_SKILL_FILE_BYTES as u64 {
@@ -379,7 +366,7 @@ fn is_executable(_meta: &fs::Metadata) -> bool {
 }
 
 fn validate_skill_frontmatter(expected_name: &str, raw: &[u8]) -> Result<SkillFrontmatter> {
-    let fm = parse_skill_frontmatter(raw).map_err(|err| anyhow::anyhow!(err.message))?;
+    let fm = parse_skill_frontmatter(raw)?;
     if fm.name.is_empty() {
         bail!("SKILL.md frontmatter must set a non-empty name");
     }
@@ -407,16 +394,11 @@ fn normalize_project(raw: &str) -> Result<String> {
 }
 
 fn normalize_lenses(raw: &[String]) -> Result<Vec<String>> {
-    let mut set = BTreeSet::new();
-    for entry in raw {
-        let norm = validate_skill_lens(entry).map_err(|err| anyhow::anyhow!(err.message))?;
-        set.insert(norm);
-    }
+    let set = raw
+        .iter()
+        .map(|entry| validate_skill_lens(entry))
+        .collect::<Result<BTreeSet<_>, _>>()?;
     Ok(set.into_iter().collect())
-}
-
-fn is_false(value: &bool) -> bool {
-    !*value
 }
 
 #[cfg(test)]
@@ -458,15 +440,14 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        let (packed, summary) = build_bundle(&manifest, true).unwrap();
-        assert_eq!(summary.skill_count, 1);
+        let built = build_bundle(&manifest, true).unwrap();
+        assert_eq!(built.summary.skill_count, 1);
         let extract_dir = tmp.path().join("out");
-        let extracted = extract_skills_bundle(&packed, &extract_dir).unwrap();
+        let extracted = extract_skills_bundle(&built.bytes, &extract_dir).unwrap();
         assert_eq!(extracted.skills[0].name, "alpha");
         let merged = fs::read_to_string(extract_dir.join("alpha/SKILL.md")).unwrap();
         assert!(merged.contains("Extra overlay rule"));
 
-        // Duplicate skill names are rejected.
         fs::write(
             &manifest,
             serde_json::json!({
@@ -485,7 +466,6 @@ mod tests {
                 .contains("duplicate skill")
         );
 
-        // Frontmatter name mismatch is rejected.
         let mismatch_dir = skills_root.join("mismatch");
         fs::create_dir_all(&mismatch_dir).unwrap();
         fs::write(
@@ -508,7 +488,6 @@ mod tests {
                 .contains("does not match")
         );
 
-        // File exceeding MAX_SKILL_FILE_BYTES is rejected.
         let huge_dir = write_valid_skill(&skills_root, "huge", "Too large");
         fs::write(
             huge_dir.join("big.txt"),
@@ -530,7 +509,6 @@ mod tests {
                 .contains("exceeds")
         );
 
-        // Nested symlink inside skill directory is rejected.
         #[cfg(unix)]
         {
             let link_dir = write_valid_skill(&skills_root, "linked", "Has symlink");

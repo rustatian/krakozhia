@@ -1,9 +1,11 @@
-//! Binary entry point for the always-on Temporal workflow host (`ReviewWorkflow` and `AuditPassWorkflow`).
+//! Binary entry point for the Temporal workflow host.
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 use krakozhia_protocol::temporal::{DEFAULT_TEMPORAL_NAMESPACE, WORKFLOW_QUEUE};
-use krakozhia_workflow::client::{TemporalConfig, TemporalHandle};
-use tokio_util::sync::CancellationToken;
+use krakozhia_protocol::temporal_client::connect_temporal_client;
+use krakozhia_workflow::audit_pass::AuditPassWorkflow;
+use krakozhia_workflow::review::ReviewWorkflow;
+use temporalio_sdk::{Runtime, Worker, WorkerOptions};
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
@@ -11,20 +13,26 @@ async fn main() -> Result<()> {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     tracing_subscriber::fmt().with_env_filter(filter).init();
 
-    let address = env_trimmed("KRAKOZHIA_TEMPORAL_ADDRESS");
-    if address.is_empty() {
-        anyhow::bail!("KRAKOZHIA_TEMPORAL_ADDRESS environment variable is required");
-    }
-    let namespace = env_or_default("KRAKOZHIA_TEMPORAL_NAMESPACE", DEFAULT_TEMPORAL_NAMESPACE);
-    let task_queue = env_or_default("KRAKOZHIA_TEMPORAL_TASK_QUEUE", WORKFLOW_QUEUE);
+    let address = env_non_empty("KRAKOZHIA_TEMPORAL_ADDRESS")
+        .context("KRAKOZHIA_TEMPORAL_ADDRESS environment variable is required")?;
+    let namespace = env_non_empty("KRAKOZHIA_TEMPORAL_NAMESPACE")
+        .unwrap_or_else(|| DEFAULT_TEMPORAL_NAMESPACE.to_string());
+    let task_queue = env_non_empty("KRAKOZHIA_TEMPORAL_TASK_QUEUE")
+        .unwrap_or_else(|| WORKFLOW_QUEUE.to_string());
 
-    let handle = TemporalHandle::connect(TemporalConfig {
-        address: address.clone(),
-        namespace: namespace.clone(),
-        task_queue: task_queue.clone(),
-    })
-    .await
-    .context("failed to connect to Temporal")?;
+    let runtime = Runtime::from_current_tokio(Default::default())
+        .map_err(|err| anyhow!("init temporal runtime: {err}"))?;
+    let client = connect_temporal_client(&address, &namespace)
+        .await
+        .context("failed to connect to Temporal")?;
+    let worker_options = WorkerOptions::new(&task_queue)
+        .register_workflow::<ReviewWorkflow>()
+        .map_err(|err| anyhow!("register ReviewWorkflow: {err}"))?
+        .register_workflow::<AuditPassWorkflow>()
+        .map_err(|err| anyhow!("register AuditPassWorkflow: {err}"))?
+        .build();
+    let worker = Worker::new(&runtime, client, worker_options)
+        .map_err(|err| anyhow!("create temporal worker: {err}"))?;
 
     tracing::info!(
         temporal_address = %address,
@@ -33,30 +41,20 @@ async fn main() -> Result<()> {
         "krakozhia-workflow polling"
     );
 
-    let shutdown = CancellationToken::new();
-    let signal_task = tokio::spawn(shutdown_signal(shutdown.clone()));
-    let worker_res = handle.run_workflow_worker(shutdown.cancelled()).await;
-    signal_task.abort();
-    worker_res.context("Temporal workflow worker exited with error")?;
-    Ok(())
+    worker
+        .run_until(shutdown_signal())
+        .await
+        .map_err(|err| anyhow!("Temporal workflow worker exited with error: {err}"))
 }
 
-fn env_trimmed(key: &str) -> String {
+fn env_non_empty(key: &str) -> Option<String> {
     std::env::var(key)
+        .ok()
         .map(|value| value.trim().to_string())
-        .unwrap_or_default()
+        .filter(|value| !value.is_empty())
 }
 
-fn env_or_default(key: &str, default: &str) -> String {
-    let value = env_trimmed(key);
-    if value.is_empty() {
-        default.to_string()
-    } else {
-        value
-    }
-}
-
-async fn shutdown_signal(shutdown: CancellationToken) {
+async fn shutdown_signal() {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
     };
@@ -79,5 +77,4 @@ async fn shutdown_signal(shutdown: CancellationToken) {
         () = ctrl_c => tracing::info!("received SIGINT, shutting down"),
         () = terminate => tracing::info!("received SIGTERM, shutting down"),
     }
-    shutdown.cancel();
 }

@@ -6,10 +6,10 @@ use krakozhia_protocol::temporal_client::{
 };
 use ktui::rex::format_osc_7501;
 use ktui::state::{
-    AppState, DetailState, DetailTab, FocusPane, Route, SendConfirmedBlock, ToastLevel,
+    AppState, DetailState, DetailTab, Route, SendConfirmedBlock, ToastLevel,
     send_confirmed_block_reason, sorted_confirmed_finding_ids,
 };
-use ktui::ui::theme::sanitize_terminal_text;
+use ktui::ui::sanitize_terminal_text;
 
 use super::terminal::{current_unix_secs, emit_raw_sequences, emit_route_resume_record};
 use super::{
@@ -31,16 +31,6 @@ pub(super) fn sync_toast_expiry(state: &AppState, ctx: &mut RuntimeContext) {
         ctx.toast_expires_at = Some(Instant::now() + TOAST_DURATION);
         ctx.last_toast_seq = state.toast_seq;
     }
-}
-
-pub(super) fn push_timed_toast(
-    state: &mut AppState,
-    ctx: &mut RuntimeContext,
-    level: ToastLevel,
-    message: impl Into<String>,
-) {
-    state.set_toast(level, message);
-    sync_toast_expiry(state, ctx);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -167,7 +157,7 @@ fn require_client(state: &mut AppState, ctx: &mut RuntimeContext) -> Option<Revi
     if let Some(client) = ctx.client.clone() {
         return Some(client);
     }
-    push_timed_toast(state, ctx, ToastLevel::Warning, OFFLINE_ACTION_MSG);
+    state.set_toast(ToastLevel::Warning, OFFLINE_ACTION_MSG);
     spawn_connect(ctx);
     None
 }
@@ -282,19 +272,17 @@ pub(super) fn dispatch_effects(
                 mut finding_ids,
             } => {
                 finding_ids.sort_unstable();
-                let Some((detail, audit)) = state
-                    .detail
-                    .as_ref()
-                    .and_then(|d| d.detail.as_ref())
-                    .and_then(|d| d.latest_audit.as_ref().map(|a| (d, a)))
-                    .filter(|(d, a)| {
-                        d.review.id == review_id
-                            && a.audit.id == audit_id
-                            && a.audit.review_id == review_id
-                            && a.audit.revision == d.review.current_revision
-                    })
-                else {
-                    push_timed_toast(state, ctx, ToastLevel::Warning, FINDINGS_CHANGED_MSG);
+                let Some(detail) = state.detail.as_ref().and_then(|d| d.detail.as_ref()) else {
+                    state.set_toast(ToastLevel::Warning, FINDINGS_CHANGED_MSG);
+                    continue;
+                };
+                let Some(audit) = detail.latest_audit.as_ref().filter(|a| {
+                    detail.review.id == review_id
+                        && a.audit.id == audit_id
+                        && a.audit.review_id == review_id
+                        && a.audit.revision == detail.review.current_revision
+                }) else {
+                    state.set_toast(ToastLevel::Warning, FINDINGS_CHANGED_MSG);
                     continue;
                 };
                 let live_confirmed_ids = sorted_confirmed_finding_ids(&audit.findings);
@@ -305,11 +293,11 @@ pub(super) fn dispatch_effects(
                 ) {
                     let (SendConfirmedBlock::Info(message) | SendConfirmedBlock::Warning(message)) =
                         block;
-                    push_timed_toast(state, ctx, ToastLevel::Warning, message);
+                    state.set_toast(ToastLevel::Warning, message);
                     continue;
                 }
                 if live_confirmed_ids != finding_ids {
-                    push_timed_toast(state, ctx, ToastLevel::Warning, FINDINGS_CHANGED_MSG);
+                    state.set_toast(ToastLevel::Warning, FINDINGS_CHANGED_MSG);
                     continue;
                 }
                 let Some(client) = require_client(state, ctx) else {
@@ -446,10 +434,10 @@ pub(super) fn apply_action_result(
                     ctx.detail_poll_in_flight = false;
                     state.apply_review_detail(wf_state.detail);
                 }
-                push_timed_toast(state, ctx, ToastLevel::Success, message);
+                state.set_toast(ToastLevel::Success, message);
                 spawn_inbox_refresh(ctx, InboxRefreshTrigger::StateChanged, DEFAULT_LIST_LIMIT);
             }
-            Err(err) => push_timed_toast(state, ctx, ToastLevel::Error, err),
+            Err(err) => state.set_toast(ToastLevel::Error, err),
         },
         ActionResult::DeletedReview { review_id, result } => match result {
             Ok(()) => {
@@ -457,10 +445,10 @@ pub(super) fn apply_action_result(
                     ctx.review_fetch_seq = ctx.review_fetch_seq.wrapping_add(1);
                     ctx.detail_poll_in_flight = false;
                 }
-                push_timed_toast(state, ctx, ToastLevel::Info, "Review deleted.");
+                state.set_toast(ToastLevel::Info, "Review deleted.");
                 spawn_inbox_refresh(ctx, InboxRefreshTrigger::StateChanged, DEFAULT_LIST_LIMIT);
             }
-            Err(err) => push_timed_toast(state, ctx, ToastLevel::Error, err),
+            Err(err) => state.set_toast(ToastLevel::Error, err),
         },
     }
 }
@@ -488,12 +476,8 @@ fn react_to_new_review(
             review_id: notice.id.clone(),
         };
         state.detail = Some(DetailState::new(notice.id.clone()));
-        state.modal = None;
-        state.focus = FocusPane::Main;
         spawn_get_review(ctx, notice.id);
-        push_timed_toast(
-            state,
-            ctx,
+        state.set_toast(
             ToastLevel::Info,
             format!(
                 "Switched to new review {}: {}",
@@ -502,9 +486,7 @@ fn react_to_new_review(
             ),
         );
     } else if on_detail_other {
-        push_timed_toast(
-            state,
-            ctx,
+        state.set_toast(
             ToastLevel::Info,
             format!(
                 "New review pushed: {} ({})",

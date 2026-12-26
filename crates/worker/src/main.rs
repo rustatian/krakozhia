@@ -6,7 +6,6 @@ use anyhow::{Context, Result};
 use krakozhia_artifacts::{ArtifactStore, S3Config};
 use krakozhia_worker::activities::run_workers;
 use krakozhia_worker::config::{ConfigOutcome, parse_config};
-use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
@@ -30,15 +29,11 @@ async fn main() -> Result<()> {
         "worker RustFS artifact store initialized"
     );
 
-    let shutdown = CancellationToken::new();
-    let signal_task = tokio::spawn(shutdown_signal(shutdown.clone()));
-    let res = run_workers(cfg, artifacts, shutdown.clone()).await;
-    shutdown.cancel();
-    signal_task.abort();
-    Ok(res?)
+    run_workers(cfg, artifacts, shutdown_signal()).await?;
+    Ok(())
 }
 
-async fn shutdown_signal(shutdown: CancellationToken) {
+async fn shutdown_signal() {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
     };
@@ -61,5 +56,4 @@ async fn shutdown_signal(shutdown: CancellationToken) {
         () = ctrl_c => tracing::info!("received SIGINT, shutting down worker"),
         () = terminate => tracing::info!("received SIGTERM, shutting down worker"),
     }
-    shutdown.cancel();
 }

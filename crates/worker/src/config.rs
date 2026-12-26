@@ -15,10 +15,8 @@ const DEFAULT_CONCURRENCY: usize = 1;
 /// Configuration validation and parsing errors.
 #[derive(Debug, Error)]
 pub enum ConfigError {
-    /// CLI parsing error.
     #[error("{0}")]
     Parse(String),
-    /// Invalid flag or environment value.
     #[error("{0}")]
     Invalid(String),
 }
@@ -26,21 +24,13 @@ pub enum ConfigError {
 /// Validated vendor-agnostic worker runtime configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkerConfig {
-    /// Temporal frontend gRPC address.
     pub temporal_address: String,
-    /// Temporal namespace.
     pub temporal_namespace: String,
-    /// Temporal activity task queue watched by this worker.
     pub task_queue: String,
-    /// Maximum concurrent review activities executed by this worker.
     pub concurrency: usize,
-    /// Root directory for cached skills bundle and job workspaces.
     pub work_root: PathBuf,
-    /// Reviewer CLI executable name or absolute path.
     pub cli_bin: String,
-    /// Reviewer CLI `--mode` flag value.
     pub cli_mode: String,
-    /// Optional extra constant CLI arguments forwarded on every invocation.
     pub cli_extra_args: Vec<String>,
 }
 
@@ -71,9 +61,8 @@ struct CliArgs {
 /// Outcome of parsing CLI arguments and environment variables.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfigOutcome {
-    /// Run the worker with the validated configuration.
     Run(Box<WorkerConfig>),
-    /// Print help or version text to stdout and exit with code 0.
+    /// Prints help or version text to stdout and exits with code 0.
     Display(String),
 }
 
@@ -85,8 +74,7 @@ pub fn parse_config() -> Result<ConfigOutcome, ConfigError> {
     parse_config_from(&arg_refs, &env)
 }
 
-/// Parses CLI arguments using an explicit environment map.
-pub fn parse_config_from(
+fn parse_config_from(
     args: &[&str],
     env: &HashMap<String, String>,
 ) -> Result<ConfigOutcome, ConfigError> {
@@ -100,7 +88,8 @@ pub fn parse_config_from(
 
     let temporal_address = resolve_non_empty(
         cli.temporal_address.as_deref(),
-        env.get("KRAKOZHIA_TEMPORAL_ADDRESS").map(String::as_str),
+        env,
+        "KRAKOZHIA_TEMPORAL_ADDRESS",
         "",
     );
     if temporal_address.is_empty() {
@@ -112,12 +101,14 @@ pub fn parse_config_from(
 
     let temporal_namespace = resolve_non_empty(
         cli.temporal_namespace.as_deref(),
-        env.get("KRAKOZHIA_TEMPORAL_NAMESPACE").map(String::as_str),
+        env,
+        "KRAKOZHIA_TEMPORAL_NAMESPACE",
         DEFAULT_TEMPORAL_NAMESPACE,
     );
     let task_queue = resolve_non_empty(
         cli.task_queue.as_deref(),
-        env.get("KRAKOZHIA_WORKER_TASK_QUEUE").map(String::as_str),
+        env,
+        "KRAKOZHIA_WORKER_TASK_QUEUE",
         REVIEW_WORKER_QUEUE,
     );
     if cli.work_root.as_os_str().is_empty() {
@@ -133,12 +124,14 @@ pub fn parse_config_from(
 
     let cli_bin = resolve_non_empty(
         cli.cli_bin.as_deref(),
-        env.get("KRAKOZHIA_CLI_BIN").map(String::as_str),
+        env,
+        "KRAKOZHIA_CLI_BIN",
         DEFAULT_CLI_BIN,
     );
     let cli_mode = resolve_non_empty(
         cli.cli_mode.as_deref(),
-        env.get("KRAKOZHIA_CLI_MODE").map(String::as_str),
+        env,
+        "KRAKOZHIA_CLI_MODE",
         DEFAULT_CLI_MODE,
     );
     let cli_extra_args: Vec<String> = cli
@@ -165,9 +158,18 @@ fn non_empty_trimmed(raw: &str) -> Option<&str> {
     (!trimmed.is_empty()).then_some(trimmed)
 }
 
-fn resolve_non_empty(flag: Option<&str>, env_val: Option<&str>, default: &str) -> String {
+fn resolve_non_empty(
+    flag: Option<&str>,
+    env: &HashMap<String, String>,
+    env_key: &str,
+    default: &str,
+) -> String {
     flag.and_then(non_empty_trimmed)
-        .or_else(|| env_val.and_then(non_empty_trimmed))
+        .or_else(|| {
+            env.get(env_key)
+                .map(String::as_str)
+                .and_then(non_empty_trimmed)
+        })
         .unwrap_or(default)
         .to_string()
 }

@@ -1,96 +1,20 @@
-//! Pure triage validation, synthesis merging, and `PRIOR_TRIAGE.md` rendering.
+//! Synthesis result merging and `PRIOR_TRIAGE.md` rendering.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 use chrono::{DateTime, Utc};
 use krakozhia_protocol::audit::{
-    ReviewAuditDetailResponse, SynthesizerOutput, TriageDecisionInput, flatten_duplicate_clusters,
+    ReviewAuditDetailResponse, SynthesizerOutput, flatten_duplicate_clusters,
 };
 use krakozhia_protocol::finding::{ReviewFinding, ReviewFindingTriageStatus};
 use krakozhia_protocol::sanitize_inline;
-
-use super::{BoxErr, val_err};
 
 const MAX_PRIOR_TRIAGE_BYTES: usize = 64 * 1024;
 const MAX_PRIOR_TITLE_BYTES: usize = 240;
 const MAX_PRIOR_NOTE_BYTES: usize = 400;
 const MAX_PRIOR_PATH_BYTES: usize = 240;
 const MAX_PRIOR_NODE_BYTES: usize = 64;
-
-pub(crate) fn validate_triage_decisions(
-    findings: &[ReviewFinding],
-    decisions: &[TriageDecisionInput],
-) -> Result<(), BoxErr> {
-    let ids: BTreeSet<i64> = findings.iter().map(|f| f.id).collect();
-    let mut dup_target: BTreeMap<i64, i64> = findings
-        .iter()
-        .filter_map(|f| f.duplicate_of_id.map(|dup| (f.id, dup)))
-        .collect();
-    let mut effective_status: BTreeMap<i64, ReviewFindingTriageStatus> =
-        findings.iter().map(|f| (f.id, f.triage_status)).collect();
-    let mut seen_decisions: BTreeSet<i64> = BTreeSet::new();
-    for dec in decisions {
-        if !seen_decisions.insert(dec.finding_id) {
-            return Err(val_err(format!(
-                "duplicate triage decision for finding {}",
-                dec.finding_id
-            )));
-        }
-        if !ids.contains(&dec.finding_id) {
-            return Err(val_err(format!("finding {} not found", dec.finding_id)));
-        }
-        if dec.triage_status == ReviewFindingTriageStatus::Pending {
-            return Err(val_err(format!(
-                "finding {} triage_status must be confirmed or dismissed",
-                dec.finding_id
-            )));
-        }
-        effective_status.insert(dec.finding_id, dec.triage_status);
-        if let Some(dup_id) = dec.duplicate_of_id {
-            if dup_id == dec.finding_id {
-                return Err(val_err(format!(
-                    "finding {} cannot duplicate itself",
-                    dec.finding_id
-                )));
-            }
-            if !ids.contains(&dup_id) {
-                return Err(val_err(format!("duplicate target {dup_id} not found")));
-            }
-            dup_target.insert(dec.finding_id, dup_id);
-        } else {
-            dup_target.remove(&dec.finding_id);
-        }
-    }
-    for (&fid, &target) in &dup_target {
-        if dup_target.contains_key(&target) {
-            return Err(val_err(format!(
-                "duplicate chain detected: {fid} -> {target}"
-            )));
-        }
-        if effective_status.get(&target) == Some(&ReviewFindingTriageStatus::Dismissed)
-            && seen_decisions.contains(&fid)
-            && effective_status.get(&fid) != Some(&ReviewFindingTriageStatus::Dismissed)
-        {
-            return Err(val_err(format!(
-                "finding {fid} cannot duplicate dismissed finding {target}"
-            )));
-        }
-    }
-    for finding in findings {
-        let is_primary = !dup_target.contains_key(&finding.id);
-        if is_primary
-            && finding.triage_status == ReviewFindingTriageStatus::Pending
-            && !seen_decisions.contains(&finding.id)
-        {
-            return Err(val_err(format!(
-                "missing triage decision for pending primary finding {}",
-                finding.id
-            )));
-        }
-    }
-    Ok(())
-}
 
 pub(crate) fn apply_synthesis_output(
     findings: &mut [ReviewFinding],
@@ -107,9 +31,9 @@ pub(crate) fn apply_synthesis_output(
             .find(|f| f.id == cluster.canonical_finding_id)
         {
             canon.duplicate_of_id = None;
-            for node in &cluster.found_by_nodes {
-                if !canon.found_by_nodes.contains(node) {
-                    canon.found_by_nodes.push(node.clone());
+            for node in cluster.found_by_nodes {
+                if !canon.found_by_nodes.contains(&node) {
+                    canon.found_by_nodes.push(node);
                 }
             }
             canon.updated_at = now;

@@ -6,7 +6,6 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use krakozhia_artifacts::{ArtifactError, write_file_atomic};
 use krakozhia_protocol::audit::{ReviewAuditMode, ReviewStep};
-use krakozhia_protocol::skill::SkillsBundleEntry;
 use krakozhia_protocol::temporal::{
     ERR_TYPE_AUTH_EXPIRED, ERR_TYPE_INVALID_INPUT, ERR_TYPE_RATE_LIMITED, ReviewActivityContext,
     StepOutcome, VerifiedFinding,
@@ -19,7 +18,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::activities::WorkerState;
 use crate::cli::{
-    ReviewerCliResult, ReviewerRunOptions, RunnerError, classify_cli_failure_hints,
+    CliFailureKind, ReviewerRunOptions, RunnerError, classify_cli_failure, decode_structured_json,
     run_reviewer_cli,
 };
 use crate::job_workspace::{JobWorkspace, MaterializeJobRequest, materialize_repo_job};
@@ -27,61 +26,55 @@ use crate::progress::{ActivityRuntime, HeartbeatReporter};
 use crate::review::{AuditPromptInput, RawReviewOutput, verify_and_normalize_finding_on_disk};
 use crate::skills_cache::WorkspaceError;
 
-/// Maximum byte length for failure messages returned to Temporal.
-pub const ERROR_EXCERPT_BYTES: usize = 800;
+const ERROR_EXCERPT_BYTES: usize = 800;
 
 /// Optional extra file staged inside the ephemeral `job_dir`.
 pub struct ExtraJobFile {
-    /// File name relative to `job_dir`.
     pub filename: String,
-    /// Raw file bytes.
     pub bytes: Vec<u8>,
 }
 
 /// Setup parameters for one reviewer CLI job.
 pub struct JobSetup<'a> {
-    /// Inline workflow review context passed to the activity.
     pub ctx: &'a ReviewActivityContext,
-    /// Deterministic workflow step.
     pub step: ReviewStep,
-    /// Initial Temporal heartbeat stage description.
     pub initial_stage: &'a str,
-    /// Schema filename written inside `job_dir`.
     pub schema_filename: &'a str,
-    /// Strict JSON schema text.
     pub schema_json: &'a str,
-    /// Optional extra file staged in `job_dir`.
     pub extra_file: Option<ExtraJobFile>,
-    /// Default max attempts when the retry policy omits `maximum_attempts`.
     pub default_max_attempts: u32,
-    /// Optional subset of skill names to stage (`None` filters by project, language, path, and lens).
     pub skill_filter: Option<&'a [String]>,
 }
 
-/// Prepared job resources with one deterministic cleanup method.
-pub struct CliJobHandle<R: ActivityRuntime> {
-    /// Deterministic step.
-    pub step: ReviewStep,
-    /// Resolved CLI binary path.
-    pub bin: PathBuf,
-    /// 1-based activity attempt number.
-    pub attempt: u32,
-    /// Effective max attempts for failure classification.
-    pub max_attempts: u32,
-    /// Inline activity context.
-    pub ctx: ReviewActivityContext,
-    /// Candidate skills matching project, languages, and full `meta.json` changed paths.
-    pub candidate_skills: Vec<SkillsBundleEntry>,
-    /// Ephemeral extracted full-repo job directory.
-    pub ws: JobWorkspace,
-    /// Written schema file path.
-    pub schema_path: PathBuf,
-    /// Activity start timestamp.
+/// Activity start and finish timestamps for one CLI execution.
+pub struct ExecutionTimes {
     pub started_at: DateTime<Utc>,
-    /// Active Temporal heartbeat reporter.
+    pub finished_at: DateTime<Utc>,
+}
+
+/// Result of running and classifying one CLI subprocess with automatic cleanup on failure.
+pub enum CliRunOutcome<R: ActivityRuntime, T> {
+    /// CLI succeeded; caller owns `job` for parsing, heartbeating, and cleanup.
+    Succeeded {
+        job: Box<CliJobHandle<R>>,
+        final_text: String,
+        times: ExecutionTimes,
+    },
+    /// Terminal failure already mapped to the activity outcome after cleaning up `job`.
+    Terminal(T),
+}
+
+/// Prepared job resources with deterministic cleanup.
+pub struct CliJobHandle<R: ActivityRuntime> {
+    step: ReviewStep,
+    attempt: u32,
+    max_attempts: u32,
+    pub ctx: ReviewActivityContext,
+    pub ws: JobWorkspace,
+    schema_path: PathBuf,
+    started_at: DateTime<Utc>,
     pub reporter: HeartbeatReporter<R>,
-    /// Runtime handle.
-    pub rt: R,
+    rt: R,
 }
 
 impl<R: ActivityRuntime> CliJobHandle<R> {
@@ -110,15 +103,13 @@ impl<R: ActivityRuntime> CliJobHandle<R> {
             base_revision,
             snapshot_dir: self.ws.repo_dir.display().to_string(),
             review_json_path: self.ws.review_json_path.display().to_string(),
-            base_snapshot_dir: if base_revision > 0 {
-                self.ws
-                    .base_repo_dir
-                    .as_ref()
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_default()
-            } else {
-                String::new()
-            },
+            base_snapshot_dir: self
+                .ws
+                .base_repo_dir
+                .as_ref()
+                .filter(|_| base_revision > 0)
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
             prior_triage_path: self
                 .ws
                 .prior_triage_path
@@ -126,7 +117,6 @@ impl<R: ActivityRuntime> CliJobHandle<R> {
                 .map(|p| p.display().to_string())
                 .unwrap_or_default(),
             krakozhia_skill_path: self.ws.krakozhia_skill_path.display().to_string(),
-            host_skill_count_label: (self.ws.skill_dirs.len() + 1).to_string(),
             host_skills_path: self.ws.host_skills_path.display().to_string(),
             skill_dirs: self
                 .ws
@@ -136,71 +126,101 @@ impl<R: ActivityRuntime> CliJobHandle<R> {
                 .collect(),
         }
     }
+
+    /// Runs the configured reviewer CLI and cleans up `self` on cancel or failure.
+    pub async fn run_cli<T>(
+        self,
+        state: &WorkerState,
+        prompt: String,
+        on_terminal: impl FnOnce(&Self, String, ExecutionTimes) -> T,
+    ) -> Result<CliRunOutcome<R, T>, ActivityError> {
+        let opts = ReviewerRunOptions {
+            binary: state.resolved_bin.clone(),
+            cli_mode: state.config.cli_mode.clone(),
+            extra_args: state.config.cli_extra_args.clone(),
+            model: self.ctx.models.model_for(self.step).to_string(),
+            prompt,
+            work_dir: self.ws.repo_dir.clone(),
+            ref_dir: self.ws.job_dir.clone(),
+            skill_dirs: self.ws.skill_dirs.clone(),
+            schema_path: Some(self.schema_path.clone()),
+        };
+        let bridge = CancelBridge::spawn(&self.rt);
+        let result = run_reviewer_cli(&opts, &bridge.token, |stage| {
+            self.reporter.note_progress(stage);
+        })
+        .await;
+        bridge.stop().await;
+
+        let times = ExecutionTimes {
+            started_at: self.started_at,
+            finished_at: Utc::now(),
+        };
+        let err = match result {
+            Ok(cli_res) => {
+                return Ok(CliRunOutcome::Succeeded {
+                    job: Box::new(self),
+                    final_text: cli_res.final_text,
+                    times,
+                });
+            }
+            Err(RunnerError::Cancelled) => {
+                self.cleanup().await;
+                return Err(ActivityError::cancelled());
+            }
+            Err(err) => err,
+        };
+
+        let (message, stderr) = match err {
+            RunnerError::Exit { message, result } => (message, result.stderr),
+            other => (other.to_string(), String::new()),
+        };
+        match classify_attempt_failure(self.attempt, self.max_attempts, &message, &stderr) {
+            FailureAction::Terminal(error) => {
+                let outcome = on_terminal(&self, error, times);
+                self.cleanup().await;
+                Ok(CliRunOutcome::Terminal(outcome))
+            }
+            action => {
+                self.cleanup().await;
+                Err(failure_to_activity_error(action))
+            }
+        }
+    }
+
+    /// Handles a decode or validation error after cleaning up `self`.
+    pub async fn finish_output_error<T>(
+        self,
+        err: &str,
+        times: ExecutionTimes,
+        on_terminal: impl FnOnce(&Self, String, ExecutionTimes) -> T,
+    ) -> Result<T, ActivityError> {
+        let action = classify_output_failure(self.attempt, self.max_attempts, err);
+        match action {
+            FailureAction::Terminal(error) => {
+                let outcome = on_terminal(&self, error, times);
+                self.cleanup().await;
+                Ok(outcome)
+            }
+            retryable => {
+                self.cleanup().await;
+                Err(failure_to_activity_error(retryable))
+            }
+        }
+    }
 }
 
-/// Completed or failed CLI execution result with timestamps.
-pub struct CliJobExecution {
-    /// Result of the CLI subprocess.
-    pub result: Result<ReviewerCliResult, RunnerError>,
-    /// Activity start timestamp.
-    pub started_at: DateTime<Utc>,
-    /// Activity finish timestamp.
-    pub finished_at: DateTime<Utc>,
-}
-
-/// Action chosen after classifying a CLI or decode failure.
-pub enum FailureAction {
-    /// Retry via Temporal backoff.
+enum FailureAction {
     Retryable(String),
-    /// Retry via Temporal with explicit rate-limit delay.
     RateLimited {
-        /// Bounded error message.
         error: String,
-        /// Server-requested retry delay.
         delay: Duration,
     },
-    /// Fail immediately with a non-retryable Temporal `ApplicationFailure`.
     NonRetryable {
-        /// Temporal `ApplicationFailure` error type (`AuthExpired` or `InvalidInput`).
         err_type: &'static str,
-        /// Bounded error message.
         error: String,
     },
-    /// Stop retrying on the final attempt and return a terminal activity outcome.
     Terminal(String),
-}
-
-/// Outcome returned by `resolve_cli_result`.
-pub enum ResolvedCliFailure {
-    /// Subprocess was cancelled.
-    Cancelled,
-    /// Final-attempt transient error mapped to a terminal activity outcome.
-    Terminal(String),
-    /// Retryable, rate-limited, or non-retryable Temporal `ActivityError`.
-    Activity(ActivityError),
-}
-
-/// Timestamp metadata from one CLI execution.
-pub struct CliExecutionMeta {
-    /// Activity start timestamp.
-    pub started_at: DateTime<Utc>,
-    /// Activity finish timestamp.
-    pub finished_at: DateTime<Utc>,
-}
-
-/// Result of resolving a CLI subprocess execution with automatic job cleanup on failure.
-pub enum ResolvedJobCli<R: ActivityRuntime, T> {
-    /// CLI succeeded; caller still owns `job` for parsing, heartbeating, and cleanup.
-    Succeeded {
-        /// Active job handle.
-        job: Box<CliJobHandle<R>>,
-        /// Captured CLI output.
-        cli_res: ReviewerCliResult,
-        /// Timestamp metadata.
-        meta: CliExecutionMeta,
-    },
-    /// Terminal failure already converted to the activity outcome after cleaning up `job`.
-    Terminal(T),
 }
 
 /// Sets up heartbeats, ETag-cached skills, full-repo workspace, and schema files.
@@ -209,7 +229,6 @@ pub async fn prepare_cli_job<R: ActivityRuntime>(
     rt: R,
     setup: JobSetup<'_>,
 ) -> Result<CliJobHandle<R>, ActivityError> {
-    let bin = state.resolved_bin.clone();
     let started_at = Utc::now();
     let attempt = rt.attempt();
     let max_attempts = rt.max_attempts(setup.default_max_attempts);
@@ -264,12 +283,6 @@ pub async fn prepare_cli_job<R: ActivityRuntime>(
         }
     };
 
-    let candidate_skills = if setup.step == ReviewStep::Planner {
-        ws.staged_skills.clone()
-    } else {
-        Vec::new()
-    };
-
     let schema_path = ws.job_dir.join(setup.schema_filename);
     let schema_bytes = setup.schema_json.as_bytes().to_vec();
     let schema_target = schema_path.clone();
@@ -294,11 +307,9 @@ pub async fn prepare_cli_job<R: ActivityRuntime>(
 
     Ok(CliJobHandle {
         step: setup.step,
-        bin,
         attempt,
         max_attempts,
         ctx: setup.ctx.clone(),
-        candidate_skills,
         ws,
         schema_path,
         started_at,
@@ -307,144 +318,38 @@ pub async fn prepare_cli_job<R: ActivityRuntime>(
     })
 }
 
-/// Runs the configured reviewer CLI in a clean stateless session.
-pub async fn run_reviewer_cli_job<R: ActivityRuntime>(
+/// Runs a review step, verifies findings against `repo/` and `before/`, and cleans up.
+pub async fn run_review_step<R: ActivityRuntime>(
     state: &WorkerState,
-    job: &CliJobHandle<R>,
+    job: CliJobHandle<R>,
     prompt: String,
-) -> CliJobExecution {
-    let opts = ReviewerRunOptions {
-        binary: job.bin.clone(),
-        cli_mode: state.config.cli_mode.clone(),
-        extra_args: state.config.cli_extra_args.clone(),
-        model: job.ctx.models.model_for(job.step).to_string(),
-        prompt,
-        work_dir: job.ws.repo_dir.clone(),
-        ref_dir: job.ws.job_dir.clone(),
-        skill_dirs: job.ws.skill_dirs.clone(),
-        schema_path: Some(job.schema_path.clone()),
-    };
-    let (run_cancel, bridge) = spawn_cancel_bridge(&job.rt);
-    let result = run_reviewer_cli(&opts, &run_cancel, |stage| {
-        job.reporter.note_progress(stage);
-    })
-    .await;
-    bridge.abort();
-    let _ = bridge.await;
-
-    CliJobExecution {
-        result,
-        started_at: job.started_at,
-        finished_at: Utc::now(),
-    }
-}
-
-/// Classifies an LLM output decode or validation error without scanning model text for CLI markers.
-pub fn classify_output_failure(attempt: u32, max_attempts: u32, err: &str) -> FailureAction {
-    let error = truncate_error(err);
-    if attempt >= max_attempts {
-        FailureAction::Terminal(error)
-    } else {
-        FailureAction::Retryable(error)
-    }
-}
-
-/// Maps a CLI subprocess result into either stdout output or a classified failure action.
-pub fn resolve_cli_result(
-    attempt: u32,
-    max_attempts: u32,
-    exec_result: Result<ReviewerCliResult, RunnerError>,
-) -> Result<ReviewerCliResult, ResolvedCliFailure> {
-    let err = match exec_result {
-        Ok(res) => return Ok(res),
-        Err(RunnerError::Cancelled) => return Err(ResolvedCliFailure::Cancelled),
-        Err(err) => err,
-    };
-    let (message, stderr) = match err {
-        RunnerError::Exit { message, result } => (message, result.stderr),
-        other => (other.to_string(), String::new()),
-    };
-    match classify_attempt_failure(attempt, max_attempts, &message, &stderr) {
-        FailureAction::Terminal(error) => Err(ResolvedCliFailure::Terminal(error)),
-        other => Err(ResolvedCliFailure::Activity(failure_to_activity_error(
-            other,
-        ))),
-    }
-}
-
-/// Resolves a CLI execution and cleans up `job` automatically on cancel, retryable, non-retryable, or terminal failure.
-pub async fn resolve_job_cli<R: ActivityRuntime, T>(
-    job: CliJobHandle<R>,
-    exec: CliJobExecution,
-    on_terminal: impl FnOnce(&CliJobHandle<R>, String, CliExecutionMeta) -> T,
-) -> Result<ResolvedJobCli<R, T>, ActivityError> {
-    let meta = CliExecutionMeta {
-        started_at: exec.started_at,
-        finished_at: exec.finished_at,
-    };
-    match resolve_cli_result(job.attempt, job.max_attempts, exec.result) {
-        Ok(cli_res) => Ok(ResolvedJobCli::Succeeded {
-            job: Box::new(job),
-            cli_res,
-            meta,
-        }),
-        Err(ResolvedCliFailure::Cancelled) => {
-            job.cleanup().await;
-            Err(ActivityError::cancelled())
-        }
-        Err(ResolvedCliFailure::Terminal(error)) => {
-            let outcome = on_terminal(&job, error, meta);
-            job.cleanup().await;
-            Ok(ResolvedJobCli::Terminal(outcome))
-        }
-        Err(ResolvedCliFailure::Activity(err)) => {
-            job.cleanup().await;
-            Err(err)
-        }
-    }
-}
-
-/// Verifies findings against `repo/` and `before/`, returns inline `StepOutcome`, and cleans up.
-pub async fn finish_step_execution<R: ActivityRuntime>(
-    job: CliJobHandle<R>,
-    exec: CliJobExecution,
 ) -> Result<StepOutcome, ActivityError> {
-    let (job, cli_res, meta) =
-        match resolve_job_cli(job, exec, |job, error, meta| StepOutcome::Failed {
+    let on_failed =
+        |job: &CliJobHandle<R>, error: String, times: ExecutionTimes| StepOutcome::Failed {
             step: job.step,
             error,
-            started_at: Some(meta.started_at),
-            finished_at: Some(meta.finished_at),
-        })
-        .await?
-        {
-            ResolvedJobCli::Succeeded { job, cli_res, meta } => (job, cli_res, meta),
-            ResolvedJobCli::Terminal(outcome) => return Ok(outcome),
+            started_at: Some(times.started_at),
+            finished_at: Some(times.finished_at),
         };
 
-    let raw_text = cli_res.final_text;
+    let (job, final_text, times) = match job.run_cli(state, prompt, on_failed).await? {
+        CliRunOutcome::Succeeded {
+            job,
+            final_text,
+            times,
+        } => (*job, final_text, times),
+        CliRunOutcome::Terminal(outcome) => return Ok(outcome),
+    };
+
     let job_dir = job.ws.job_dir.clone();
     let findings =
-        match tokio::task::spawn_blocking(move || verify_findings_on_disk(&raw_text, &job_dir))
+        match tokio::task::spawn_blocking(move || verify_findings_on_disk(&final_text, &job_dir))
             .await
             .map_err(|err| format!("verify findings task failed: {err}"))
             .and_then(|res| res)
         {
             Ok(out) => out,
-            Err(err) => {
-                let action = classify_output_failure(job.attempt, job.max_attempts, &err);
-                let step = job.step;
-                job.cleanup().await;
-                return match action {
-                    FailureAction::Terminal(error) => Ok(StepOutcome::Failed {
-                        step,
-                        error,
-                        started_at: Some(meta.started_at),
-                        finished_at: Some(meta.finished_at),
-                    }),
-                    other => Err(failure_to_activity_error(other)),
-                };
-            }
+            Err(err) => return job.finish_output_error(&err, times, on_failed).await,
         };
 
     let step = job.step;
@@ -453,48 +358,48 @@ pub async fn finish_step_execution<R: ActivityRuntime>(
     Ok(StepOutcome::Succeeded {
         step,
         findings,
-        started_at: Some(meta.started_at),
-        finished_at: Some(meta.finished_at),
+        started_at: Some(times.started_at),
+        finished_at: Some(times.finished_at),
     })
 }
 
-/// Classifies a CLI failure into retryable, rate-limited, non-retryable, or terminal failure action.
-pub fn classify_attempt_failure(
+fn classify_output_failure(attempt: u32, max_attempts: u32, err: &str) -> FailureAction {
+    let error = truncate_error(err);
+    if attempt >= max_attempts {
+        FailureAction::Terminal(error)
+    } else {
+        FailureAction::Retryable(error)
+    }
+}
+
+fn classify_attempt_failure(
     attempt: u32,
     max_attempts: u32,
     message: &str,
     stderr: &str,
 ) -> FailureAction {
-    let hints = classify_cli_failure_hints(message, stderr);
     let detail = if stderr.is_empty() {
         message.to_string()
     } else {
         format!("{message}: {stderr}")
     };
     let error = truncate_error(&detail);
-    if hints.auth_expired {
-        return FailureAction::NonRetryable {
+    match classify_cli_failure(message, stderr) {
+        CliFailureKind::AuthExpired => FailureAction::NonRetryable {
             err_type: ERR_TYPE_AUTH_EXPIRED,
             error,
-        };
-    }
-    if hints.invalid_input {
-        return FailureAction::NonRetryable {
+        },
+        CliFailureKind::InvalidInput => FailureAction::NonRetryable {
             err_type: ERR_TYPE_INVALID_INPUT,
             error,
-        };
+        },
+        _ if attempt >= max_attempts => FailureAction::Terminal(error),
+        CliFailureKind::RateLimited(delay) => FailureAction::RateLimited { error, delay },
+        CliFailureKind::Transient => FailureAction::Retryable(error),
     }
-    if attempt >= max_attempts {
-        return FailureAction::Terminal(error);
-    }
-    if let Some(delay) = hints.rate_limit_delay {
-        return FailureAction::RateLimited { error, delay };
-    }
-    FailureAction::Retryable(error)
 }
 
-/// Converts a retryable, rate-limited, or non-retryable failure into a Temporal `ActivityError`.
-pub fn failure_to_activity_error(action: FailureAction) -> ActivityError {
+fn failure_to_activity_error(action: FailureAction) -> ActivityError {
     match action {
         FailureAction::NonRetryable { err_type, error } => ActivityError::application(
             ApplicationFailure::builder(std::io::Error::other(error))
@@ -514,13 +419,9 @@ pub fn failure_to_activity_error(action: FailureAction) -> ActivityError {
     }
 }
 
-/// Extracts and verifies raw reviewer findings against `repo/` and `before/` under `job_dir`.
-pub fn verify_findings_on_disk(
-    raw_text: &str,
-    job_dir: &Path,
-) -> Result<Vec<VerifiedFinding>, String> {
+fn verify_findings_on_disk(raw_text: &str, job_dir: &Path) -> Result<Vec<VerifiedFinding>, String> {
     let parsed: RawReviewOutput =
-        crate::cli::decode_structured_json(raw_text).map_err(|e| format!("{e}: {raw_text}"))?;
+        decode_structured_json(raw_text).map_err(|e| format!("{e}: {raw_text}"))?;
     parsed
         .findings
         .iter()
@@ -538,15 +439,40 @@ fn truncate_error(raw: &str) -> String {
     }
 }
 
-fn spawn_cancel_bridge<R: ActivityRuntime>(rt: &R) -> (CancellationToken, JoinHandle<()>) {
-    let run_cancel = CancellationToken::new();
-    let bridged = run_cancel.clone();
-    let rt_clone = rt.clone();
-    let handle = tokio::spawn(async move {
-        rt_clone.cancelled().await;
-        bridged.cancel();
-    });
-    (run_cancel, handle)
+struct CancelBridge {
+    token: CancellationToken,
+    task: Option<JoinHandle<()>>,
+}
+
+impl CancelBridge {
+    fn spawn<R: ActivityRuntime>(rt: &R) -> Self {
+        let token = CancellationToken::new();
+        let bridged = token.clone();
+        let rt_clone = rt.clone();
+        let task = tokio::spawn(async move {
+            rt_clone.cancelled().await;
+            bridged.cancel();
+        });
+        Self {
+            token,
+            task: Some(task),
+        }
+    }
+
+    async fn stop(mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+            let _ = task.await;
+        }
+    }
+}
+
+impl Drop for CancelBridge {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
 }
 
 #[cfg(test)]

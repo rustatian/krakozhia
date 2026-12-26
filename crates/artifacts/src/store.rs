@@ -5,7 +5,7 @@ use std::fs;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use futures_util::StreamExt as _;
+use futures::StreamExt as _;
 use object_store::aws::AmazonS3Builder;
 use object_store::memory::InMemory;
 use object_store::{ObjectStore, ObjectStoreExt as _, PutMode, PutOptions, PutPayload};
@@ -13,25 +13,17 @@ use object_store::{ObjectStore, ObjectStoreExt as _, PutMode, PutOptions, PutPay
 use crate::error::ArtifactError;
 use crate::keys::ArtifactKey;
 
-/// Default RustFS bucket name for Krakozhia artifacts.
-pub const DEFAULT_S3_BUCKET: &str = "krakozhia";
-/// Default S3 signing region for RustFS requests.
-pub const DEFAULT_S3_REGION: &str = "us-east-1";
-/// Maximum raw compressed or uncompressed object size buffered into memory (128 MiB).
-pub const MAX_ARTIFACT_BYTES: usize = 128 * 1024 * 1024;
+const DEFAULT_S3_BUCKET: &str = "krakozhia";
+const DEFAULT_S3_REGION: &str = "us-east-1";
+const MAX_ARTIFACT_BYTES: usize = 128 * 1024 * 1024;
 
-/// Configuration required to connect to RustFS over the S3 API.
+/// Configuration for connecting to RustFS over the S3 API.
 #[derive(Clone, PartialEq, Eq)]
 pub struct S3Config {
-    /// S3 endpoint URL (for example `http://rustfs.krakozhia.svc.cluster.local:9000`).
     pub endpoint: String,
-    /// Bucket name.
     pub bucket: String,
-    /// Signing region.
     pub region: String,
-    /// Access key ID.
     pub access_key: String,
-    /// Secret access key.
     pub secret_key: String,
 }
 
@@ -184,12 +176,12 @@ impl ArtifactStore {
         }
     }
 
-    /// Downloads raw bytes stored at `key`, enforcing [`MAX_ARTIFACT_BYTES`].
+    /// Downloads raw bytes from `key` up to `MAX_ARTIFACT_BYTES`.
     pub async fn get_bytes(&self, key: &ArtifactKey) -> Result<Bytes, ArtifactError> {
         self.get_bytes_bounded(key, MAX_ARTIFACT_BYTES).await
     }
 
-    /// Returns the object's ETag string, or `None` when the object does not exist.
+    /// Returns the object ETag, or `None` if the object does not exist.
     pub async fn head_etag(&self, key: &ArtifactKey) -> Result<Option<String>, ArtifactError> {
         match self.inner.head(&key.to_object_path()).await {
             Ok(meta) => Ok(meta.e_tag.or_else(|| Some(meta.last_modified.to_rfc3339()))),
@@ -198,7 +190,6 @@ impl ArtifactStore {
         }
     }
 
-    /// Downloads raw bytes stored at `key`, failing when the payload exceeds `max_bytes`.
     async fn get_bytes_bounded(
         &self,
         key: &ArtifactKey,
@@ -208,16 +199,16 @@ impl ArtifactStore {
             .inner
             .get(&key.to_object_path())
             .await
-            .map_err(|err| map_not_found(key, err))?;
+            .map_err(|err| match err {
+                object_store::Error::NotFound { .. } => ArtifactError::NotFound(key.to_string()),
+                other => other.into(),
+            })?;
         if u64::try_from(max_bytes).is_ok_and(|limit| result.meta.size > limit) {
             return Err(ArtifactError::ArchiveLimit(format!(
                 "artifact {key} exceeded {max_bytes} bytes"
             )));
         }
-        let reserve = usize::try_from(result.meta.size)
-            .ok()
-            .map(|size| size.min(max_bytes))
-            .unwrap_or(0);
+        let reserve = usize::try_from(result.meta.size).map_or(0, |size| size.min(max_bytes));
         let mut stream = result.into_stream();
         let mut buf = Vec::with_capacity(reserve);
         while let Some(chunk) = stream.next().await {
@@ -231,13 +222,6 @@ impl ArtifactStore {
             buf.extend_from_slice(&chunk);
         }
         Ok(Bytes::from(buf))
-    }
-}
-
-fn map_not_found(key: &ArtifactKey, err: object_store::Error) -> ArtifactError {
-    match err {
-        object_store::Error::NotFound { .. } => ArtifactError::NotFound(key.to_string()),
-        other => other.into(),
     }
 }
 

@@ -1,5 +1,4 @@
-use std::time::{SystemTime, UNIX_EPOCH};
-
+use chrono::Utc;
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -18,12 +17,6 @@ use super::theme::{
 
 const NODE_HEIGHT: u16 = 4;
 
-fn current_epoch_secs() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() as i64)
-}
-
 fn format_elapsed(
     started_at: Option<i64>,
     finished_at: Option<i64>,
@@ -37,23 +30,49 @@ fn format_elapsed(
         (None, _) => return None,
     };
     let secs = end.saturating_sub(start).max(0);
-    if secs < 60 {
-        Some(format!("{secs}s"))
-    } else if secs < 3600 {
-        Some(format!("{}m{:02}s", secs / 60, secs % 60))
-    } else {
-        Some(format!("{}h{:02}m", secs / 3600, (secs % 3600) / 60))
-    }
+    Some(match secs {
+        ..60 => format!("{secs}s"),
+        60..3600 => format!("{}m{:02}s", secs / 60, secs % 60),
+        _ => format!("{}h{:02}m", secs / 3600, (secs % 3600) / 60),
+    })
 }
 
 #[derive(Clone, Copy)]
 struct GraphGeometry {
     node_width: u16,
     col_gap: u16,
-    node_height: u16,
     row_gap: u16,
     origin_x: i32,
     origin_y: i32,
+}
+
+#[derive(Clone, Copy)]
+struct BoxChars {
+    tl: char,
+    tr: char,
+    bl: char,
+    br: char,
+    hz: char,
+    vt: char,
+}
+
+impl BoxChars {
+    const HEAVY: Self = Self {
+        tl: '┏',
+        tr: '┓',
+        bl: '┗',
+        br: '┛',
+        hz: '━',
+        vt: '┃',
+    };
+    const LIGHT: Self = Self {
+        tl: '┌',
+        tr: '┐',
+        bl: '└',
+        br: '┘',
+        hz: '─',
+        vt: '│',
+    };
 }
 
 #[derive(Clone, Copy)]
@@ -104,29 +123,15 @@ impl ViewportTransform {
     }
 }
 
-/// Returns the flattened list of nodes ordered column-by-column.
-pub fn flattened_nodes(layout: &GraphLayout) -> Vec<&GraphNodeView> {
-    let mut out = Vec::with_capacity(layout.total_runs);
-    for col in &layout.columns {
-        for node in &col.nodes {
-            out.push(node);
-        }
-    }
-    out
-}
-
-/// Renders the `1:Graph` tab with columned node cards and animated active spinners.
-pub fn render_graph(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
+pub(super) fn render_graph(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     if area.width < 8 || area.height < 6 {
         return;
     }
 
-    let selected_height = if area.height >= 18 {
-        4
-    } else if area.height >= 12 {
-        3
-    } else {
-        2
+    let selected_height = match area.height {
+        18.. => 4,
+        12..18 => 3,
+        _ => 2,
     };
     let spacing = u16::from(area.height >= 16);
     let chunks = Layout::default()
@@ -180,8 +185,8 @@ pub fn render_graph(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     let inner = canvas_block.inner(chunks[1]);
     frame.render_widget(canvas_block, chunks[1]);
 
-    let now_secs = current_epoch_secs();
-    let nodes = flattened_nodes(&layout);
+    let now_secs = Utc::now().timestamp();
+    let nodes = layout.flattened_nodes();
     if nodes.is_empty() || inner.width < 4 || inner.height < 3 {
         render_selected_bar(frame, chunks[2], None, audit_error, now_secs);
         return;
@@ -196,9 +201,9 @@ pub fn render_graph(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     let vp = ViewportTransform { inner, scroll };
 
     let buf = frame.buffer_mut();
-    for col in &layout.columns {
-        let col_x = geom.origin_x + (col.index as i32) * i32::from(geom.node_width + geom.col_gap);
-        let label = truncate_chars(&col.label, geom.node_width as usize);
+    for (col_idx, col) in layout.columns.iter().enumerate() {
+        let col_x = geom.origin_x + (col_idx as i32) * i32::from(geom.node_width + geom.col_gap);
+        let label = truncate_chars(col.label, geom.node_width as usize);
         vp.put_str(
             buf,
             col_x,
@@ -231,11 +236,11 @@ fn render_summary_line(
     layout: &GraphLayout,
     state: &AppState,
 ) {
-    let (st_label, st_color) = audit_status_badge(status);
+    let badge = audit_status_badge(status);
     let mut spans = vec![
         Span::styled(
-            format!(" Audit: {st_label} "),
-            Style::new().fg(st_color).add_modifier(Modifier::BOLD),
+            format!(" Audit: {} ", badge.label),
+            Style::new().fg(badge.color).add_modifier(Modifier::BOLD),
         ),
         Span::styled(
             format!("done:{} ", layout.completed_runs),
@@ -281,22 +286,19 @@ fn render_summary_line(
 }
 
 fn compute_geometry(viewport_width: u16, viewport_height: u16) -> GraphGeometry {
-    let (node_width, col_gap) = if viewport_width >= 140 {
-        (30, 3)
-    } else if viewport_width >= 110 {
-        (26, 3)
-    } else if viewport_width >= 88 {
-        (24, 3)
-    } else {
-        (20, 2)
+    let node_width = match viewport_width {
+        140.. => 30,
+        110..140 => 26,
+        88..110 => 24,
+        _ => 20,
     };
+    let col_gap = if viewport_width >= 88 { 3 } else { 2 };
     let row_gap = if viewport_height >= 14 { 2 } else { 1 };
     let origin_x = if viewport_width >= 90 { 3 } else { 2 };
     let origin_y = if viewport_height >= 12 { 3 } else { 2 };
     GraphGeometry {
         node_width,
         col_gap,
-        node_height: NODE_HEIGHT,
         row_gap,
         origin_x,
         origin_y,
@@ -306,7 +308,7 @@ fn compute_geometry(viewport_width: u16, viewport_height: u16) -> GraphGeometry 
 fn node_top_left(geom: GraphGeometry, col: usize, row: usize) -> CanvasPoint {
     CanvasPoint {
         x: geom.origin_x + (col as i32) * i32::from(geom.node_width + geom.col_gap),
-        y: geom.origin_y + (row as i32) * i32::from(geom.node_height + geom.row_gap),
+        y: geom.origin_y + (row as i32) * i32::from(NODE_HEIGHT + geom.row_gap),
     }
 }
 
@@ -318,16 +320,17 @@ fn compute_scroll(
 ) -> ScrollOffset {
     let pos = node_top_left(geom, selected.column, selected.row);
     let node_right = pos.x + i32::from(geom.node_width);
-    let node_bottom = pos.y + i32::from(geom.node_height);
+    let node_bottom = pos.y + i32::from(NODE_HEIGHT);
 
     let max_col = layout.columns.len().saturating_sub(1);
     let content_w =
         geom.origin_x + ((max_col + 1) as i32) * i32::from(geom.node_width + geom.col_gap) + 1;
     let max_scroll_x = (content_w - i32::from(inner.width)).max(0);
-    let mut scroll_x = 0;
-    if node_right >= i32::from(inner.width) {
-        scroll_x = (node_right - i32::from(inner.width) + 2).clamp(0, max_scroll_x);
-    }
+    let scroll_x = if node_right >= i32::from(inner.width) {
+        (node_right - i32::from(inner.width) + 2).clamp(0, max_scroll_x)
+    } else {
+        0
+    };
 
     let max_rows = layout
         .columns
@@ -335,12 +338,13 @@ fn compute_scroll(
         .map(|col| col.nodes.len())
         .max()
         .unwrap_or(1) as i32;
-    let content_h = geom.origin_y + max_rows * i32::from(geom.node_height + geom.row_gap) + 2;
+    let content_h = geom.origin_y + max_rows * i32::from(NODE_HEIGHT + geom.row_gap) + 2;
     let max_scroll_y = (content_h - i32::from(inner.height)).max(0);
-    let mut scroll_y = 0;
-    if node_bottom >= i32::from(inner.height) {
-        scroll_y = (node_bottom - i32::from(inner.height) + 2).clamp(0, max_scroll_y);
-    }
+    let scroll_y = if node_bottom >= i32::from(inner.height) {
+        (node_bottom - i32::from(inner.height) + 2).clamp(0, max_scroll_y)
+    } else {
+        0
+    };
     ScrollOffset {
         x: scroll_x,
         y: scroll_y,
@@ -361,31 +365,43 @@ fn node_status_glyph(status: ReviewAuditRunStatus, spinner: char) -> char {
 fn shows_finding_count(node: &GraphNodeView) -> bool {
     node.raw_finding_count > 0
         || (node.status == ReviewAuditRunStatus::Completed
-            && matches!(
-                node.node_kind,
-                ReviewAuditNodeKind::Reviewer
-                    | ReviewAuditNodeKind::Specialist
-                    | ReviewAuditNodeKind::Synthesizer
-            ))
-}
-
-const fn node_kind_label(kind: ReviewAuditNodeKind) -> &'static str {
-    match kind {
-        ReviewAuditNodeKind::Planner => "planner",
-        ReviewAuditNodeKind::Reviewer => "reviewer",
-        ReviewAuditNodeKind::Specialist => "specialist",
-        ReviewAuditNodeKind::Synthesizer => "synthesizer",
-    }
+            && (node.node_kind.is_reviewer() || node.node_kind == ReviewAuditNodeKind::Synthesizer))
 }
 
 fn format_finding_badge(count: i32, compact: bool) -> String {
-    if compact {
-        format!("{count}f")
-    } else if count == 1 {
-        "1 finding".to_string()
-    } else {
-        format!("{count} findings")
+    match (compact, count) {
+        (true, _) => format!("{count}f"),
+        (false, 1) => "1 finding".to_string(),
+        (false, _) => format!("{count} findings"),
     }
+}
+
+fn node_card_meta(
+    node: &GraphNodeView,
+    text_w: usize,
+    elapsed: Option<String>,
+    show_findings: bool,
+) -> String {
+    let mut parts = Vec::new();
+    if let Some(note) = node.note.as_deref() {
+        parts.push(single_line_excerpt(note, text_w));
+        if !show_findings && let Some(el) = elapsed {
+            parts.push(el);
+        }
+    } else {
+        if !node.assigned_skills.is_empty() {
+            parts.push(format!("sk:{}", node.assigned_skills.len()));
+        }
+        if !node.model.is_empty() {
+            parts.push(sanitize_terminal_text(&node.model));
+        } else if !show_findings && parts.is_empty() {
+            parts.push(node.node_kind.as_str().to_string());
+        }
+        if let Some(el) = elapsed {
+            parts.push(el);
+        }
+    }
+    parts.join(" ")
 }
 
 fn draw_node_card(
@@ -399,30 +415,48 @@ fn draw_node_card(
 ) {
     let top_left = node_top_left(geom, node.column, node.row);
     let w = i32::from(geom.node_width);
-    let h = i32::from(geom.node_height);
+    let h = i32::from(NODE_HEIGHT);
     let color = run_status_color(node.status);
     let border_st = if selected {
         Style::new().fg(FG_ACCENT).add_modifier(Modifier::BOLD)
     } else {
         Style::new().fg(color)
     };
-    let (tl, tr, bl, br, hz, vt) = if selected {
-        ('┏', '┓', '┗', '┛', '━', '┃')
+    let box_chars = if selected {
+        BoxChars::HEAVY
     } else {
-        ('┌', '┐', '└', '┘', '─', '│')
+        BoxChars::LIGHT
     };
 
-    vp.put_char(buf, top_left.x, top_left.y, tl, border_st);
-    vp.put_char(buf, top_left.x + w - 1, top_left.y, tr, border_st);
-    vp.put_char(buf, top_left.x, top_left.y + h - 1, bl, border_st);
-    vp.put_char(buf, top_left.x + w - 1, top_left.y + h - 1, br, border_st);
+    vp.put_char(buf, top_left.x, top_left.y, box_chars.tl, border_st);
+    vp.put_char(buf, top_left.x + w - 1, top_left.y, box_chars.tr, border_st);
+    vp.put_char(buf, top_left.x, top_left.y + h - 1, box_chars.bl, border_st);
+    vp.put_char(
+        buf,
+        top_left.x + w - 1,
+        top_left.y + h - 1,
+        box_chars.br,
+        border_st,
+    );
     for dx in 1..(w - 1) {
-        vp.put_char(buf, top_left.x + dx, top_left.y, hz, border_st);
-        vp.put_char(buf, top_left.x + dx, top_left.y + h - 1, hz, border_st);
+        vp.put_char(buf, top_left.x + dx, top_left.y, box_chars.hz, border_st);
+        vp.put_char(
+            buf,
+            top_left.x + dx,
+            top_left.y + h - 1,
+            box_chars.hz,
+            border_st,
+        );
     }
     for dy in 1..(h - 1) {
-        vp.put_char(buf, top_left.x, top_left.y + dy, vt, border_st);
-        vp.put_char(buf, top_left.x + w - 1, top_left.y + dy, vt, border_st);
+        vp.put_char(buf, top_left.x, top_left.y + dy, box_chars.vt, border_st);
+        vp.put_char(
+            buf,
+            top_left.x + w - 1,
+            top_left.y + dy,
+            box_chars.vt,
+            border_st,
+        );
         for dx in 1..(w - 1) {
             vp.put_char(buf, top_left.x + dx, top_left.y + dy, ' ', Style::default());
         }
@@ -446,75 +480,44 @@ fn draw_node_card(
         Style::new().fg(color).add_modifier(Modifier::BOLD),
     );
 
-    if h >= 4 {
-        let elapsed = format_elapsed(node.started_at, node.finished_at, node.status, now_secs);
-        if shows_finding_count(node) {
-            let mut rest_parts = Vec::new();
-            if let Some(note) = node.note.as_deref() {
-                rest_parts.push(single_line_excerpt(note, text_w));
-            } else {
-                if !node.assigned_skills.is_empty() {
-                    rest_parts.push(format!("sk:{}", node.assigned_skills.len()));
-                }
-                if !node.model.is_empty() {
-                    rest_parts.push(sanitize_terminal_text(&node.model));
-                }
-                if let Some(el) = elapsed {
-                    rest_parts.push(el);
-                }
-            }
-            let rest = rest_parts.join(" ");
-            let full = format_finding_badge(node.raw_finding_count, false);
-            let sep = if rest.is_empty() { 0 } else { 3 };
-            let badge = if full.chars().count() + sep + rest.chars().count() <= text_w {
-                full
-            } else {
-                format_finding_badge(node.raw_finding_count, true)
-            };
-            let badge_text = truncate_chars(&badge, text_w);
-            let badge_style = if node.raw_finding_count > 0 {
-                Style::new().fg(FG_WARNING).add_modifier(Modifier::BOLD)
-            } else {
-                Style::new().fg(FG_SUCCESS)
-            };
-            vp.put_str(buf, text_x, top_left.y + 2, &badge_text, badge_style);
-            let used = badge_text.chars().count();
-            if !rest.is_empty() && text_w.saturating_sub(used) > 3 {
-                let tail = format!(" · {}", truncate_chars(&rest, text_w - used - 3));
-                vp.put_str(
-                    buf,
-                    text_x + used as i32,
-                    top_left.y + 2,
-                    &tail,
-                    Style::new().fg(FG_MUTED),
-                );
-            }
+    let elapsed = format_elapsed(node.started_at, node.finished_at, node.status, now_secs);
+    let show_findings = shows_finding_count(node);
+    let meta = node_card_meta(node, text_w, elapsed, show_findings);
+    if show_findings {
+        let full = format_finding_badge(node.raw_finding_count, false);
+        let sep = if meta.is_empty() { 0 } else { 3 };
+        let badge = if full.chars().count() + sep + meta.chars().count() <= text_w {
+            full
         } else {
-            let mut meta_parts = Vec::new();
-            if let Some(note) = node.note.as_deref() {
-                meta_parts.push(single_line_excerpt(note, text_w));
-            } else {
-                if !node.assigned_skills.is_empty() {
-                    meta_parts.push(format!("sk:{}", node.assigned_skills.len()));
-                }
-                if !node.model.is_empty() {
-                    meta_parts.push(sanitize_terminal_text(&node.model));
-                } else if meta_parts.is_empty() {
-                    meta_parts.push(node_kind_label(node.node_kind).to_string());
-                }
-            }
-            if let Some(el) = elapsed {
-                meta_parts.push(el);
-            }
-            let meta = truncate_chars(&meta_parts.join(" "), text_w);
+            format_finding_badge(node.raw_finding_count, true)
+        };
+        let badge_text = truncate_chars(&badge, text_w);
+        let badge_style = if node.raw_finding_count > 0 {
+            Style::new().fg(FG_WARNING).add_modifier(Modifier::BOLD)
+        } else {
+            Style::new().fg(FG_SUCCESS)
+        };
+        vp.put_str(buf, text_x, top_left.y + 2, &badge_text, badge_style);
+        let used = badge_text.chars().count();
+        if !meta.is_empty() && text_w.saturating_sub(used) > 3 {
+            let tail = format!(" · {}", truncate_chars(&meta, text_w - used - 3));
             vp.put_str(
                 buf,
-                text_x,
+                text_x + used as i32,
                 top_left.y + 2,
-                &meta,
+                &tail,
                 Style::new().fg(FG_MUTED),
             );
         }
+    } else {
+        let meta_line = truncate_chars(&meta, text_w);
+        vp.put_str(
+            buf,
+            text_x,
+            top_left.y + 2,
+            &meta_line,
+            Style::new().fg(FG_MUTED),
+        );
     }
 }
 
@@ -557,7 +560,7 @@ fn render_selected_bar(
     let mut line1_parts = vec![format!(
         "{} ({})",
         sanitize_terminal_text(&node.node_key),
-        node_kind_label(node.node_kind)
+        node.node_kind.as_str()
     )];
     if !node.model.is_empty() {
         line1_parts.push(format!("model:{}", sanitize_terminal_text(&node.model)));

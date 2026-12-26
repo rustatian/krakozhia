@@ -17,13 +17,12 @@ use uuid::Uuid;
 
 use crate::skills_cache::{SkillsBundleLease, WorkspaceError, sanitize_segment};
 
-/// Embedded bundled `krakozhia` skill written into every reviewer workspace.
-pub const KRAKOZHIA_SKILL_MD: &str = include_str!("../../../skills/krakozhia/SKILL.md");
+const KRAKOZHIA_SKILL_MD: &str = include_str!("../../../skills/krakozhia/SKILL.md");
 
 const DEFAULT_CATALOG_INTRO: &str = "Consult any skill below whose domain, language, or framework matches the reviewed diff. Read its `SKILL.md` and relevant files under its `references/` directory before reporting findings in that domain.";
 
 /// Removes leftover `<work_root>/jobs` directories left behind by a previous crash or OOMKill.
-pub fn prune_leftover_jobs(work_root: &Path) {
+pub(crate) fn prune_leftover_jobs(work_root: &Path) {
     let jobs_root = work_root.join("jobs");
     if jobs_root.exists() {
         remove_read_only_tree(&jobs_root);
@@ -57,8 +56,12 @@ impl JobDirGuard {
         }
     }
 
-    fn disarm(&mut self) -> Option<PathBuf> {
-        self.job_dir.take()
+    async fn cleanup(mut self) {
+        if let Some(dir) = self.job_dir.take() {
+            let jobs_root = self.jobs_root.clone();
+            let _ =
+                tokio::task::spawn_blocking(move || cleanup_job_dir_sync(&dir, &jobs_root)).await;
+        }
     }
 }
 
@@ -76,8 +79,7 @@ impl Drop for JobDirGuard {
     }
 }
 
-/// Filters packaged skills matching `ctx` project, languages, `touched_paths`, and optional lens.
-pub fn filter_bundle_skills(
+fn filter_bundle_skills(
     manifest: &SkillsBundleManifest,
     ctx: &ReviewActivityContext,
     touched_paths: &[String],
@@ -119,7 +121,7 @@ pub fn filter_bundle_skills(
                 && !sk.languages.iter().any(|l| {
                     normalize_language(l)
                         .ok()
-                        .is_some_and(|n| langs.iter().any(|have| have == &n))
+                        .is_some_and(|n| langs.contains(&n))
                 })
             {
                 return false;
@@ -152,17 +154,13 @@ pub struct JobWorkspace {
     pub repo_dir: PathBuf,
     /// Optional previous revision repository directory for delta audits (`<job_dir>/base/repo`).
     pub base_repo_dir: Option<PathBuf>,
-    /// Read-only materialized `review.json` path.
     pub review_json_path: PathBuf,
-    /// Optional materialized `PRIOR_TRIAGE.md` path.
     pub prior_triage_path: Option<PathBuf>,
-    /// Materialized `KRAKOZHIA_SKILL.md` path.
     pub krakozhia_skill_path: PathBuf,
-    /// Materialized `HOST_SKILLS.md` path.
     pub host_skills_path: PathBuf,
     /// Matched skill directories passed via `--add-dir` to the reviewer CLI.
     pub skill_dirs: Vec<PathBuf>,
-    /// Matched review skill metadata entries (filtered against full `meta.json` changed paths).
+    /// Matched review skill entries filtered against full `meta.json` changed paths.
     pub staged_skills: Vec<SkillsBundleEntry>,
     dir_guard: JobDirGuard,
     _bundle_lease: Option<SkillsBundleLease>,
@@ -170,34 +168,23 @@ pub struct JobWorkspace {
 
 impl JobWorkspace {
     /// Removes the ephemeral per-attempt job directory and empty parent directories.
-    pub async fn cleanup(mut self) {
-        if let Some(dir) = self.dir_guard.disarm() {
-            let jobs_root = self.dir_guard.jobs_root.clone();
-            let _ =
-                tokio::task::spawn_blocking(move || cleanup_job_dir_sync(&dir, &jobs_root)).await;
-        }
+    pub async fn cleanup(self) {
+        self.dir_guard.cleanup().await;
     }
 }
 
-/// Named parameters for materializing one full-repo reviewer job workspace.
+/// Parameters for materializing one full-repo reviewer job workspace.
 pub struct MaterializeJobRequest<'a> {
-    /// Worker root directory holding `jobs/` and `_skills_bundle/`.
     pub work_root: &'a Path,
-    /// RustFS artifact store handle.
     pub artifacts: &'a ArtifactStore,
-    /// Extracted cached skills bundle directory.
     pub bundle_root: &'a Path,
-    /// Decoded skills bundle manifest.
     pub bundle_manifest: &'a SkillsBundleManifest,
     /// Optional active skills bundle lease held until workspace cleanup.
     pub bundle_lease: Option<SkillsBundleLease>,
-    /// Inline Temporal activity context.
     pub ctx: &'a ReviewActivityContext,
-    /// Node key used for deterministic workspace grouping.
     pub node_key: &'a str,
     /// Optional explicit skill names assigned by the planner.
     pub skill_filter: Option<&'a [String]>,
-    /// Optional specialist lens slug for skill matching.
     pub lens_slug: Option<&'a str>,
 }
 
@@ -215,9 +202,8 @@ pub async fn materialize_repo_job(
         .join(sanitize_segment(&req.ctx.review_id))
         .join(sanitize_segment(req.node_key))
         .join(format!("run-{}", Uuid::new_v4().simple()));
-    let mut dir_guard = JobDirGuard::new(job_dir.clone(), jobs_root.clone());
-
-    let setup_result: Result<JobWorkspace, WorkspaceError> = async {
+    let dir_guard = JobDirGuard::new(job_dir.clone(), jobs_root);
+    let setup_result: Result<PreparedJobDir, WorkspaceError> = async {
         let meta = extract_repo_snapshot_async(snap_bytes, job_dir.clone()).await?;
 
         let base_repo_dir = if let Some(raw_base_key) = req.ctx.base_snapshot_key.as_deref()
@@ -272,21 +258,28 @@ pub async fn materialize_repo_job(
         let setup_skills = staged_skills.clone();
         let written =
             tokio::task::spawn_blocking(move || -> Result<WrittenGuidance, WorkspaceError> {
-                let skill_entries: Vec<(SkillsBundleEntry, PathBuf)> = setup_skills
+                let skill_entries: Vec<StagedSkillDir> = setup_skills
                     .into_iter()
-                    .filter_map(|sk| {
-                        krakozhia_protocol::skill::validate_skill_name(&sk.name).ok()?;
-                        let dir = setup_bundle_root.join(&sk.name);
-                        dir.is_dir().then_some((sk, dir))
+                    .filter_map(|entry| {
+                        krakozhia_protocol::skill::validate_skill_name(&entry.name).ok()?;
+                        let dir = setup_bundle_root.join(&entry.name);
+                        dir.is_dir().then_some(StagedSkillDir { entry, dir })
                     })
                     .collect();
-                let skill_dirs: Vec<PathBuf> =
-                    skill_entries.iter().map(|(_, d)| d.clone()).collect();
 
                 write_under_root(&setup_job_dir, "review.json", &review_json_bytes, 0o400)?;
-                let review_json_path = setup_job_dir.join("review.json");
-                let prior_triage_path =
-                    write_optional_md(&setup_job_dir, "PRIOR_TRIAGE.md", &prior_triage_md)?;
+                let prior_triage_trimmed = prior_triage_md.trim();
+                let prior_triage_path = if prior_triage_trimmed.is_empty() {
+                    None
+                } else {
+                    write_under_root(
+                        &setup_job_dir,
+                        "PRIOR_TRIAGE.md",
+                        format!("{prior_triage_trimmed}\n").as_bytes(),
+                        0o400,
+                    )?;
+                    Some(setup_job_dir.join("PRIOR_TRIAGE.md"))
+                };
 
                 let krak_skill = format!("{}\n", KRAKOZHIA_SKILL_MD.trim());
                 write_under_root(
@@ -295,91 +288,79 @@ pub async fn materialize_repo_job(
                     krak_skill.as_bytes(),
                     0o400,
                 )?;
+
                 let krakozhia_skill_path = setup_job_dir.join("KRAKOZHIA_SKILL.md");
-
-                let catalog = render_catalog(&krakozhia_skill_path, &skill_dirs, &skill_entries);
+                let catalog = render_catalog(&krakozhia_skill_path, &skill_entries);
                 write_under_root(&setup_job_dir, "HOST_SKILLS.md", catalog.as_bytes(), 0o400)?;
-                let host_skills_path = setup_job_dir.join("HOST_SKILLS.md");
 
+                let skill_dirs = skill_entries.into_iter().map(|s| s.dir).collect();
                 Ok(WrittenGuidance {
-                    review_json_path,
                     prior_triage_path,
-                    krakozhia_skill_path,
-                    host_skills_path,
                     skill_dirs,
                 })
             })
             .await??;
 
-        Ok(JobWorkspace {
-            repo_dir: job_dir.join("repo"),
+        Ok(PreparedJobDir {
             base_repo_dir,
-            job_dir: job_dir.clone(),
-            review_json_path: written.review_json_path,
             prior_triage_path: written.prior_triage_path,
-            krakozhia_skill_path: written.krakozhia_skill_path,
-            host_skills_path: written.host_skills_path,
             skill_dirs: written.skill_dirs,
             staged_skills,
-            dir_guard: JobDirGuard::new(job_dir.clone(), jobs_root.clone()),
-            _bundle_lease: req.bundle_lease,
         })
     }
     .await;
 
     match setup_result {
-        Ok(ws) => {
-            let _ = dir_guard.disarm();
-            Ok(ws)
-        }
+        Ok(parts) => Ok(JobWorkspace {
+            repo_dir: job_dir.join("repo"),
+            base_repo_dir: parts.base_repo_dir,
+            review_json_path: job_dir.join("review.json"),
+            prior_triage_path: parts.prior_triage_path,
+            krakozhia_skill_path: job_dir.join("KRAKOZHIA_SKILL.md"),
+            host_skills_path: job_dir.join("HOST_SKILLS.md"),
+            job_dir,
+            skill_dirs: parts.skill_dirs,
+            staged_skills: parts.staged_skills,
+            dir_guard,
+            _bundle_lease: req.bundle_lease,
+        }),
         Err(err) => {
-            if let Some(dir) = dir_guard.disarm() {
-                let _ = tokio::task::spawn_blocking(move || cleanup_job_dir_sync(&dir, &jobs_root))
-                    .await;
-            }
+            dir_guard.cleanup().await;
             Err(err)
         }
     }
 }
 
-struct WrittenGuidance {
-    review_json_path: PathBuf,
+struct PreparedJobDir {
+    base_repo_dir: Option<PathBuf>,
     prior_triage_path: Option<PathBuf>,
-    krakozhia_skill_path: PathBuf,
-    host_skills_path: PathBuf,
+    skill_dirs: Vec<PathBuf>,
+    staged_skills: Vec<SkillsBundleEntry>,
+}
+
+struct WrittenGuidance {
+    prior_triage_path: Option<PathBuf>,
     skill_dirs: Vec<PathBuf>,
 }
 
-fn write_optional_md(
-    job_dir: &Path,
-    filename: &str,
-    text: &str,
-) -> Result<Option<PathBuf>, WorkspaceError> {
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return Ok(None);
-    }
-    write_under_root(job_dir, filename, format!("{trimmed}\n").as_bytes(), 0o400)?;
-    Ok(Some(job_dir.join(filename)))
+struct StagedSkillDir {
+    entry: SkillsBundleEntry,
+    dir: PathBuf,
 }
 
-fn render_catalog(
-    krak_path: &Path,
-    skill_dirs: &[PathBuf],
-    entries: &[(SkillsBundleEntry, PathBuf)],
-) -> String {
+fn render_catalog(krak_path: &Path, entries: &[StagedSkillDir]) -> String {
     let mut out = String::new();
     let _ = writeln!(
         out,
         "# Available Review Skills\n\n{DEFAULT_CATALOG_INTRO}\n"
     );
-    if !skill_dirs.is_empty() {
+    if !entries.is_empty() {
         out.push_str("Skill roots: ");
-        for (i, dir) in skill_dirs.iter().enumerate() {
+        for (i, item) in entries.iter().enumerate() {
             if i > 0 {
                 out.push_str(", ");
             }
-            let _ = write!(out, "`{}`", dir.display());
+            let _ = write!(out, "`{}`", item.dir.display());
         }
         out.push_str("\n\n");
     }
@@ -388,10 +369,10 @@ fn render_catalog(
         "- `krakozhia` (`{}`): Publish interactive pre-push code reviews, triage findings, and manage skills.",
         krak_path.display()
     );
-    for (skill, dir) in entries {
-        let path = dir.join("SKILL.md");
-        let name = sanitize_inline(&skill.name, None);
-        let desc = sanitize_inline(&skill.description, None);
+    for item in entries {
+        let path = item.dir.join("SKILL.md");
+        let name = sanitize_inline(&item.entry.name, None);
+        let desc = sanitize_inline(&item.entry.description, None);
         if desc.is_empty() {
             let _ = writeln!(out, "- `{name}` (`{}`)", path.display());
         } else {

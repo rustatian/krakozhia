@@ -4,8 +4,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
 
-use super::types::{KB_MAX_SLUG_BYTES, KB_MAX_TAG_BYTES, KB_MAX_TAGS, KbMetricDelta};
+use super::types::KbMetricDelta;
 use crate::error::ApiError;
+
+const KB_MAX_TAGS: usize = 32;
+const KB_MAX_TAG_BYTES: usize = 64;
+const KB_MAX_SLUG_BYTES: usize = 64;
 
 /// Validates and normalizes a knowledge base project slug.
 pub fn validate_kb_project_slug(raw: &str) -> Result<String, ApiError> {

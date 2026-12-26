@@ -1,79 +1,72 @@
 //! Heading-aware Markdown chunker for knowledge base indexing.
 
-/// Target maximum character count for a standard prose chunk.
-pub const KB_CHUNK_TARGET_CHARS: usize = 1500;
-/// Target trailing character overlap carried between adjacent prose chunks in one section.
-pub const KB_CHUNK_OVERLAP_CHARS: usize = 200;
-/// Maximum character count allowed for an intact fenced code block.
-pub const KB_MAX_CODE_BLOCK_CHARS: usize = 8000;
+use std::borrow::Cow;
 
+const KB_CHUNK_TARGET_CHARS: usize = 1500;
+const KB_CHUNK_OVERLAP_CHARS: usize = 200;
+const KB_MAX_CODE_BLOCK_CHARS: usize = 8000;
 const MIN_OVERLAP_LINE_DIVISOR: usize = 4;
 
 /// One indexed slice of a Markdown document body.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MarkdownChunk {
-    /// Zero-based sequential chunk index within the document.
+pub(crate) struct MarkdownChunk {
     pub chunk_index: i32,
-    /// Nearest ATX H1 to H4 heading text for this chunk.
     pub heading: String,
-    /// Markdown content stored and indexed for this chunk.
     pub content: String,
 }
 
-struct FenceSpec {
+struct FenceSpec<'a> {
     marker: char,
     len: usize,
-    opening_line: String,
+    opening_line: &'a str,
 }
 
-enum Block {
+enum Block<'a> {
     Paragraph(String),
     CodeFence {
-        opening_line: String,
-        closing_line: String,
-        body_lines: Vec<String>,
+        opening_line: &'a str,
+        closing_line: Cow<'a, str>,
+        body_lines: Vec<&'a str>,
     },
 }
 
-struct Section {
+struct Section<'a> {
     heading: String,
-    blocks: Vec<Block>,
+    blocks: Vec<Block<'a>>,
 }
 
-enum Atom {
-    Prose(String),
-    Code(String),
+struct Atom {
+    text: String,
+    is_code: bool,
 }
 
 struct PendingChunk {
     content: String,
+    chars: usize,
     last_was_code: bool,
 }
 
-/// Splits Markdown text into heading-scoped chunks suitable for lexical and vector indexing.
-pub fn chunk_markdown(body_md: &str) -> Vec<MarkdownChunk> {
+/// Splits Markdown text into heading-scoped chunks for lexical and vector indexing.
+pub(crate) fn chunk_markdown(body_md: &str) -> Vec<MarkdownChunk> {
     if body_md.trim().is_empty() {
         return Vec::new();
     }
 
-    let sections = parse_sections(body_md);
     let mut chunks = Vec::new();
-
-    for section in sections {
+    for section in parse_sections(body_md) {
         let atoms = expand_section_blocks(section.blocks);
         pack_section_atoms(&section.heading, atoms, &mut chunks);
     }
-
     chunks
 }
 
-fn parse_sections(body_md: &str) -> Vec<Section> {
-    let mut sections: Vec<Section> = Vec::new();
+fn parse_sections(body_md: &str) -> Vec<Section<'_>> {
+    let mut sections: Vec<Section<'_>> = Vec::new();
     let mut current_heading = String::new();
-    let mut current_blocks: Vec<Block> = Vec::new();
-    let mut para_lines: Vec<String> = Vec::new();
-    let mut active_fence: Option<FenceSpec> = None;
-    let mut code_lines: Vec<String> = Vec::new();
+    let mut current_blocks: Vec<Block<'_>> = Vec::new();
+    let mut para_lines: Vec<&str> = Vec::new();
+    let mut active_fence: Option<FenceSpec<'_>> = None;
+    let mut code_lines: Vec<&str> = Vec::new();
 
     for raw_line in body_md.lines() {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
@@ -82,11 +75,11 @@ fn parse_sections(body_md: &str) -> Vec<Section> {
             if is_closing_fence(line, &fence) {
                 current_blocks.push(Block::CodeFence {
                     opening_line: fence.opening_line,
-                    closing_line: line.to_string(),
+                    closing_line: Cow::Borrowed(line),
                     body_lines: std::mem::take(&mut code_lines),
                 });
             } else {
-                code_lines.push(line.to_string());
+                code_lines.push(line);
                 active_fence = Some(fence);
             }
             continue;
@@ -107,14 +100,14 @@ fn parse_sections(body_md: &str) -> Vec<Section> {
                 });
             }
             current_heading = heading;
-            para_lines.push(line.to_string());
+            para_lines.push(line);
             continue;
         }
 
         if line.trim().is_empty() {
             flush_paragraph(&mut para_lines, &mut current_blocks);
         } else {
-            para_lines.push(line.to_string());
+            para_lines.push(line);
         }
     }
 
@@ -122,7 +115,7 @@ fn parse_sections(body_md: &str) -> Vec<Section> {
         let closing_line = std::iter::repeat_n(fence.marker, fence.len).collect();
         current_blocks.push(Block::CodeFence {
             opening_line: fence.opening_line,
-            closing_line,
+            closing_line: Cow::Owned(closing_line),
             body_lines: code_lines,
         });
     } else {
@@ -139,7 +132,7 @@ fn parse_sections(body_md: &str) -> Vec<Section> {
     sections
 }
 
-fn flush_paragraph(para_lines: &mut Vec<String>, blocks: &mut Vec<Block>) {
+fn flush_paragraph(para_lines: &mut Vec<&str>, blocks: &mut Vec<Block<'_>>) {
     if para_lines.is_empty() {
         return;
     }
@@ -153,13 +146,10 @@ fn flush_paragraph(para_lines: &mut Vec<String>, blocks: &mut Vec<Block>) {
 
 fn strip_up_to_three_spaces(line: &str) -> Option<&str> {
     let spaces = line.bytes().take_while(|b| *b == b' ').count();
-    if spaces > 3 {
-        return None;
-    }
-    Some(&line[spaces..])
+    (spaces <= 3).then(|| &line[spaces..])
 }
 
-fn parse_opening_fence(line: &str) -> Option<FenceSpec> {
+fn parse_opening_fence(line: &str) -> Option<FenceSpec<'_>> {
     let rest = strip_up_to_three_spaces(line)?;
     let first = rest.as_bytes().first().copied()?;
     if first != b'`' && first != b'~' {
@@ -176,20 +166,17 @@ fn parse_opening_fence(line: &str) -> Option<FenceSpec> {
     Some(FenceSpec {
         marker: first as char,
         len,
-        opening_line: line.to_string(),
+        opening_line: line,
     })
 }
 
-fn is_closing_fence(line: &str, fence: &FenceSpec) -> bool {
+fn is_closing_fence(line: &str, fence: &FenceSpec<'_>) -> bool {
     let Some(rest) = strip_up_to_three_spaces(line) else {
         return false;
     };
     let marker_byte = fence.marker as u8;
     let len = rest.bytes().take_while(|b| *b == marker_byte).count();
-    if len < fence.len {
-        return false;
-    }
-    rest[len..].bytes().all(|b| b == b' ' || b == b'\t')
+    len >= fence.len && rest[len..].bytes().all(|b| b == b' ' || b == b'\t')
 }
 
 fn parse_atx_heading(line: &str) -> Option<String> {
@@ -217,20 +204,26 @@ fn parse_atx_heading(line: &str) -> Option<String> {
     }
 }
 
-fn expand_section_blocks(blocks: Vec<Block>) -> Vec<Atom> {
+fn expand_section_blocks(blocks: Vec<Block<'_>>) -> Vec<Atom> {
     let mut atoms = Vec::new();
     for block in blocks {
         match block {
             Block::Paragraph(text) => {
                 if text.chars().count() <= KB_CHUNK_TARGET_CHARS {
-                    atoms.push(Atom::Prose(text));
+                    atoms.push(Atom {
+                        text,
+                        is_code: false,
+                    });
                 } else {
-                    // Leave room so overlap from the preceding chunk fits near the target size.
+                    // Reserve space for trailing overlap from the previous chunk.
                     let max_piece = KB_CHUNK_TARGET_CHARS
                         .saturating_sub(KB_CHUNK_OVERLAP_CHARS + 2)
                         .max(1);
                     for piece in split_prose(&text, max_piece) {
-                        atoms.push(Atom::Prose(piece));
+                        atoms.push(Atom {
+                            text: piece,
+                            is_code: false,
+                        });
                     }
                 }
             }
@@ -239,12 +232,18 @@ fn expand_section_blocks(blocks: Vec<Block>) -> Vec<Atom> {
                 closing_line,
                 body_lines,
             } => {
-                let full = format_code_block(&opening_line, &body_lines, &closing_line);
+                let full = format_code_block(opening_line, &body_lines, &closing_line);
                 if full.chars().count() <= KB_MAX_CODE_BLOCK_CHARS {
-                    atoms.push(Atom::Code(full));
+                    atoms.push(Atom {
+                        text: full,
+                        is_code: true,
+                    });
                 } else {
-                    for part in split_code_block(&opening_line, &body_lines, &closing_line) {
-                        atoms.push(Atom::Code(part));
+                    for part in split_code_block(opening_line, &body_lines, &closing_line) {
+                        atoms.push(Atom {
+                            text: part,
+                            is_code: true,
+                        });
                     }
                 }
             }
@@ -253,7 +252,7 @@ fn expand_section_blocks(blocks: Vec<Block>) -> Vec<Atom> {
     atoms
 }
 
-fn format_code_block(opening_line: &str, body_lines: &[String], closing_line: &str) -> String {
+fn format_code_block(opening_line: &str, body_lines: &[&str], closing_line: &str) -> String {
     if body_lines.is_empty() {
         format!("{opening_line}\n{closing_line}")
     } else {
@@ -261,7 +260,7 @@ fn format_code_block(opening_line: &str, body_lines: &[String], closing_line: &s
     }
 }
 
-fn split_code_block(opening_line: &str, body_lines: &[String], closing_line: &str) -> Vec<String> {
+fn split_code_block(opening_line: &str, body_lines: &[&str], closing_line: &str) -> Vec<String> {
     let wrapper_chars = opening_line
         .chars()
         .count()
@@ -270,15 +269,14 @@ fn split_code_block(opening_line: &str, body_lines: &[String], closing_line: &st
     let body_budget = KB_MAX_CODE_BLOCK_CHARS.saturating_sub(wrapper_chars).max(1);
 
     let mut parts = Vec::new();
-    let mut current_lines: Vec<String> = Vec::new();
+    let mut current_lines: Vec<&str> = Vec::new();
     let mut current_chars = 0usize;
 
     for line in body_lines {
         for piece in split_long_line(line, body_budget, false) {
             let piece_chars = piece.chars().count();
-            let separator = usize::from(!current_lines.is_empty());
             if !current_lines.is_empty()
-                && current_chars.saturating_add(separator + piece_chars) > body_budget
+                && current_chars.saturating_add(1 + piece_chars) > body_budget
             {
                 parts.push(format_code_block(
                     opening_line,
@@ -288,8 +286,10 @@ fn split_code_block(opening_line: &str, body_lines: &[String], closing_line: &st
                 current_lines.clear();
                 current_chars = 0;
             }
-            let sep = usize::from(!current_lines.is_empty());
-            current_chars = current_chars.saturating_add(sep + piece_chars);
+            if !current_lines.is_empty() {
+                current_chars = current_chars.saturating_add(1);
+            }
+            current_chars = current_chars.saturating_add(piece_chars);
             current_lines.push(piece);
         }
     }
@@ -313,10 +313,7 @@ fn split_prose(text: &str, max_chars: usize) -> Vec<String> {
     for line in text.lines() {
         for piece in split_long_line(line, max_chars, true) {
             let piece_chars = piece.chars().count();
-            let separator = usize::from(!current.is_empty());
-            if !current.is_empty()
-                && current_chars.saturating_add(separator + piece_chars) > max_chars
-            {
+            if !current.is_empty() && current_chars.saturating_add(1 + piece_chars) > max_chars {
                 let trimmed = current.trim();
                 if !trimmed.is_empty() {
                     parts.push(trimmed.to_string());
@@ -328,7 +325,7 @@ fn split_prose(text: &str, max_chars: usize) -> Vec<String> {
                 current.push('\n');
                 current_chars = current_chars.saturating_add(1);
             }
-            current.push_str(&piece);
+            current.push_str(piece);
             current_chars = current_chars.saturating_add(piece_chars);
         }
     }
@@ -341,7 +338,7 @@ fn split_prose(text: &str, max_chars: usize) -> Vec<String> {
     parts
 }
 
-fn split_long_line(line: &str, max_chars: usize, prefer_word_break: bool) -> Vec<String> {
+fn split_long_line(line: &str, max_chars: usize, prefer_word_break: bool) -> Vec<&str> {
     let limit = max_chars.max(1);
     let mut parts = Vec::new();
     let mut remaining = line;
@@ -349,20 +346,19 @@ fn split_long_line(line: &str, max_chars: usize, prefer_word_break: bool) -> Vec
     loop {
         let Some((hard_end, _)) = remaining.char_indices().nth(limit) else {
             if !remaining.is_empty() || parts.is_empty() {
-                parts.push(remaining.to_string());
+                parts.push(remaining);
             }
             break;
         };
-        let window = &remaining[..hard_end];
         let split_at = if prefer_word_break {
-            window
+            remaining[..hard_end]
                 .rfind(char::is_whitespace)
                 .filter(|pos| *pos > 0)
                 .unwrap_or(hard_end)
         } else {
             hard_end
         };
-        parts.push(remaining[..split_at].to_string());
+        parts.push(&remaining[..split_at]);
         remaining = &remaining[split_at..];
         if prefer_word_break {
             remaining = remaining.trim_start();
@@ -376,57 +372,44 @@ fn pack_section_atoms(heading: &str, atoms: Vec<Atom>, out: &mut Vec<MarkdownChu
     let mut pending: Option<PendingChunk> = None;
 
     for atom in atoms {
-        let (is_code, text) = match atom {
-            Atom::Prose(t) => (false, t),
-            Atom::Code(t) => (true, t),
-        };
-        let atom_chars = text.chars().count();
+        let atom_chars = atom.text.chars().count();
+        let mut overlap = None;
 
-        match pending.take() {
-            Some(mut current) => {
-                let current_chars = current.content.chars().count();
-                if current_chars.saturating_add(2 + atom_chars) <= KB_CHUNK_TARGET_CHARS {
-                    current.content.push_str("\n\n");
-                    current.content.push_str(&text);
-                    current.last_was_code = is_code;
-                    pending = Some(current);
-                    continue;
-                }
+        if let Some(mut current) = pending.take() {
+            if current.chars.saturating_add(2 + atom_chars) <= KB_CHUNK_TARGET_CHARS {
+                current.content.push_str("\n\n");
+                current.content.push_str(&atom.text);
+                current.chars = current.chars.saturating_add(2 + atom_chars);
+                current.last_was_code = atom.is_code;
+                pending = Some(current);
+                continue;
+            }
 
-                // Do not carry partial prose into a large code block or a broken code tail into prose.
-                let overlap = if !current.last_was_code && !is_code {
-                    let tail = trailing_overlap(&current.content, KB_CHUNK_OVERLAP_CHARS);
-                    (!tail.is_empty() && tail.len() < current.content.len())
-                        .then(|| tail.to_string())
-                } else {
-                    None
-                };
-                push_chunk(out, heading, current.content);
-
-                if is_code && atom_chars > KB_CHUNK_TARGET_CHARS {
-                    push_chunk(out, heading, text);
-                } else if let Some(prefix) = overlap {
-                    pending = Some(PendingChunk {
-                        content: format!("{prefix}\n\n{text}"),
-                        last_was_code: is_code,
-                    });
-                } else {
-                    pending = Some(PendingChunk {
-                        content: text,
-                        last_was_code: is_code,
-                    });
+            // Do not carry prose into a code block or a code tail into prose.
+            if !current.last_was_code && !atom.is_code {
+                let tail = trailing_overlap(&current.content, KB_CHUNK_OVERLAP_CHARS);
+                if !tail.is_empty() && tail.len() < current.content.len() {
+                    overlap = Some(tail.to_string());
                 }
             }
-            None if is_code && atom_chars > KB_CHUNK_TARGET_CHARS => {
-                push_chunk(out, heading, text);
-            }
-            None => {
-                pending = Some(PendingChunk {
-                    content: text,
-                    last_was_code: is_code,
-                });
-            }
+            push_chunk(out, heading, current.content);
         }
+
+        if atom.is_code && atom_chars > KB_CHUNK_TARGET_CHARS {
+            push_chunk(out, heading, atom.text);
+            continue;
+        }
+
+        let content = match overlap {
+            Some(prefix) => format!("{prefix}\n\n{}", atom.text),
+            None => atom.text,
+        };
+        let chars = content.chars().count();
+        pending = Some(PendingChunk {
+            content,
+            chars,
+            last_was_code: atom.is_code,
+        });
     }
 
     if let Some(flushed) = pending {
@@ -451,14 +434,7 @@ fn trailing_overlap(text: &str, max_chars: usize) -> &str {
     if max_chars == 0 || text.is_empty() {
         return "";
     }
-    let mut start = None;
-    for (seen, (byte_idx, _)) in text.char_indices().rev().enumerate() {
-        if seen + 1 == max_chars {
-            start = Some(byte_idx);
-            break;
-        }
-    }
-    let Some(byte_start) = start else {
+    let Some((byte_start, _)) = text.char_indices().rev().nth(max_chars - 1) else {
         return text;
     };
 

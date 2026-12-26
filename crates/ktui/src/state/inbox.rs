@@ -1,11 +1,9 @@
+use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeMap, HashSet};
 
 use chrono::{DateTime, Utc};
 use krakozhia_protocol::review::{ReviewStatus, ReviewSummary};
 
-use super::helpers::cmp_review_summary_desc;
-
-/// Newly discovered non-archived review reported after the first inbox poll.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewReviewNotice {
     pub id: String,
@@ -13,16 +11,12 @@ pub struct NewReviewNotice {
     pub title: String,
 }
 
-/// Outcome of applying a running-only inbox poll.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RunningPollUpdate {
-    /// Newly discovered non-archived open reviews.
     pub new_reviews: Vec<NewReviewNotice>,
-    /// True when at least one previously running review left the running set.
     pub running_closed: bool,
 }
 
-/// Status filter tabs displayed in the Reviews inbox.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum InboxStatusFilter {
     #[default]
@@ -35,7 +29,7 @@ pub enum InboxStatusFilter {
 }
 
 impl InboxStatusFilter {
-    pub const ALL: [Self; 6] = [
+    pub(crate) const ALL: [Self; 6] = [
         Self::Active,
         Self::Open,
         Self::Changes,
@@ -44,8 +38,7 @@ impl InboxStatusFilter {
         Self::All,
     ];
 
-    /// Short display label for the inbox tab bar.
-    pub const fn label(self) -> &'static str {
+    pub(crate) const fn label(self) -> &'static str {
         match self {
             Self::Active => "Active",
             Self::Open => "Open",
@@ -67,8 +60,7 @@ impl InboxStatusFilter {
         }
     }
 
-    /// Returns true when `summary` matches this filter tab.
-    pub fn matches(self, summary: &ReviewSummary) -> bool {
+    fn matches(self, summary: &ReviewSummary) -> bool {
         match self {
             Self::Active => summary.review.status != ReviewStatus::Archived,
             Self::Open => summary.review.status == ReviewStatus::Open,
@@ -79,17 +71,14 @@ impl InboxStatusFilter {
         }
     }
 
-    /// Advances to the next filter tab with wrap-around.
     pub const fn next(self) -> Self {
         Self::ALL[(self.index() + 1) % Self::ALL.len()]
     }
 
-    /// Moves to the previous filter tab with wrap-around.
     pub const fn prev(self) -> Self {
         Self::ALL[(self.index() + Self::ALL.len() - 1) % Self::ALL.len()]
     }
 
-    /// Returns true when this tab can display completed (`Approved` or `Archived`) reviews.
     pub const fn includes_completed(self) -> bool {
         matches!(
             self,
@@ -98,7 +87,6 @@ impl InboxStatusFilter {
     }
 }
 
-/// State owned by the Reviews inbox screen.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct InboxState {
     pub status_filter: InboxStatusFilter,
@@ -108,32 +96,56 @@ pub struct InboxState {
     running_reviews: Vec<ReviewSummary>,
     completed_reviews: Vec<ReviewSummary>,
     pub has_snapshot: bool,
-    pub max_seen_created_at: Option<DateTime<Utc>>,
+    max_seen_created_at: Option<DateTime<Utc>>,
     pub loading: bool,
 }
 
-/// Returns true when `ts` is strictly after the Unix epoch.
-pub fn is_positive_timestamp(ts: DateTime<Utc>) -> bool {
+const fn review_status_sort_rank(status: ReviewStatus) -> u8 {
+    match status {
+        ReviewStatus::Open | ReviewStatus::ChangesRequested => 0,
+        ReviewStatus::Approved => 1,
+        ReviewStatus::Archived => 2,
+    }
+}
+
+fn cmp_review_summary_desc(a: &ReviewSummary, b: &ReviewSummary) -> Ordering {
+    review_status_sort_rank(a.review.status)
+        .cmp(&review_status_sort_rank(b.review.status))
+        .then_with(|| Reverse(a.review.updated_at).cmp(&Reverse(b.review.updated_at)))
+        .then_with(|| a.review.id.cmp(&b.review.id))
+}
+
+fn is_positive_timestamp(ts: DateTime<Utc>) -> bool {
     ts.timestamp() > 0 || (ts.timestamp() == 0 && ts.timestamp_subsec_nanos() > 0)
 }
 
-fn matches_search(summary: &ReviewSummary, query_lower: &str) -> bool {
-    if query_lower.is_empty() {
+fn contains_ascii_case_insensitive(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle.as_bytes()))
+}
+
+fn matches_search(summary: &ReviewSummary, query: &str) -> bool {
+    if query.is_empty() {
         return true;
     }
     let review = &summary.review;
-    review.id.to_ascii_lowercase().contains(query_lower)
-        || review.title.to_ascii_lowercase().contains(query_lower)
-        || review.branch.to_ascii_lowercase().contains(query_lower)
-        || review
-            .repo_full_name
-            .to_ascii_lowercase()
-            .contains(query_lower)
-        || review.project.to_ascii_lowercase().contains(query_lower)
+    [
+        review.id.as_str(),
+        review.title.as_str(),
+        review.branch.as_str(),
+        review.repo_full_name.as_str(),
+        review.project.as_str(),
+    ]
+    .into_iter()
+    .any(|field| contains_ascii_case_insensitive(field, query))
 }
 
 impl InboxState {
-    /// Changes the active status tab and clamps selection.
     pub fn set_status_filter(&mut self, filter: InboxStatusFilter) {
         self.status_filter = filter;
         self.clamp_selection();
@@ -154,25 +166,22 @@ impl InboxState {
             }
             len += 1;
         }
-        if let Some(pos) = found {
-            self.selected_index = pos;
-        } else if len == 0 {
-            self.selected_index = 0;
-        } else if self.selected_index >= len {
-            self.selected_index = len - 1;
-        }
+        self.selected_index = match (found, len) {
+            (Some(pos), _) => pos,
+            (None, 0) => 0,
+            (None, n) => self.selected_index.min(n - 1),
+        };
     }
 
-    /// Selects `review_id` when it is visible in the current inbox view.
     pub fn select_review_by_id(&mut self, review_id: &str) -> bool {
-        let pos = self
+        let Some(pos) = self
             .filtered_reviews_iter()
-            .position(|summary| summary.review.id == review_id);
-        if let Some(pos) = pos {
-            self.selected_index = pos;
-            return true;
-        }
-        false
+            .position(|summary| summary.review.id == review_id)
+        else {
+            return false;
+        };
+        self.selected_index = pos;
+        true
     }
 
     fn rebuild_merged_reviews(&mut self, prev_id: Option<&str>) {
@@ -194,28 +203,35 @@ impl InboxState {
         self.restore_selection_by_id(prev_id);
     }
 
-    /// Replaces the running review set from a `RunningOnly` Temporal poll.
-    pub fn apply_running_reviews(&mut self, reviews: Vec<ReviewSummary>) -> RunningPollUpdate {
+    pub(super) fn apply_running_reviews(
+        &mut self,
+        reviews: Vec<ReviewSummary>,
+    ) -> RunningPollUpdate {
         let prev_id = self.selected_review_id();
         let had_snapshot = self.has_snapshot;
         let prev_max_created = self.max_seen_created_at;
-        let seen_ids: HashSet<&str> = self.reviews.iter().map(|r| r.review.id.as_str()).collect();
-        let next_running_ids: HashSet<&str> =
-            reviews.iter().map(|r| r.review.id.as_str()).collect();
-        let running_closed = had_snapshot
-            && self
-                .running_reviews
+        let seen_ids: HashSet<&str> = if had_snapshot {
+            self.reviews.iter().map(|r| r.review.id.as_str()).collect()
+        } else {
+            HashSet::new()
+        };
+        let running_closed = had_snapshot && !self.running_reviews.is_empty() && {
+            let next_running_ids: HashSet<&str> =
+                reviews.iter().map(|r| r.review.id.as_str()).collect();
+            self.running_reviews
                 .iter()
-                .any(|r| !next_running_ids.contains(r.review.id.as_str()));
+                .any(|r| !next_running_ids.contains(r.review.id.as_str()))
+        };
 
         let mut new_reviews = Vec::new();
         for summary in &reviews {
             let review = &summary.review;
+            let positive_ts = is_positive_timestamp(review.created_at);
             if had_snapshot
+                && positive_ts
                 && review.status != ReviewStatus::Archived
                 && !review.id.is_empty()
                 && !seen_ids.contains(review.id.as_str())
-                && is_positive_timestamp(review.created_at)
                 && prev_max_created.is_none_or(|max| review.created_at > max)
             {
                 new_reviews.push(NewReviewNotice {
@@ -224,14 +240,10 @@ impl InboxState {
                     title: review.title.clone(),
                 });
             }
-        }
-        for summary in &reviews {
-            if is_positive_timestamp(summary.review.created_at) {
+            if positive_ts {
                 self.max_seen_created_at = Some(
                     self.max_seen_created_at
-                        .map_or(summary.review.created_at, |prev| {
-                            prev.max(summary.review.created_at)
-                        }),
+                        .map_or(review.created_at, |prev| prev.max(review.created_at)),
                 );
             }
         }
@@ -246,15 +258,13 @@ impl InboxState {
         }
     }
 
-    /// Replaces the completed review set from a `CompletedOnly` Temporal fetch without emitting new-review notices.
-    pub fn apply_completed_reviews(&mut self, reviews: Vec<ReviewSummary>) {
+    pub(super) fn apply_completed_reviews(&mut self, reviews: Vec<ReviewSummary>) {
         let prev_id = self.selected_review_id();
         self.completed_reviews = reviews;
         self.rebuild_merged_reviews(prev_id.as_deref());
     }
 
-    /// Removes a deleted review ID and clamps selection.
-    pub fn remove_review(&mut self, review_id: &str) {
+    pub(super) fn remove_review(&mut self, review_id: &str) {
         self.running_reviews.retain(|r| r.review.id != review_id);
         self.completed_reviews.retain(|r| r.review.id != review_id);
         self.reviews.retain(|r| r.review.id != review_id);
@@ -262,24 +272,25 @@ impl InboxState {
     }
 
     fn filtered_reviews_iter(&self) -> impl Iterator<Item = &ReviewSummary> + '_ {
-        let query_lower = self.search_query.trim().to_ascii_lowercase();
+        let query = self.search_query.trim();
         self.reviews
             .iter()
             .filter(|summary| self.status_filter.matches(summary))
-            .filter(move |summary| matches_search(summary, &query_lower))
+            .filter(move |summary| matches_search(summary, query))
     }
 
-    /// Returns visible reviews matching the active tab and search query.
-    pub fn filtered_reviews(&self) -> Vec<&ReviewSummary> {
+    pub(crate) fn filtered_reviews(&self) -> Vec<&ReviewSummary> {
         self.filtered_reviews_iter().collect()
     }
 
-    /// Returns the currently highlighted review row, if any.
+    pub fn filtered_review_count(&self) -> usize {
+        self.filtered_reviews_iter().count()
+    }
+
     pub fn selected_review(&self) -> Option<&ReviewSummary> {
         self.filtered_reviews_iter().nth(self.selected_index)
     }
 
-    /// Keeps `selected_index` within bounds of `filtered_reviews`.
     pub fn clamp_selection(&mut self) {
         let len = self.filtered_reviews_iter().count();
         if len == 0 {
@@ -407,5 +418,19 @@ mod tests {
 
         let closed = inbox.apply_running_reviews(Vec::new());
         assert!(closed.running_closed);
+    }
+
+    #[test]
+    fn cmp_review_summary_desc_orders_tiers_and_timestamps() {
+        let mut rows = [
+            make_summary("arch", "p", ReviewStatus::Archived, 900),
+            make_summary("appr", "p", ReviewStatus::Approved, 800),
+            make_summary("open_old", "p", ReviewStatus::Open, 100),
+            make_summary("open_b", "p", ReviewStatus::Open, 200),
+            make_summary("open_a", "p", ReviewStatus::Open, 200),
+        ];
+        rows.sort_by(cmp_review_summary_desc);
+        let ids: Vec<&str> = rows.iter().map(|r| r.review.id.as_str()).collect();
+        assert_eq!(ids, vec!["open_a", "open_b", "open_old", "appr", "arch"]);
     }
 }

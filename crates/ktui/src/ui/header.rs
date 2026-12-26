@@ -7,12 +7,11 @@ use ratatui::widgets::Paragraph;
 use crate::state::{AppState, DetailTab, Route, ToastLevel};
 
 use super::theme::{
-    BG_PANEL, FG_ACCENT, FG_ERROR, FG_MUTED, FG_SUCCESS, FG_TEXT, FG_WARNING, badge_span,
-    muted_style, review_status_badge, sanitize_terminal_text, truncate_chars,
+    BG_PANEL, FG_ACCENT, FG_ERROR, FG_MUTED, FG_SUCCESS, FG_TEXT, FG_WARNING, active_pill_style,
+    bar_pad, muted_style, panel_style, review_status_badge, sanitize_terminal_text, truncate_chars,
 };
 
-/// Renders the two-line header and tab strip for the review detail screen.
-pub fn render_detail_header(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
+pub(super) fn render_detail_header(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     if area.width == 0 || area.height == 0 {
         return;
     }
@@ -30,11 +29,10 @@ pub fn render_detail_header(frame: &mut Frame<'_>, area: Rect, state: &AppState)
         return;
     };
 
-    let pad = if area.width >= 90 { "  " } else { " " };
-    let header_bg = Style::new().bg(BG_PANEL).fg(FG_TEXT);
+    let pad = bar_pad(area.width);
+    let header_bg = panel_style();
     let max_title = area.width.saturating_sub(32) as usize;
     let title_spans = if let Some(detail) = detail_state.detail.as_ref() {
-        let (status_label, status_color) = review_status_badge(detail.review.status);
         vec![
             Span::styled(format!("{pad}← "), muted_style()),
             Span::styled(
@@ -42,7 +40,7 @@ pub fn render_detail_header(frame: &mut Frame<'_>, area: Rect, state: &AppState)
                 Style::new().fg(FG_TEXT).add_modifier(Modifier::BOLD),
             ),
             Span::raw("  "),
-            badge_span(status_label, status_color),
+            review_status_badge(detail.review.status).bold_span(),
             Span::styled(format!("  r{}", detail.revision.revision), muted_style()),
         ]
     } else {
@@ -65,7 +63,6 @@ pub fn render_detail_header(frame: &mut Frame<'_>, area: Rect, state: &AppState)
 
     let mut tab_spans = vec![Span::raw(pad)];
     for (idx, tab) in DetailTab::ALL.iter().enumerate() {
-        let active = detail_state.active_tab == *tab;
         let label = format!(
             " {}:{}{} ",
             idx + 1,
@@ -76,11 +73,8 @@ pub fn render_detail_header(frame: &mut Frame<'_>, area: Rect, state: &AppState)
                 String::new()
             }
         );
-        let style = if active {
-            Style::new()
-                .fg(BG_PANEL)
-                .bg(FG_ACCENT)
-                .add_modifier(Modifier::BOLD)
+        let style = if detail_state.active_tab == *tab {
+            active_pill_style()
         } else {
             Style::new().fg(FG_MUTED).bg(BG_PANEL)
         };
@@ -94,12 +88,11 @@ pub fn render_detail_header(frame: &mut Frame<'_>, area: Rect, state: &AppState)
     );
 }
 
-/// Renders the single-line footer with live status, toast, or key hints.
-pub fn render_footer(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
+pub(super) fn render_footer(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     if area.width == 0 || area.height == 0 {
         return;
     }
-    let pad = if area.width >= 90 { "  " } else { " " };
+    let pad = bar_pad(area.width);
     let msg_max = area.width.saturating_sub(12 + pad.len() as u16) as usize;
     let conn_span = if state.connected {
         Span::styled(format!("{pad}● live  "), Style::new().fg(FG_SUCCESS))
@@ -131,8 +124,7 @@ pub fn render_footer(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     };
 
     frame.render_widget(
-        Paragraph::new(Line::from(vec![conn_span, msg_span]))
-            .style(Style::new().bg(BG_PANEL).fg(FG_TEXT)),
+        Paragraph::new(Line::from(vec![conn_span, msg_span])).style(panel_style()),
         area,
     );
 }

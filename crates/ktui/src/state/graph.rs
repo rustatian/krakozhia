@@ -2,17 +2,14 @@ use krakozhia_protocol::audit::{
     ReviewAuditDetailResponse, ReviewAuditNodeKind, ReviewAuditRun, ReviewAuditRunStatus,
 };
 
-use super::helpers::{finding_matches_node_filter, run_display_label};
+use super::guards::finding_matches_node_filter;
 
-/// Single vertical column inside a `GraphLayout`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GraphColumn {
-    pub index: usize,
-    pub label: String,
+    pub label: &'static str,
     pub nodes: Vec<GraphNodeView>,
 }
 
-/// Positioned Review Graph node ready for terminal rendering.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GraphNodeView {
     pub node_key: String,
@@ -43,14 +40,15 @@ pub struct GraphLayout {
     pub raw_findings: i32,
 }
 
-#[derive(Default)]
-struct RunCounts {
-    completed: usize,
-    running: usize,
-    failed: usize,
-    skipped: usize,
-    queued: usize,
-    raw_findings: i32,
+impl GraphLayout {
+    /// Returns nodes flattened column by column.
+    pub fn flattened_nodes(&self) -> Vec<&GraphNodeView> {
+        let mut out = Vec::with_capacity(self.total_runs);
+        for col in &self.columns {
+            out.extend(&col.nodes);
+        }
+        out
+    }
 }
 
 const fn stage_bucket(kind: ReviewAuditNodeKind) -> usize {
@@ -58,6 +56,15 @@ const fn stage_bucket(kind: ReviewAuditNodeKind) -> usize {
         ReviewAuditNodeKind::Planner => 0,
         ReviewAuditNodeKind::Specialist | ReviewAuditNodeKind::Reviewer => 1,
         ReviewAuditNodeKind::Synthesizer => 2,
+    }
+}
+
+fn run_display_label(run: &ReviewAuditRun) -> &str {
+    let label = run.label.trim();
+    if label.is_empty() {
+        run.node_key.trim()
+    } else {
+        label
     }
 }
 
@@ -76,10 +83,7 @@ fn effective_raw_finding_count(run: &ReviewAuditRun, audit: &ReviewAuditDetailRe
     if run.raw_finding_count > 0 {
         return run.raw_finding_count;
     }
-    if matches!(
-        run.node_kind,
-        ReviewAuditNodeKind::Reviewer | ReviewAuditNodeKind::Specialist
-    ) {
+    if run.node_kind.is_reviewer() {
         let key = run.node_key.trim();
         return audit
             .findings
@@ -100,37 +104,21 @@ fn node_status_note(run: &ReviewAuditRun) -> Option<String> {
     (!raw.is_empty()).then(|| raw.to_string())
 }
 
-fn can_filter_findings(run: &ReviewAuditRun) -> bool {
-    run.status == ReviewAuditRunStatus::Completed
-        && matches!(
-            run.node_kind,
-            ReviewAuditNodeKind::Reviewer | ReviewAuditNodeKind::Specialist
-        )
+fn column_label(bucket_idx: usize, nodes: &[GraphNodeView]) -> &'static str {
+    match bucket_idx {
+        0 => "Planner",
+        2 => "Synthesizer",
+        _ if nodes
+            .iter()
+            .all(|n| n.node_kind == ReviewAuditNodeKind::Specialist) =>
+        {
+            "Specialists"
+        }
+        _ => "Reviewers",
+    }
 }
 
-fn column_label(nodes: &[GraphNodeView]) -> &'static str {
-    if nodes
-        .iter()
-        .all(|n| n.node_kind == ReviewAuditNodeKind::Planner)
-    {
-        return "Planner";
-    }
-    if nodes
-        .iter()
-        .all(|n| n.node_kind == ReviewAuditNodeKind::Specialist)
-    {
-        return "Specialists";
-    }
-    if nodes
-        .iter()
-        .all(|n| n.node_kind == ReviewAuditNodeKind::Synthesizer)
-    {
-        return "Synthesizer";
-    }
-    "Reviewers"
-}
-
-/// Builds a deterministic left-to-right column layout grouped into Planner, Reviewers/Specialists, and Synthesizer.
+/// Groups audit runs into Planner, Reviewers or Specialists, and Synthesizer columns.
 pub fn build_review_graph_layout(audit: &ReviewAuditDetailResponse) -> GraphLayout {
     if audit.runs.is_empty() {
         return GraphLayout::default();
@@ -141,29 +129,28 @@ pub fn build_review_graph_layout(audit: &ReviewAuditDetailResponse) -> GraphLayo
         buckets[stage_bucket(run.node_kind)].push(run);
     }
 
-    let mut counts = RunCounts::default();
-    let mut columns = Vec::new();
-    for bucket in buckets {
+    let mut layout = GraphLayout {
+        total_runs: audit.runs.len(),
+        ..Default::default()
+    };
+    for (bucket_idx, bucket) in buckets.into_iter().enumerate() {
         if bucket.is_empty() {
             continue;
         }
-        let col_index = columns.len();
+        let col_index = layout.columns.len();
         let mut nodes = Vec::with_capacity(bucket.len());
         for (row_index, run) in bucket.into_iter().enumerate() {
             match run.status {
-                ReviewAuditRunStatus::Completed => counts.completed += 1,
-                ReviewAuditRunStatus::Running => counts.running += 1,
-                ReviewAuditRunStatus::Failed => counts.failed += 1,
-                ReviewAuditRunStatus::Skipped => counts.skipped += 1,
-                ReviewAuditRunStatus::Queued => counts.queued += 1,
+                ReviewAuditRunStatus::Completed => layout.completed_runs += 1,
+                ReviewAuditRunStatus::Running => layout.running_runs += 1,
+                ReviewAuditRunStatus::Failed => layout.failed_runs += 1,
+                ReviewAuditRunStatus::Skipped => layout.skipped_runs += 1,
+                ReviewAuditRunStatus::Queued => layout.queued_runs += 1,
                 ReviewAuditRunStatus::Cancelled => {}
             }
             let raw_count = effective_raw_finding_count(run, audit);
-            if matches!(
-                run.node_kind,
-                ReviewAuditNodeKind::Reviewer | ReviewAuditNodeKind::Specialist
-            ) {
-                counts.raw_findings += raw_count;
+            if run.node_kind.is_reviewer() {
+                layout.raw_findings += raw_count;
             }
             nodes.push(GraphNodeView {
                 node_key: run.node_key.trim().to_string(),
@@ -174,31 +161,19 @@ pub fn build_review_graph_layout(audit: &ReviewAuditDetailResponse) -> GraphLayo
                 status: run.status,
                 raw_finding_count: raw_count,
                 note: node_status_note(run),
-                can_filter_findings: can_filter_findings(run),
+                can_filter_findings: run.status == ReviewAuditRunStatus::Completed
+                    && run.node_kind.is_reviewer(),
                 column: col_index,
                 row: row_index,
                 started_at: run.started_at.map(|ts| ts.timestamp()),
                 finished_at: run.finished_at.map(|ts| ts.timestamp()),
             });
         }
-        let label = column_label(&nodes).to_string();
-        columns.push(GraphColumn {
-            index: col_index,
-            label,
-            nodes,
-        });
+        let label = column_label(bucket_idx, &nodes);
+        layout.columns.push(GraphColumn { label, nodes });
     }
 
-    GraphLayout {
-        columns,
-        total_runs: audit.runs.len(),
-        completed_runs: counts.completed,
-        running_runs: counts.running,
-        failed_runs: counts.failed,
-        skipped_runs: counts.skipped,
-        queued_runs: counts.queued,
-        raw_findings: counts.raw_findings,
-    }
+    layout
 }
 
 #[cfg(test)]

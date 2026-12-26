@@ -11,8 +11,7 @@ use crate::cli::decode_structured_json;
 use crate::progress::ActivityRuntime;
 use crate::review::{build_synthesizer_prompt, synthesizer_output_schema_json};
 use crate::runner::{
-    ExtraJobFile, FailureAction, JobSetup, ResolvedJobCli, classify_output_failure,
-    failure_to_activity_error, prepare_cli_job, resolve_job_cli, run_reviewer_cli_job,
+    CliJobHandle, CliRunOutcome, ExecutionTimes, ExtraJobFile, JobSetup, prepare_cli_job,
 };
 
 const DEFAULT_SYNTH_MAX_ATTEMPTS: u32 = 2;
@@ -55,41 +54,29 @@ pub async fn run_synthesize_findings<R: ActivityRuntime>(
 
     let raw_path = job.ws.job_dir.join("RAW_FINDINGS.json");
     let prompt = build_synthesizer_prompt(&job.prompt_input(), &raw_path, finding_count);
-    let exec = run_reviewer_cli_job(state, &job, prompt).await;
-
-    let (job, cli_res, meta) =
-        match resolve_job_cli(job, exec, |_job, error, meta| SynthesisOutcome::Failed {
+    let on_failed =
+        |_job: &CliJobHandle<R>, error: String, times: ExecutionTimes| SynthesisOutcome::Failed {
             error,
-            started_at: Some(meta.started_at),
-            finished_at: Some(meta.finished_at),
-        })
-        .await?
-        {
-            ResolvedJobCli::Succeeded { job, cli_res, meta } => (job, cli_res, meta),
-            ResolvedJobCli::Terminal(outcome) => return Ok(outcome),
+            started_at: Some(times.started_at),
+            finished_at: Some(times.finished_at),
         };
 
-    let mut output: SynthesizerOutput =
-        match decode_structured_json::<SynthesizerOutput>(&cli_res.final_text)
-            .map_err(|e| format!("{e}: {}", cli_res.final_text))
-            .and_then(|out| {
-                validate_ids(&out, &valid_ids)?;
-                Ok(out)
-            }) {
-            Ok(out) => out,
-            Err(err) => {
-                let action = classify_output_failure(job.attempt, job.max_attempts, &err);
-                job.cleanup().await;
-                return match action {
-                    FailureAction::Terminal(error) => Ok(SynthesisOutcome::Failed {
-                        error,
-                        started_at: Some(meta.started_at),
-                        finished_at: Some(meta.finished_at),
-                    }),
-                    other => Err(failure_to_activity_error(other)),
-                };
-            }
-        };
+    let (job, final_text, times) = match job.run_cli(state, prompt, on_failed).await? {
+        CliRunOutcome::Succeeded {
+            job,
+            final_text,
+            times,
+        } => (*job, final_text, times),
+        CliRunOutcome::Terminal(outcome) => return Ok(outcome),
+    };
+
+    let mut output = match decode_structured_json::<SynthesizerOutput>(&final_text)
+        .map_err(|e| format!("{e}: {final_text}"))
+        .and_then(|out| validate_ids(&out, &valid_ids).map(|()| out))
+    {
+        Ok(out) => out,
+        Err(err) => return job.finish_output_error(&err, times, on_failed).await,
+    };
     let dismissed_ids: BTreeSet<i64> = output.dismissals.iter().map(|d| d.finding_id).collect();
     output.clusters = flatten_duplicate_clusters(&output.clusters, &dismissed_ids, None);
 
@@ -97,8 +84,8 @@ pub async fn run_synthesize_findings<R: ActivityRuntime>(
     job.cleanup().await;
     Ok(SynthesisOutcome::Succeeded {
         output,
-        started_at: Some(meta.started_at),
-        finished_at: Some(meta.finished_at),
+        started_at: Some(times.started_at),
+        finished_at: Some(times.finished_at),
     })
 }
 

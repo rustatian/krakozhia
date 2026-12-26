@@ -105,32 +105,33 @@ impl TestDb {
 
 impl Drop for TestDb {
     fn drop(&mut self) {
-        if !self.cleaned {
-            let base_opts = self.base_opts.clone();
-            let schema = self.schema.clone();
-            // Open a fresh connection on a dedicated runtime so unwinding a current-thread
-            // #[tokio::test] never polls pools registered on the blocked test reactor.
-            let _ = std::thread::spawn(move || {
-                if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                {
-                    rt.block_on(async move {
-                        let _ = tokio::time::timeout(Duration::from_secs(5), async {
-                            if let Ok(mut conn) = PgConnection::connect_with(&base_opts).await {
-                                let _ = conn
-                                    .execute(AssertSqlSafe(format!(
-                                        "DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"
-                                    )))
-                                    .await;
-                                let _ = conn.close().await;
-                            }
-                        })
-                        .await;
-                    });
-                }
-            })
-            .join();
+        if self.cleaned {
+            return;
         }
+        let base_opts = self.base_opts.clone();
+        let schema = self.schema.clone();
+        // Run cleanup on a dedicated runtime so unwinding a current-thread test never deadlocks.
+        let _ = std::thread::spawn(move || {
+            let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                return;
+            };
+            rt.block_on(async move {
+                let _ = tokio::time::timeout(Duration::from_secs(5), async {
+                    if let Ok(mut conn) = PgConnection::connect_with(&base_opts).await {
+                        let _ = conn
+                            .execute(AssertSqlSafe(format!(
+                                "DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"
+                            )))
+                            .await;
+                        let _ = conn.close().await;
+                    }
+                })
+                .await;
+            });
+        })
+        .join();
     }
 }

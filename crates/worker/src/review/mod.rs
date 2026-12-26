@@ -1,13 +1,13 @@
 //! Worker-owned prompts, lens catalog, strict JSON schemas, anchor verification, and plan validation.
 
-pub mod anchors;
-pub mod lenses;
-pub mod plan;
-pub mod prompts;
-pub mod schemas;
+mod anchors;
+mod lenses;
+mod plan;
+mod prompts;
+mod schemas;
 
 pub use anchors::verify_and_normalize_finding_on_disk;
-pub use plan::{build_deterministic_fallback_steps, format_focus_md, validate_plan_to_steps};
+pub use plan::{build_deterministic_fallback_steps, validate_plan_to_steps};
 pub use prompts::{
     AuditPromptInput, build_audit_prompt, build_planner_prompt, build_specialist_audit_prompt,
     build_synthesizer_prompt,
