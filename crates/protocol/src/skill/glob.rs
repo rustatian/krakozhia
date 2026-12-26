@@ -8,29 +8,7 @@ use crate::error::ApiError;
 pub fn normalize_path_patterns(raw: &[String]) -> Result<Vec<String>, ApiError> {
     let mut set = BTreeSet::new();
     for entry in raw {
-        let clean = entry.replace('\\', "/");
-        let trimmed = clean.trim();
-        if trimmed.is_empty() {
-            return Err(ApiError::invalid_argument("empty skill path pattern"));
-        }
-        if trimmed.starts_with('/') {
-            return Err(ApiError::invalid_argument(format!(
-                "skill path pattern \"{entry}\" must be relative"
-            )));
-        }
-        for seg in trimmed.split('/') {
-            if seg.is_empty() || seg == "." || seg == ".." {
-                return Err(ApiError::invalid_argument(format!(
-                    "invalid segment \"{seg}\" in skill path pattern \"{entry}\""
-                )));
-            }
-            if seg != "**" && parse_segment_tokens(seg).is_none() {
-                return Err(ApiError::invalid_argument(format!(
-                    "invalid skill path pattern \"{entry}\""
-                )));
-            }
-        }
-        set.insert(trimmed.to_string());
+        set.insert(parse_skill_pattern(entry)?.normalized);
     }
     Ok(set.into_iter().collect())
 }
@@ -39,7 +17,7 @@ pub fn normalize_path_patterns(raw: &[String]) -> Result<Vec<String>, ApiError> 
 pub fn skill_matches_any_path(patterns: &[String], file_paths: &[String]) -> bool {
     let compiled_patterns: Vec<Vec<CompiledSegment>> = patterns
         .iter()
-        .filter_map(|raw| compile_skill_pattern(raw))
+        .filter_map(|raw| parse_skill_pattern(raw).ok().map(|p| p.segments))
         .collect();
     if compiled_patterns.is_empty() {
         return false;
@@ -164,24 +142,44 @@ enum CompiledSegment {
     Pattern(Vec<SegmentToken>),
 }
 
-fn compile_skill_pattern(raw: &str) -> Option<Vec<CompiledSegment>> {
-    let normalized = raw.replace('\\', "/");
-    let trimmed = normalized.trim();
-    if trimmed.is_empty() || trimmed.starts_with('/') {
-        return None;
+struct ParsedPattern {
+    normalized: String,
+    segments: Vec<CompiledSegment>,
+}
+
+fn parse_skill_pattern(raw: &str) -> Result<ParsedPattern, ApiError> {
+    let clean = raw.replace('\\', "/");
+    let trimmed = clean.trim();
+    if trimmed.is_empty() {
+        return Err(ApiError::invalid_argument("empty skill path pattern"));
     }
-    let mut compiled = Vec::new();
+    if trimmed.starts_with('/') {
+        return Err(ApiError::invalid_argument(format!(
+            "skill path pattern \"{raw}\" must be relative"
+        )));
+    }
+    let mut segments = Vec::new();
     for seg in trimmed.split('/') {
         if seg.is_empty() || seg == "." || seg == ".." {
-            return None;
+            return Err(ApiError::invalid_argument(format!(
+                "invalid segment \"{seg}\" in skill path pattern \"{raw}\""
+            )));
         }
         if seg == "**" {
-            compiled.push(CompiledSegment::DoubleStar);
+            segments.push(CompiledSegment::DoubleStar);
         } else {
-            compiled.push(CompiledSegment::Pattern(parse_segment_tokens(seg)?));
+            let Some(tokens) = parse_segment_tokens(seg) else {
+                return Err(ApiError::invalid_argument(format!(
+                    "invalid skill path pattern \"{raw}\""
+                )));
+            };
+            segments.push(CompiledSegment::Pattern(tokens));
         }
     }
-    Some(compiled)
+    Ok(ParsedPattern {
+        normalized: trimmed.to_string(),
+        segments,
+    })
 }
 
 fn match_path_segments(pattern: &[CompiledSegment], path_segs: &[Vec<char>]) -> bool {

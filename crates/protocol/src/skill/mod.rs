@@ -40,42 +40,31 @@ const REVIEW_LOCKFILES: &[&str] = &[
 /// Raw file payload for packaging a review skill into `skills/bundle.tar.zst`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ReviewSkillFilePayload {
-    /// Skill-relative POSIX path.
     pub rel_path: String,
-    /// Raw file bytes.
     pub content: Vec<u8>,
-    /// True when the file is executable.
     pub executable: bool,
-    /// Lowercase SHA-256 hex digest of `content`.
     pub sha256: String,
 }
 
 /// Parsed `name` and `description` fields from `SKILL.md` YAML frontmatter.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SkillFrontmatter {
-    /// Skill name declared in frontmatter.
     pub name: String,
-    /// Normalized single-line skill description.
     pub description: String,
 }
 
 /// File metadata entry included in a deterministic review skill content hash.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewSkillFileDigest {
-    /// Skill-relative POSIX file path.
     pub rel_path: String,
-    /// True when the file has the executable bit set.
     pub executable: bool,
-    /// Lowercase hexadecimal SHA-256 digest of the file bytes.
     pub sha256: String,
 }
 
 /// Metadata for one skill packaged inside `skills/bundle.tar.zst`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkillsBundleEntry {
-    /// Normalized skill slug name.
     pub name: String,
-    /// Description parsed from `SKILL.md` frontmatter.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub description: String,
     /// Optional project scope slug (empty means general).
@@ -84,10 +73,8 @@ pub struct SkillsBundleEntry {
     /// Normalized language filters (empty means language-agnostic).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub languages: Vec<String>,
-    /// Normalized glob path patterns.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub path_patterns: Vec<String>,
-    /// Normalized specialist lens filters.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lenses: Vec<String>,
     /// Optional overlay Markdown appended to `SKILL.md`.
@@ -100,16 +87,14 @@ pub struct SkillsBundleEntry {
 /// Manifest stored as `manifest.json` inside `skills/bundle.tar.zst`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkillsBundleManifest {
-    /// Packaged skills sorted by name.
     #[serde(default)]
     pub skills: Vec<SkillsBundleEntry>,
 }
 
 /// Reports whether `path` is a generated dependency lockfile omitted from diffs.
 pub fn is_review_lockfile(path: &str) -> bool {
-    let normalized = path.replace('\\', "/");
-    let trimmed = normalized.trim().trim_end_matches('/');
-    let base = trimmed.rsplit_once('/').map_or(trimmed, |(_, file)| file);
+    let trimmed = path.trim().trim_end_matches(['/', '\\']);
+    let base = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
     REVIEW_LOCKFILES.contains(&base)
 }
 
@@ -129,14 +114,13 @@ pub fn validate_skill_name(name: &str) -> Result<String, ApiError> {
             "skill name exceeds {MAX_SKILL_NAME_LEN} bytes"
         )));
     }
-    for (idx, byte) in normalized.bytes().enumerate() {
-        let is_alnum = byte.is_ascii_lowercase() || byte.is_ascii_digit();
-        if idx == 0 && !is_alnum {
-            return Err(ApiError::invalid_argument("invalid skill name"));
-        }
-        if !is_alnum && byte != b'.' && byte != b'_' && byte != b'-' {
-            return Err(ApiError::invalid_argument("invalid skill name"));
-        }
+    let bytes = normalized.as_bytes();
+    let valid_start = bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit();
+    let valid_rest = bytes[1..]
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-'));
+    if !valid_start || !valid_rest {
+        return Err(ApiError::invalid_argument("invalid skill name"));
     }
     Ok(normalized)
 }
@@ -152,14 +136,13 @@ pub fn validate_skill_lens(lens: &str) -> Result<String, ApiError> {
             "skill lens exceeds {MAX_SKILL_LENS_LEN} bytes"
         )));
     }
-    for (idx, byte) in normalized.bytes().enumerate() {
-        let is_alnum = byte.is_ascii_lowercase() || byte.is_ascii_digit();
-        if idx == 0 && !is_alnum {
-            return Err(ApiError::invalid_argument("invalid skill lens name"));
-        }
-        if !is_alnum && byte != b'-' {
-            return Err(ApiError::invalid_argument("invalid skill lens name"));
-        }
+    let bytes = normalized.as_bytes();
+    let valid_start = bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit();
+    let valid_rest = bytes[1..]
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-');
+    if !valid_start || !valid_rest {
+        return Err(ApiError::invalid_argument("invalid skill lens name"));
     }
     Ok(normalized)
 }
@@ -171,16 +154,19 @@ pub fn compute_skill_content_hash(overlay_md: &str, files: &[ReviewSkillFileDige
 
     let overlay_sum = hex::encode(Sha256::digest(overlay_md.trim().as_bytes()));
     let mut hasher = Sha256::new();
-    hasher.update(b"review-skill-v1\n");
-    hasher.update(format!("overlay:{overlay_sum}\n").as_bytes());
+    hasher.update(b"review-skill-v1\noverlay:");
+    hasher.update(overlay_sum.as_bytes());
+    hasher.update(b"\n");
     for entry in sorted {
-        hasher.update(
-            format!(
-                "{}\0{}\0{}\n",
-                entry.rel_path, entry.executable, entry.sha256
-            )
-            .as_bytes(),
-        );
+        hasher.update(entry.rel_path.as_bytes());
+        let exec_marker: &[u8] = if entry.executable {
+            b"\0true\0"
+        } else {
+            b"\0false\0"
+        };
+        hasher.update(exec_marker);
+        hasher.update(entry.sha256.as_bytes());
+        hasher.update(b"\n");
     }
     hex::encode(hasher.finalize())
 }

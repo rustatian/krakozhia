@@ -4,8 +4,7 @@ use std::collections::BTreeSet;
 
 use crate::error::ApiError;
 
-/// Maximum byte length allowed for a canonical language identifier.
-pub const MAX_LANGUAGE_LEN: usize = 32;
+const MAX_LANGUAGE_LEN: usize = 32;
 
 /// Normalizes a language alias into its canonical lowercase identifier.
 pub fn normalize_language(raw: &str) -> Result<String, ApiError> {
@@ -41,18 +40,15 @@ pub fn normalize_language(raw: &str) -> Result<String, ApiError> {
             "language \"{raw}\" exceeds {MAX_LANGUAGE_LEN} characters"
         )));
     }
-    for (idx, byte) in canonical.bytes().enumerate() {
-        let is_alnum = byte.is_ascii_lowercase() || byte.is_ascii_digit();
-        if idx == 0 && !is_alnum {
-            return Err(ApiError::invalid_argument(format!(
-                "invalid language \"{raw}\""
-            )));
-        }
-        if !is_alnum && byte != b'-' && byte != b'_' {
-            return Err(ApiError::invalid_argument(format!(
-                "invalid language \"{raw}\""
-            )));
-        }
+    let bytes = canonical.as_bytes();
+    let valid_start = bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit();
+    let valid_rest = bytes[1..]
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'));
+    if !valid_start || !valid_rest {
+        return Err(ApiError::invalid_argument(format!(
+            "invalid language \"{raw}\""
+        )));
     }
     Ok(canonical.to_string())
 }
@@ -71,11 +67,11 @@ pub fn normalize_languages(raw: &[String]) -> Result<Vec<String>, ApiError> {
 
 /// Infers a canonical language identifier from a repository file path.
 pub fn infer_review_language(repo_path: &str) -> &'static str {
-    let normalized = repo_path.replace('\\', "/");
-    let trimmed = normalized.trim();
+    let trimmed = repo_path.trim();
     let base = trimmed
-        .rsplit_once('/')
-        .map_or(trimmed, |(_, file)| file)
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(trimmed)
         .to_ascii_lowercase();
     if base == "dockerfile" || base.starts_with("dockerfile.") {
         return "docker";

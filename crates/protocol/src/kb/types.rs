@@ -9,12 +9,6 @@ use serde_json::Value;
 pub const KB_EMBEDDING_DIMENSIONS: usize = 1536;
 /// Default embedding model identifier for knowledge base chunks.
 pub const KB_EMBEDDING_MODEL: &str = "gemini-embedding-2";
-/// Maximum number of unique tags allowed on one knowledge base document.
-pub const KB_MAX_TAGS: usize = 32;
-/// Maximum byte length allowed for one normalized tag.
-pub const KB_MAX_TAG_BYTES: usize = 64;
-/// Maximum byte length allowed for one project slug.
-pub const KB_MAX_SLUG_BYTES: usize = 64;
 /// Maximum byte length allowed for one knowledge base document body.
 pub const KB_MAX_DOC_BYTES: usize = 1024 * 1024;
 /// Maximum number of chunks allowed for one knowledge base document.
@@ -51,21 +45,13 @@ impl_str_enum!(KbDocumentKind, "kb document kind", {
 /// Project record stored in the knowledge base.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KbProject {
-    /// Canonical lowercase slug that identifies this project.
     pub slug: String,
-    /// Human-readable project name.
     pub name: String,
-    /// Optional slug of the parent project.
     pub parent_slug: Option<String>,
-    /// Short description of the project.
     pub description: String,
-    /// Associated repository full name in `owner/repo` format.
     pub repo_full_name: String,
-    /// Arbitrary JSON object metadata for this project.
     pub metadata_json: Value,
-    /// Timestamp when the project was created.
     pub created_at: DateTime<Utc>,
-    /// Timestamp when the project was last updated.
     pub updated_at: DateTime<Utc>,
 }
 
@@ -101,59 +87,37 @@ pub struct ListKbProjectsRequest {
 /// Wrapper response containing knowledge base projects.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KbListProjectsResponse {
-    /// Matching project records.
     pub projects: Vec<KbProject>,
 }
 
 /// Metadata summary for a knowledge base document without its body.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KbDocumentSummary {
-    /// Stable document identifier.
     pub id: String,
-    /// Owning project slug.
     pub project_slug: String,
-    /// Entry classification.
     pub kind: KbDocumentKind,
-    /// Document title.
     pub title: String,
-    /// Logical source reference used for idempotent updates.
     pub source_ref: String,
-    /// Normalized unique tags sorted alphabetically.
     pub tags: Vec<String>,
-    /// Hex-encoded SHA-256 hash of the document body.
     pub content_sha256: String,
-    /// Embedding model used for the document chunks.
     pub embedding_model: String,
-    /// Timestamp when the document was created.
     pub created_at: DateTime<Utc>,
-    /// Timestamp when the document was last updated.
     pub updated_at: DateTime<Utc>,
 }
 
 /// Full knowledge base document including its Markdown body.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KbDocumentDetail {
-    /// Stable document identifier.
     pub id: String,
-    /// Owning project slug.
     pub project_slug: String,
-    /// Entry classification.
     pub kind: KbDocumentKind,
-    /// Document title.
     pub title: String,
-    /// Logical source reference used for idempotent updates.
     pub source_ref: String,
-    /// Markdown document body.
     pub body_md: String,
-    /// Normalized unique tags sorted alphabetically.
     pub tags: Vec<String>,
-    /// Hex-encoded SHA-256 hash of the document body.
     pub content_sha256: String,
-    /// Embedding model used for the document chunks.
     pub embedding_model: String,
-    /// Timestamp when the document was created.
     pub created_at: DateTime<Utc>,
-    /// Timestamp when the document was last updated.
     pub updated_at: DateTime<Utc>,
 }
 
@@ -180,13 +144,9 @@ pub struct SaveKbDocRequest {
 /// Response returned after saving a knowledge base document.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SaveKbDocResponse {
-    /// Saved document with its full body.
     pub document: KbDocumentDetail,
-    /// Number of text chunks stored for the document.
     pub chunk_count: usize,
-    /// Number of chunks that received vector embeddings.
     pub embedded_chunks: usize,
-    /// Optional warning when embedding generation degraded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
 }
@@ -234,7 +194,6 @@ pub struct ListKbDocsRequest {
 /// Wrapper response containing knowledge base document summaries.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KbListDocsResponse {
-    /// Matching document summaries.
     pub documents: Vec<KbDocumentSummary>,
 }
 
@@ -266,36 +225,23 @@ pub struct KbSearchRequest {
 /// Ranked search result chunk returned from hybrid or lexical search.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct KbSearchHit {
-    /// Owning document identifier.
     pub doc_id: String,
-    /// Owning project slug.
     pub project_slug: String,
-    /// Entry classification.
     pub kind: KbDocumentKind,
-    /// Document title.
     pub title: String,
-    /// Logical source reference.
     pub source_ref: String,
-    /// Normalized document tags.
     pub tags: Vec<String>,
-    /// Nearest Markdown heading for the matching chunk.
     pub heading: String,
-    /// Snippet text from the matching chunk.
     pub excerpt: String,
-    /// Combined relevance score.
     pub score: f64,
-    /// Last update timestamp of the document.
     pub updated_at: DateTime<Utc>,
 }
 
 /// Response returned from knowledge base search.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct KbSearchResponse {
-    /// Ranked search hits.
     pub hits: Vec<KbSearchHit>,
-    /// True when vector embeddings contributed to ranking.
     pub used_embeddings: bool,
-    /// Optional warning when search fell back to lexical ranking.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
 }
@@ -303,27 +249,16 @@ pub struct KbSearchResponse {
 /// Stored benchmark result record.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KbBenchmark {
-    /// Stable benchmark identifier.
     pub id: String,
-    /// Owning project slug.
     pub project_slug: String,
-    /// Benchmark suite name.
     pub suite: String,
-    /// Benchmark case name.
     pub name: String,
-    /// Git commit SHA associated with this run.
     pub commit_sha: String,
-    /// Git branch name associated with this run.
     pub branch: String,
-    /// Environment label such as machine or runner name.
     pub env_label: String,
-    /// JSON object of measured metrics.
     pub metrics_json: Value,
-    /// JSON object of benchmark parameters.
     pub params_json: Value,
-    /// Optional Markdown notes for this run.
     pub notes_md: String,
-    /// Timestamp when the benchmark was recorded.
     pub recorded_at: DateTime<Utc>,
 }
 
@@ -388,9 +323,7 @@ pub struct QueryKbBenchmarksRequest {
 pub struct KbMetricDelta {
     /// Dotted metric path inside `metrics_json`.
     pub metric: String,
-    /// Baseline numeric value.
     pub baseline: f64,
-    /// Current numeric value.
     pub current: f64,
     /// Difference computed as `current - baseline`.
     pub delta: f64,
@@ -402,21 +335,16 @@ pub struct KbMetricDelta {
 /// Metric deltas comparing one benchmark record against a selected baseline.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct KbBenchmarkComparison {
-    /// Identifier of the compared benchmark record.
     pub benchmark_id: String,
-    /// Sorted list of comparable numeric metric deltas.
     pub deltas: Vec<KbMetricDelta>,
 }
 
 /// Response returned from querying benchmarks.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct QueryKbBenchmarksResponse {
-    /// Matching benchmark records.
     pub benchmarks: Vec<KbBenchmark>,
-    /// Selected baseline benchmark, if requested and found.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub baseline: Option<KbBenchmark>,
-    /// Per-benchmark metric comparisons against `baseline`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub comparisons: Vec<KbBenchmarkComparison>,
 }

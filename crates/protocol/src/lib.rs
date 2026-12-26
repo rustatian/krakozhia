@@ -1,7 +1,5 @@
 //! Shared domain DTOs, wire enums, validation, and text utilities.
 
-/// Implements `as_str`, `Display`, and `FromStr` for snake_case wire enums.
-#[macro_export]
 macro_rules! impl_str_enum {
     (
         $name:ident,
@@ -24,12 +22,12 @@ macro_rules! impl_str_enum {
         }
 
         impl ::std::str::FromStr for $name {
-            type Err = $crate::error::ApiError;
+            type Err = crate::error::ApiError;
 
             fn from_str(raw: &str) -> Result<Self, Self::Err> {
                 match raw.trim().to_ascii_lowercase().as_str() {
                     $($str => Ok(Self::$variant),)+
-                    other => Err($crate::error::ApiError::invalid_argument(format!(
+                    other => Err(crate::error::ApiError::invalid_argument(format!(
                         "unknown {} \"{other}\"",
                         $label
                     ))),
@@ -56,28 +54,28 @@ pub(crate) fn is_zero_i32(value: &i32) -> bool {
 
 /// Returns the longest valid UTF-8 prefix of `raw` with byte length at most `max_bytes`.
 pub fn truncate_utf8(raw: &str, max_bytes: usize) -> &str {
-    if raw.len() <= max_bytes {
-        return raw;
-    }
-    let mut cut = max_bytes;
-    while cut > 0 && !raw.is_char_boundary(cut) {
-        cut -= 1;
-    }
-    &raw[..cut]
+    &raw[..raw.floor_char_boundary(max_bytes)]
 }
 
-/// Normalizes untrusted inline text into a single line with safe quotes and optional byte limit.
+/// Normalizes untrusted inline text into a single line with safe quotes and an optional byte limit.
 pub fn sanitize_inline(raw: &str, max_bytes: Option<usize>) -> String {
-    let cleaned: String = raw
-        .chars()
-        .map(|c| match c {
-            '\r' | '\n' | '\t' => ' ',
+    let mut collapsed = String::with_capacity(raw.len());
+    let mut pending_space = false;
+    for ch in raw.chars() {
+        if ch.is_control() || ch.is_whitespace() {
+            pending_space = !collapsed.is_empty();
+            continue;
+        }
+        if pending_space {
+            collapsed.push(' ');
+            pending_space = false;
+        }
+        collapsed.push(match ch {
             '`' | '"' => '\'',
-            c if c.is_control() => ' ',
-            c => c,
-        })
-        .collect();
-    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+            other => other,
+        });
+    }
+
     let Some(limit) = max_bytes else {
         return collapsed;
     };
@@ -85,9 +83,12 @@ pub fn sanitize_inline(raw: &str, max_bytes: Option<usize>) -> String {
         return collapsed;
     }
     if limit <= 3 {
-        return truncate_utf8(&collapsed, limit).to_string();
+        collapsed.truncate(collapsed.floor_char_boundary(limit));
+        return collapsed;
     }
-    format!("{}...", truncate_utf8(&collapsed, limit - 3))
+    collapsed.truncate(collapsed.floor_char_boundary(limit - 3));
+    collapsed.push_str("...");
+    collapsed
 }
 
 #[cfg(test)]

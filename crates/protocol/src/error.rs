@@ -7,13 +7,9 @@ use thiserror::Error;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorCode {
-    /// Requested resource was not found.
     NotFound,
-    /// Caller supplied invalid input.
     InvalidArgument,
-    /// Request conflicts with current resource state.
     Conflict,
-    /// Unexpected internal failure.
     Internal,
 }
 
@@ -21,14 +17,11 @@ pub enum ErrorCode {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Error)]
 #[error("{message}")]
 pub struct ApiError {
-    /// Stable error classification.
     pub code: ErrorCode,
-    /// Human-readable error message.
     pub message: String,
 }
 
 impl ApiError {
-    /// Builds a `not_found` error.
     pub fn not_found(message: impl Into<String>) -> Self {
         Self {
             code: ErrorCode::NotFound,
@@ -36,7 +29,6 @@ impl ApiError {
         }
     }
 
-    /// Builds an `invalid_argument` error.
     pub fn invalid_argument(message: impl Into<String>) -> Self {
         Self {
             code: ErrorCode::InvalidArgument,
@@ -44,7 +36,6 @@ impl ApiError {
         }
     }
 
-    /// Builds a `conflict` error.
     pub fn conflict(message: impl Into<String>) -> Self {
         Self {
             code: ErrorCode::Conflict,
@@ -52,7 +43,6 @@ impl ApiError {
         }
     }
 
-    /// Builds an `internal` error.
     pub fn internal(message: impl Into<String>) -> Self {
         Self {
             code: ErrorCode::Internal,
@@ -63,12 +53,12 @@ impl ApiError {
 
 /// Validates a review identifier (`1..=128` ASCII `[A-Za-z0-9_-]`, first byte not `-`).
 pub fn validate_review_id(id: &str) -> Result<(), ApiError> {
-    if id.is_empty() || id.len() > 128 || id.starts_with('-') {
-        return Err(ApiError::invalid_argument("invalid review id"));
-    }
-    if !id
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    if id.is_empty()
+        || id.len() > 128
+        || id.starts_with('-')
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
     {
         return Err(ApiError::invalid_argument("invalid review id"));
     }

@@ -35,16 +35,14 @@ pub fn validate_relative_path(raw: &str) -> Result<String, ArtifactError> {
         )));
     }
 
-    let mut segments = Vec::new();
     for seg in trimmed.split('/') {
         if seg.is_empty() || seg == "." || seg == ".." {
             return Err(ArtifactError::InvalidPath(format!(
                 "invalid path segment in {raw:?}"
             )));
         }
-        segments.push(seg);
     }
-    Ok(segments.join("/"))
+    Ok(trimmed.to_string())
 }
 
 /// Resolves `rel_path` strictly inside `root`, rejecting traversal and symlink escapes.
@@ -105,17 +103,17 @@ pub fn create_dir_all_private(dir: &Path) -> io::Result<()> {
     }
 }
 
-/// Sets POSIX file permissions on Unix; no-op elsewhere.
-#[cfg(unix)]
 fn set_mode(path: &Path, mode: u32) -> io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(path, fs::Permissions::from_mode(mode))
-}
-
-/// Sets POSIX file permissions on Unix; no-op elsewhere.
-#[cfg(not(unix))]
-fn set_mode(_path: &Path, _mode: u32) -> io::Result<()> {
-    Ok(())
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, mode);
+        Ok(())
+    }
 }
 
 /// Writes `data` atomically to `target` with `mode`.
@@ -130,7 +128,7 @@ pub fn write_file_atomic(
     })?;
     let tmp_path = parent.join(format!(".krakozhia-tmp-{}", Uuid::new_v4().simple()));
     let write_res = (|| -> io::Result<()> {
-        let mut file = create_new_private_file(&tmp_path)?;
+        let mut file = create_new_file_with_mode(&tmp_path, 0o600)?;
         file.write_all(data)?;
         file.sync_all()?;
         drop(file);
@@ -150,17 +148,6 @@ pub fn write_file_atomic(
         let _ = fs::remove_file(&tmp_path);
     }
     write_res
-}
-
-fn create_new_private_file(path: &Path) -> io::Result<File> {
-    let mut opts = fs::OpenOptions::new();
-    opts.create_new(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    opts.open(path)
 }
 
 /// Fast extraction writer for fresh directories that avoids per-file fsync and temp renames.

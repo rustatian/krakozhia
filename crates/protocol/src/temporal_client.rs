@@ -28,7 +28,7 @@ use crate::temporal::{
     REVIEW_MEMO_KEY, ReviewWorkflowInput, ReviewWorkflowState, SubmitFixPlanInput,
     SubmitTriageInput, UPDATE_CANCEL_AUDIT, UPDATE_PUSH_REVISION, UPDATE_STATUS,
     UPDATE_SUBMIT_FIX_PLAN, UPDATE_SUBMIT_TRIAGE, UpdateReviewStatusInput, WORKFLOW_QUEUE,
-    WORKFLOW_REVIEW, review_workflow_id,
+    WORKFLOW_REVIEW,
 };
 
 const MAX_LIST_SCAN_LIMIT: usize = 500;
@@ -48,8 +48,7 @@ pub enum ReviewListScope {
 }
 
 impl ReviewListScope {
-    /// Builds the Temporal Visibility filter query for this scope.
-    pub fn visibility_query(self) -> String {
+    fn visibility_query(self) -> String {
         match self {
             Self::RunningOnly => {
                 format!("WorkflowType = '{WORKFLOW_REVIEW}' AND ExecutionStatus = 'Running'")
@@ -75,28 +74,20 @@ fn effective_list_scan_limit(limit: usize) -> usize {
 /// Errors returned by [`ReviewTemporalClient`] and shared Temporal connection helpers.
 #[derive(Debug, Error)]
 pub enum TemporalClientError {
-    /// Invalid Temporal endpoint URL.
     #[error("invalid temporal url: {0}")]
     InvalidUrl(String),
-    /// Invalid caller input (such as an unsafe review ID).
     #[error("invalid temporal input: {0}")]
     InvalidInput(String),
-    /// Failed to serialize or deserialize a Temporal payload.
     #[error("temporal payload error: {0}")]
     Payload(String),
-    /// Review workflow already exists and conflicts with start policy.
     #[error("review workflow already exists: {0}")]
     AlreadyExists(String),
-    /// Requested review workflow was not found.
     #[error("review workflow not found: {0}")]
     NotFound(String),
-    /// Target review workflow has already completed or closed.
     #[error("review workflow already completed: {0}")]
     AlreadyCompleted(String),
-    /// Update was rejected by a workflow validator.
     #[error("review update rejected: {0}")]
     Rejected(String),
-    /// Underlying Temporal RPC or connection failure.
     #[error("temporal rpc error: {0}")]
     Rpc(String),
 }
@@ -141,10 +132,9 @@ pub async fn connect_temporal_client(
     namespace: &str,
 ) -> Result<Client, TemporalClientError> {
     let ep = normalize_temporal_endpoint(address)?;
-    let ns = if namespace.trim().is_empty() {
-        DEFAULT_TEMPORAL_NAMESPACE.to_string()
-    } else {
-        namespace.trim().to_string()
+    let ns = match namespace.trim() {
+        "" => DEFAULT_TEMPORAL_NAMESPACE,
+        trimmed => trimmed,
     };
 
     let conn_opts = if ep.use_tls {
@@ -169,7 +159,7 @@ pub struct ReviewTemporalClient {
 }
 
 impl ReviewTemporalClient {
-    /// Connects to Temporal Frontend gRPC, enabling native-root TLS for `https://` URLs.
+    /// Connects to Temporal Frontend gRPC and enables native-root TLS for `https://` URLs.
     pub async fn connect(address: &str, namespace: &str) -> Result<Self, TemporalClientError> {
         let client = connect_temporal_client(address, namespace).await?;
         Ok(Self {
@@ -185,12 +175,10 @@ impl ReviewTemporalClient {
         input: &ReviewWorkflowInput,
         initial_memo: &ReviewSummary,
     ) -> Result<String, TemporalClientError> {
-        let clean_id = checked_review_id(&input.review_id)?;
-        let wf_id = review_workflow_id(&clean_id);
-        let queue = if task_queue.trim().is_empty() {
-            WORKFLOW_QUEUE.to_string()
-        } else {
-            task_queue.trim().to_string()
+        let wf_id = review_workflow_id(&input.review_id)?;
+        let queue = match task_queue.trim() {
+            "" => WORKFLOW_QUEUE,
+            trimmed => trimmed,
         };
         let raw_input = self.encode_raw(input)?;
         let mut memo = MemoValues::new();
@@ -217,8 +205,7 @@ impl ReviewTemporalClient {
         &self,
         review_id: &str,
     ) -> Result<ReviewWorkflowState, TemporalClientError> {
-        let clean_id = checked_review_id(review_id)?;
-        let wf_id = review_workflow_id(&clean_id);
+        let wf_id = review_workflow_id(review_id)?;
         let handle = self
             .client
             .get_workflow_handle::<UntypedWorkflow>(wf_id.clone());
@@ -336,8 +323,7 @@ impl ReviewTemporalClient {
         review_id: &str,
         reason: &str,
     ) -> Result<(), TemporalClientError> {
-        let clean_id = checked_review_id(review_id)?;
-        let wf_id = review_workflow_id(&clean_id);
+        let wf_id = review_workflow_id(review_id)?;
         let handle = self
             .client
             .get_workflow_handle::<UntypedWorkflow>(wf_id.clone());
@@ -360,8 +346,7 @@ impl ReviewTemporalClient {
         T: Serialize + Send + Sync + 'static,
         R: DeserializeOwned + 'static,
     {
-        let clean_id = checked_review_id(review_id)?;
-        let wf_id = review_workflow_id(&clean_id);
+        let wf_id = review_workflow_id(review_id)?;
         let raw_input = self.encode_raw(input)?;
         let handle = self
             .client
@@ -404,10 +389,10 @@ impl ReviewTemporalClient {
     }
 }
 
-fn checked_review_id(raw: &str) -> Result<String, TemporalClientError> {
+fn review_workflow_id(raw: &str) -> Result<String, TemporalClientError> {
     let trimmed = raw.trim();
     validate_review_id(trimmed).map_err(|err| TemporalClientError::InvalidInput(err.message))?;
-    Ok(trimmed.to_string())
+    Ok(format!("review-{trimmed}"))
 }
 
 fn map_query_error(wf_id: &str, err: WorkflowQueryError) -> TemporalClientError {
@@ -495,7 +480,7 @@ mod tests {
 
     #[test]
     fn workflow_id_uses_review_prefix_and_validates_review_ids() {
-        assert_eq!(review_workflow_id(" abc-123 "), "review-abc-123");
+        assert_eq!(review_workflow_id(" abc-123 ").unwrap(), "review-abc-123");
         assert_eq!(
             ReviewListScope::RunningOnly.visibility_query(),
             "WorkflowType = 'ReviewWorkflow' AND ExecutionStatus = 'Running'"
@@ -512,10 +497,10 @@ mod tests {
         assert_eq!(effective_list_scan_limit(100), 100);
         assert_eq!(effective_list_scan_limit(500), MAX_LIST_SCAN_LIMIT);
         assert_eq!(effective_list_scan_limit(1_000), MAX_LIST_SCAN_LIMIT);
-        assert!(checked_review_id("rev-123_abc").is_ok());
-        assert!(checked_review_id("/").is_err());
-        assert!(checked_review_id("-bad").is_err());
-        assert!(checked_review_id("../escape").is_err());
+        assert!(review_workflow_id("rev-123_abc").is_ok());
+        assert!(review_workflow_id("/").is_err());
+        assert!(review_workflow_id("-bad").is_err());
+        assert!(review_workflow_id("../escape").is_err());
     }
 
     #[test]
