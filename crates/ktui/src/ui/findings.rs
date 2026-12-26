@@ -9,60 +9,26 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, List, ListItem, Padding, Paragraph, Wrap};
 
 use crate::state::{
-    AppState, DetailState, FindingsPane, is_actionable_finding, is_audit_findings_cleared,
+    AppState, ConfirmedSendCounts, DetailState, FindingsPane, is_audit_findings_cleared,
     is_finding_visible_by_default, send_confirmed_block_reason,
 };
-use krakozhia_protocol::audit::ReviewAuditStatus;
+use krakozhia_protocol::audit::{ReviewAuditDetailResponse, ReviewAuditStatus};
 use krakozhia_protocol::finding::{
-    ReviewFinding, ReviewFindingCategory, ReviewFindingHumanDecision, ReviewFindingLikelihood,
-    ReviewFindingTriageStatus,
+    ReviewFinding, ReviewFindingCategory, ReviewFindingHumanDecision, ReviewFindingTriageStatus,
 };
 
 use super::RenderCache;
 use super::highlight::{CodeCardSpec, render_code_card};
 use super::markdown::{markdown_plain_excerpt, render_markdown_with_lang};
 use super::theme::{
-    BG_PANEL, FG_ACCENT, FG_PURPLE, FG_SUCCESS, FG_TEXT, FG_WARNING, badge_span, border_style,
-    focused_border_style, muted_style, render_scrolled_lines, render_vertical_scrollbar,
-    sanitize_terminal_text, scroll_title_suffix, selected_style, severity_badge, truncate_chars,
-    truncate_display_width, wrap_styled_lines,
+    BG_PANEL, Badge, FG_ACCENT, FG_PURPLE, FG_SUCCESS, FG_TEXT, FG_WARNING, active_pill_style,
+    border_style, decision_badge, focused_border_style, list_scroll_offset, muted_style,
+    render_scrolled_lines, render_vertical_scrollbar, sanitize_terminal_text, scroll_title_suffix,
+    selected_style, severity_badge, triage_badge, truncate_chars, truncate_display_width,
+    wrap_styled_lines,
 };
 
-/// Counts actionable primary unfixed findings relevant to `S:Send Confirmed`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct ConfirmedSendCounts {
-    pub confirmed: usize,
-    pub pending: usize,
-}
-
-/// Computes confirmed and pending counts across active actionable findings of the loaded audit.
-pub fn confirmed_send_counts(detail_state: &DetailState) -> ConfirmedSendCounts {
-    let mut counts = ConfirmedSendCounts::default();
-    let Some(audit) = detail_state
-        .detail
-        .as_ref()
-        .and_then(|d| d.latest_audit.as_ref())
-    else {
-        return counts;
-    };
-    if is_audit_findings_cleared(audit.audit.status) {
-        return counts;
-    }
-    for finding in &audit.findings {
-        if !is_actionable_finding(finding) {
-            continue;
-        }
-        match finding.triage_status {
-            ReviewFindingTriageStatus::Confirmed => counts.confirmed += 1,
-            ReviewFindingTriageStatus::Pending => counts.pending += 1,
-            ReviewFindingTriageStatus::Dismissed => {}
-        }
-    }
-    counts
-}
-
-/// Renders the `2:Findings` view with summary strip, list, detail, and queue bar.
-pub fn render_findings(
+pub(super) fn render_findings(
     frame: &mut Frame<'_>,
     area: Rect,
     state: &AppState,
@@ -97,10 +63,9 @@ pub fn render_findings(
         return;
     };
 
-    let v_spacing = u16::from(area.height >= 18);
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .spacing(v_spacing)
+        .spacing(u16::from(area.height >= 18))
         .constraints([
             Constraint::Length(2),
             Constraint::Min(4),
@@ -108,30 +73,26 @@ pub fn render_findings(
         ])
         .split(area);
 
-    render_summary_strip(
-        frame,
-        chunks[0],
-        detail_state,
-        &audit.audit.triage_summary_md,
-    );
+    render_summary_strip(frame, chunks[0], detail_state, audit);
 
     let findings: Vec<&ReviewFinding> = detail_state.visible_findings_iter().collect();
     let list_focused = detail_state.findings_pane == FindingsPane::List;
     let detail_focused = detail_state.findings_pane == FindingsPane::Detail;
-    let (list_area, detail_area) = if area.width >= 110 {
-        let split = Layout::default()
-            .direction(Direction::Horizontal)
-            .spacing(1)
-            .constraints([Constraint::Percentage(42), Constraint::Percentage(58)])
-            .split(chunks[1]);
-        (split[0], split[1])
-    } else {
-        let split = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Percentage(44), Constraint::Percentage(56)])
-            .split(chunks[1]);
-        (split[0], split[1])
-    };
+    let wide = area.width >= 110;
+    let split = Layout::default()
+        .direction(if wide {
+            Direction::Horizontal
+        } else {
+            Direction::Vertical
+        })
+        .spacing(u16::from(wide))
+        .constraints(if wide {
+            [Constraint::Percentage(42), Constraint::Percentage(58)]
+        } else {
+            [Constraint::Percentage(44), Constraint::Percentage(56)]
+        })
+        .split(chunks[1]);
+
     let empty_message = if !detail_state.show_hidden_findings {
         match audit.audit.status {
             ReviewAuditStatus::FixesApproved => {
@@ -147,7 +108,7 @@ pub fn render_findings(
     };
     render_findings_list(
         frame,
-        list_area,
+        split[0],
         &findings,
         detail_state.selected_finding_index,
         list_focused,
@@ -164,7 +125,7 @@ pub fn render_findings(
     render_finding_detail(
         frame,
         FindingDetailView {
-            area: detail_area,
+            area: split[1],
             audit_id: &audit.audit.id,
             audit_sent,
             finding: selected,
@@ -175,20 +136,20 @@ pub fn render_findings(
         cache,
     );
 
-    let counts = confirmed_send_counts(detail_state);
-    let sent = is_audit_findings_cleared(audit.audit.status);
+    let counts = detail_state.confirmed_send_counts();
     let interactive =
         send_confirmed_block_reason(detail.review.status, audit.audit.status, counts.confirmed)
             .is_none();
-    render_queue_bar(frame, chunks[2], counts, sent, interactive);
+    render_queue_bar(frame, chunks[2], counts, audit_sent, interactive);
 }
 
 fn render_summary_strip(
     frame: &mut Frame<'_>,
     area: Rect,
     detail_state: &DetailState,
-    triage_summary_md: &str,
+    audit: &ReviewAuditDetailResponse,
 ) {
+    let triage_summary_md = &audit.audit.triage_summary_md;
     let summary = if triage_summary_md.trim().is_empty() {
         "No triage summary yet.".to_string()
     } else {
@@ -196,50 +157,42 @@ fn render_summary_strip(
     };
     let mut visible_total = 0usize;
     let mut node_counts: BTreeMap<String, usize> = BTreeMap::new();
-    if let Some(audit) = detail_state
-        .detail
-        .as_ref()
-        .and_then(|d| d.latest_audit.as_ref())
-    {
-        for finding in &audit.findings {
-            let visible = detail_state.show_hidden_findings
-                || is_finding_visible_by_default(audit.audit.status, finding);
-            if !visible {
-                continue;
+    for finding in &audit.findings {
+        if !detail_state.show_hidden_findings
+            && !is_finding_visible_by_default(audit.audit.status, finding)
+        {
+            continue;
+        }
+        visible_total += 1;
+        let mut producers = BTreeSet::new();
+        let primary = finding.node_key.trim();
+        if !primary.is_empty() {
+            producers.insert(primary);
+        }
+        for node in &finding.found_by_nodes {
+            let trimmed = node.trim();
+            if !trimmed.is_empty() {
+                producers.insert(trimmed);
             }
-            visible_total += 1;
-            let mut producers = BTreeSet::new();
-            let primary = finding.node_key.trim();
-            if !primary.is_empty() {
-                producers.insert(primary);
-            }
-            for node in &finding.found_by_nodes {
-                let trimmed = node.trim();
-                if !trimmed.is_empty() {
-                    producers.insert(trimmed);
-                }
-            }
-            for node in producers {
-                *node_counts.entry(node.to_string()).or_insert(0) += 1;
-            }
+        }
+        for node in producers {
+            *node_counts.entry(node.to_string()).or_insert(0) += 1;
         }
     }
 
     let active_filter = detail_state.findings_node_filter.as_deref();
-    let active_style = Style::new()
-        .fg(BG_PANEL)
-        .bg(FG_ACCENT)
-        .add_modifier(Modifier::BOLD);
-    let mut pills = Vec::new();
-    pills.push(Span::styled(
-        format!(" All:{visible_total} "),
-        if active_filter.is_none() {
-            active_style
-        } else {
-            muted_style()
-        },
-    ));
-    pills.push(Span::raw(" "));
+    let active_style = active_pill_style();
+    let mut pills = vec![
+        Span::styled(
+            format!(" All:{visible_total} "),
+            if active_filter.is_none() {
+                active_style
+            } else {
+                muted_style()
+            },
+        ),
+        Span::raw(" "),
+    ];
     for (node, count) in &node_counts {
         let selected = active_filter == Some(node.as_str());
         pills.push(Span::styled(
@@ -265,17 +218,12 @@ fn render_summary_strip(
         pills.push(Span::styled("[c:clear]", muted_style()));
         pills.push(Span::raw(" "));
     }
-    let audit_status = detail_state
-        .detail
-        .as_ref()
-        .and_then(|d| d.latest_audit.as_ref())
-        .map(|a| a.audit.status);
     let hidden_label = if detail_state.show_hidden_findings {
         "[h: hiding none]"
     } else {
-        match audit_status {
-            Some(ReviewAuditStatus::FixesApproved) => "[h: show sent]",
-            Some(ReviewAuditStatus::Completed) => "[h: show hidden]",
+        match audit.audit.status {
+            ReviewAuditStatus::FixesApproved => "[h: show sent]",
+            ReviewAuditStatus::Completed => "[h: show hidden]",
             _ => "[h: show dismissed/dup]",
         }
     };
@@ -319,35 +267,29 @@ fn render_findings_list(
 
     let selected = raw_selected.min(findings.len() - 1);
     let max_visible = inner.height as usize;
-    let scroll = if max_visible > 0 && selected >= max_visible {
-        selected + 1 - max_visible
-    } else {
-        0
-    };
+    let scroll = list_scroll_offset(selected, max_visible);
     let items: Vec<ListItem<'_>> = findings
         .iter()
         .enumerate()
         .skip(scroll)
         .take(max_visible.max(1))
         .map(|(idx, finding)| {
-            let (sev_label, sev_color) = severity_badge(finding.severity);
-            let (tri_label, tri_color) = super::theme::triage_badge(finding.triage_status);
             let style = if idx == selected {
                 selected_style()
             } else {
                 Style::default()
             };
             let mut spans = vec![
-                badge_span(sev_label, sev_color),
+                severity_badge(finding.severity).bold_span(),
                 Span::raw(" "),
-                Span::styled(tri_label, Style::new().fg(tri_color)),
+                triage_badge(finding.triage_status).span(),
                 Span::raw(" "),
             ];
             if finding.human_decision != ReviewFindingHumanDecision::Pending {
-                let (dec_label, dec_color) = super::theme::decision_badge(finding.human_decision);
+                let dec = decision_badge(finding.human_decision);
                 spans.push(Span::styled(
-                    format!("[{dec_label}] "),
-                    Style::new().fg(dec_color),
+                    format!("[{}] ", dec.label),
+                    Style::new().fg(dec.color),
                 ));
             }
             let prefix_w: usize = spans.iter().map(Span::width).sum();
@@ -356,13 +298,13 @@ fn render_findings_list(
             } else {
                 ""
             };
-            let dup_w = Span::raw(dup_tag).width();
             let inner_w = usize::from(inner.width);
             const MIN_TITLE_WIDTH: usize = 6;
-            let append_dup = !dup_tag.is_empty() && prefix_w + dup_w + MIN_TITLE_WIDTH <= inner_w;
-            let title_max = inner_w.saturating_sub(prefix_w + if append_dup { dup_w } else { 0 });
-            let title = truncate_display_width(&finding.title, title_max);
-            spans.push(Span::raw(title));
+            let append_dup =
+                !dup_tag.is_empty() && prefix_w + dup_tag.len() + MIN_TITLE_WIDTH <= inner_w;
+            let title_max =
+                inner_w.saturating_sub(prefix_w + if append_dup { dup_tag.len() } else { 0 });
+            spans.push(Span::raw(truncate_display_width(&finding.title, title_max)));
             if append_dup {
                 spans.push(Span::raw(dup_tag));
             }
@@ -373,8 +315,7 @@ fn render_findings_list(
 }
 
 fn section_rule(title: &'static str, color: Color, width: u16) -> Line<'static> {
-    let label_w = Span::raw(title).width();
-    let prefix_w = 5 + label_w + 1;
+    let prefix_w = 5 + Span::raw(title).width() + 1;
     let fill_w = usize::from(width).saturating_sub(prefix_w);
     Line::from(vec![
         Span::styled("── ", border_style()),
@@ -384,50 +325,34 @@ fn section_rule(title: &'static str, color: Color, width: u16) -> Line<'static> 
     ])
 }
 
-fn readable_triage_label(status: ReviewFindingTriageStatus) -> (&'static str, Color) {
-    let (_, color) = super::theme::triage_badge(status);
+const fn readable_triage_badge(status: ReviewFindingTriageStatus) -> Badge {
+    let color = triage_badge(status).color;
     let label = match status {
         ReviewFindingTriageStatus::Confirmed => "triage:CONFIRMED",
         ReviewFindingTriageStatus::Dismissed => "triage:DISMISSED",
         ReviewFindingTriageStatus::Pending => "triage:PENDING",
     };
-    (label, color)
+    Badge::new(label, color)
 }
 
-fn readable_decision_label(
+const fn readable_decision_badge(
     decision: ReviewFindingHumanDecision,
     audit_sent: bool,
-) -> Option<(&'static str, Color)> {
-    let (_, color) = super::theme::decision_badge(decision);
+) -> Option<Badge> {
+    let color = decision_badge(decision).color;
     match decision {
-        ReviewFindingHumanDecision::Approved if audit_sent => Some(("FIX SENT", color)),
-        ReviewFindingHumanDecision::Approved => Some(("FIX QUEUED", color)),
-        ReviewFindingHumanDecision::Rejected => Some(("SKIPPED", color)),
+        ReviewFindingHumanDecision::Approved if audit_sent => Some(Badge::new("FIX SENT", color)),
+        ReviewFindingHumanDecision::Approved => Some(Badge::new("FIX QUEUED", color)),
+        ReviewFindingHumanDecision::Rejected => Some(Badge::new("SKIPPED", color)),
         ReviewFindingHumanDecision::Pending => None,
     }
 }
 
 const fn finding_category_label(category: ReviewFindingCategory) -> &'static str {
     match category {
-        ReviewFindingCategory::Bug => "bug",
-        ReviewFindingCategory::Security => "security",
-        ReviewFindingCategory::Concurrency => "concurrency",
         ReviewFindingCategory::DataLoss => "data-loss",
-        ReviewFindingCategory::Standards => "standards",
-        ReviewFindingCategory::Spec => "spec",
-        ReviewFindingCategory::Test => "test",
-        ReviewFindingCategory::Performance => "performance",
-        ReviewFindingCategory::Simplification => "simplification",
         ReviewFindingCategory::DeadTest => "dead-test",
-        ReviewFindingCategory::Other => "other",
-    }
-}
-
-const fn finding_likelihood_label(likelihood: ReviewFindingLikelihood) -> &'static str {
-    match likelihood {
-        ReviewFindingLikelihood::High => "high",
-        ReviewFindingLikelihood::Medium => "medium",
-        ReviewFindingLikelihood::Low => "low",
+        other => other.as_str(),
     }
 }
 
@@ -436,36 +361,23 @@ fn build_finding_detail_lines(
     audit_sent: bool,
     width: u16,
 ) -> Vec<Line<'static>> {
-    let (sev_label, sev_color) = severity_badge(finding.severity);
-    let (tri_label, tri_color) = readable_triage_label(finding.triage_status);
     let clean_path = sanitize_terminal_text(&finding.file_path);
 
     let mut badge_spans = vec![
-        badge_span(sev_label, sev_color),
+        severity_badge(finding.severity).bold_span(),
         Span::raw("  "),
-        Span::styled(
-            tri_label,
-            Style::new().fg(tri_color).add_modifier(Modifier::BOLD),
-        ),
+        readable_triage_badge(finding.triage_status).bold_span(),
     ];
-    if let Some((dec_label, dec_color)) =
-        readable_decision_label(finding.human_decision, audit_sent)
-    {
+    if let Some(dec) = readable_decision_badge(finding.human_decision, audit_sent) {
         badge_spans.push(Span::raw("  "));
-        badge_spans.push(Span::styled(
-            dec_label,
-            Style::new().fg(dec_color).add_modifier(Modifier::BOLD),
-        ));
+        badge_spans.push(dec.bold_span());
     }
     badge_spans.push(Span::styled(
         format!("  {}", finding_category_label(finding.category)),
         muted_style(),
     ));
     badge_spans.push(Span::styled(
-        format!(
-            "  likelihood:{}",
-            finding_likelihood_label(finding.likelihood)
-        ),
+        format!("  likelihood:{}", finding.likelihood.as_str()),
         muted_style(),
     ));
 
@@ -532,6 +444,15 @@ fn build_finding_detail_lines(
 
     let fallback_path =
         (!finding.file_path.trim().is_empty()).then_some(finding.file_path.as_str());
+    let push_md_section =
+        |lines: &mut Vec<Line<'static>>, title: &'static str, color: Color, md: &str| {
+            if !md.trim().is_empty() {
+                lines.push(Line::default());
+                lines.push(section_rule(title, color, width));
+                lines.extend(render_markdown_with_lang(md, width, fallback_path));
+            }
+        };
+
     if !finding.body_md.trim().is_empty() {
         lines.push(Line::default());
         lines.extend(render_markdown_with_lang(
@@ -557,24 +478,13 @@ fn build_finding_detail_lines(
             width,
         }));
     }
-    if !finding.trigger_md.trim().is_empty() {
-        lines.push(Line::default());
-        lines.push(section_rule("Trigger", FG_WARNING, width));
-        lines.extend(render_markdown_with_lang(
-            &finding.trigger_md,
-            width,
-            fallback_path,
-        ));
-    }
-    if !finding.suggested_fix_md.trim().is_empty() {
-        lines.push(Line::default());
-        lines.push(section_rule("Suggested Fix", FG_SUCCESS, width));
-        lines.extend(render_markdown_with_lang(
-            &finding.suggested_fix_md,
-            width,
-            fallback_path,
-        ));
-    }
+    push_md_section(&mut lines, "Trigger", FG_WARNING, &finding.trigger_md);
+    push_md_section(
+        &mut lines,
+        "Suggested Fix",
+        FG_SUCCESS,
+        &finding.suggested_fix_md,
+    );
     if !finding.references.is_empty() {
         lines.push(Line::default());
         lines.push(section_rule("References", FG_ACCENT, width));
@@ -598,15 +508,12 @@ fn build_finding_detail_lines(
             lines.push(Line::from(Span::styled(label, Style::new().fg(FG_ACCENT))));
         }
     }
-    if !finding.main_agent_note.trim().is_empty() {
-        lines.push(Line::default());
-        lines.push(section_rule("Triage Note", FG_PURPLE, width));
-        lines.extend(render_markdown_with_lang(
-            &finding.main_agent_note,
-            width,
-            fallback_path,
-        ));
-    }
+    push_md_section(
+        &mut lines,
+        "Triage Note",
+        FG_PURPLE,
+        &finding.main_agent_note,
+    );
 
     wrap_styled_lines(lines, width)
 }
@@ -623,16 +530,16 @@ struct FindingDetailView<'a> {
 fn finding_content_hash(finding: &ReviewFinding, audit_sent: bool) -> u64 {
     let mut hasher = DefaultHasher::new();
     finding.title.hash(&mut hasher);
-    severity_badge(finding.severity).0.hash(&mut hasher);
-    readable_triage_label(finding.triage_status)
-        .0
+    severity_badge(finding.severity).label.hash(&mut hasher);
+    readable_triage_badge(finding.triage_status)
+        .label
         .hash(&mut hasher);
     audit_sent.hash(&mut hasher);
-    readable_decision_label(finding.human_decision, audit_sent)
-        .map(|(label, _)| label)
+    readable_decision_badge(finding.human_decision, audit_sent)
+        .map(|badge| badge.label)
         .hash(&mut hasher);
     finding_category_label(finding.category).hash(&mut hasher);
-    finding_likelihood_label(finding.likelihood).hash(&mut hasher);
+    finding.likelihood.as_str().hash(&mut hasher);
     finding.file_path.hash(&mut hasher);
     finding.start_line.hash(&mut hasher);
     finding.end_line.hash(&mut hasher);
@@ -739,86 +646,16 @@ fn render_queue_bar(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use krakozhia_protocol::audit::{ReviewAudit, ReviewAuditDetailResponse};
-    use krakozhia_protocol::review::{Review, ReviewDetail};
-
-    fn make_finding(
-        id: i64,
-        triage_status: ReviewFindingTriageStatus,
-        duplicate_of_id: Option<i64>,
-        fixed_in_revision: i32,
-    ) -> ReviewFinding {
-        ReviewFinding {
-            id,
-            node_key: "general".to_string(),
-            triage_status,
-            duplicate_of_id,
-            fixed_in_revision,
-            ..Default::default()
-        }
-    }
-
-    fn state_with_audit(status: ReviewAuditStatus, findings: Vec<ReviewFinding>) -> DetailState {
-        let mut state = DetailState::new("rev_1");
-        state.apply_detail(ReviewDetail {
-            review: Review {
-                id: "rev_1".to_string(),
-                current_revision: 1,
-                ..Default::default()
-            },
-            latest_audit: Some(ReviewAuditDetailResponse {
-                audit: ReviewAudit {
-                    id: "aud_1".to_string(),
-                    review_id: "rev_1".to_string(),
-                    revision: 1,
-                    status,
-                    ..Default::default()
-                },
-                runs: Vec::new(),
-                findings,
-            }),
-            ..Default::default()
-        });
-        state
-    }
-
-    #[test]
-    fn confirmed_send_counts_filters_actionable_and_cleared_audits() {
-        let findings = vec![
-            make_finding(1, ReviewFindingTriageStatus::Confirmed, None, 0),
-            make_finding(2, ReviewFindingTriageStatus::Confirmed, None, 0),
-            make_finding(3, ReviewFindingTriageStatus::Pending, None, 0),
-            make_finding(4, ReviewFindingTriageStatus::Dismissed, None, 0),
-            make_finding(5, ReviewFindingTriageStatus::Confirmed, Some(1), 0),
-            make_finding(6, ReviewFindingTriageStatus::Confirmed, None, 2),
-        ];
-
-        let active = state_with_audit(ReviewAuditStatus::AwaitingHuman, findings.clone());
-        assert_eq!(
-            confirmed_send_counts(&active),
-            ConfirmedSendCounts {
-                confirmed: 2,
-                pending: 1,
-            }
-        );
-
-        for cleared in [
-            ReviewAuditStatus::FixesApproved,
-            ReviewAuditStatus::Completed,
-        ] {
-            let state = state_with_audit(cleared, findings.clone());
-            assert_eq!(
-                confirmed_send_counts(&state),
-                ConfirmedSendCounts::default(),
-                "{cleared:?}"
-            );
-        }
-    }
 
     #[test]
     fn finding_content_hash_changes_when_audit_sent_flips() {
-        let mut finding = make_finding(1, ReviewFindingTriageStatus::Confirmed, None, 0);
-        finding.human_decision = ReviewFindingHumanDecision::Approved;
+        let finding = ReviewFinding {
+            id: 1,
+            node_key: "general".to_string(),
+            triage_status: ReviewFindingTriageStatus::Confirmed,
+            human_decision: ReviewFindingHumanDecision::Approved,
+            ..Default::default()
+        };
         assert_ne!(
             finding_content_hash(&finding, false),
             finding_content_hash(&finding, true)

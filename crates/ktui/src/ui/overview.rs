@@ -16,8 +16,7 @@ use super::theme::{
     render_vertical_scrollbar, scroll_title_suffix, truncate_chars, wrap_styled_lines,
 };
 
-/// Renders the full-width `3:Overview` view with scrollable step and revision summaries.
-pub fn render_overview(
+pub(super) fn render_overview(
     frame: &mut Frame<'_>,
     area: Rect,
     state: &AppState,
@@ -35,13 +34,13 @@ pub fn render_overview(
         );
         return;
     };
-    if detail_state.detail.is_none() {
+    let Some(detail) = detail_state.detail.as_ref() else {
         frame.render_widget(
             Paragraph::new("Loading review...").style(muted_style()),
             area,
         );
         return;
-    }
+    };
 
     let outer = Layout::default()
         .direction(Direction::Vertical)
@@ -49,40 +48,9 @@ pub fn render_overview(
         .constraints([Constraint::Min(4), Constraint::Length(1)])
         .split(area);
 
-    render_notes(frame, outer[0], state, overview_max_scroll, cache);
-
-    frame.render_widget(
-        Paragraph::new(truncate_chars(
-            " j/k/PgUp/PgDn:Scroll",
-            outer[1].width as usize,
-        ))
-        .style(Style::new().bg(BG_PANEL).fg(FG_MUTED)),
-        outer[1],
-    );
-}
-
-fn overview_content_hash(step_summary_md: &str, summary_md: &str) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    step_summary_md.hash(&mut hasher);
-    summary_md.hash(&mut hasher);
-    hasher.finish()
-}
-
-fn render_notes(
-    frame: &mut Frame<'_>,
-    area: Rect,
-    state: &AppState,
-    overview_max_scroll: &mut Option<usize>,
-    cache: &mut RenderCache,
-) {
-    let Some(detail_state) = state.detail.as_ref() else {
-        return;
-    };
-    let Some(detail) = detail_state.detail.as_ref() else {
-        return;
-    };
+    let notes_area = outer[0];
     let rev = &detail.revision;
-    let padding = if area.height < 14 {
+    let padding = if notes_area.height < 14 {
         Padding::horizontal(1)
     } else {
         Padding::new(2, 2, 1, 1)
@@ -91,13 +59,18 @@ fn render_notes(
         .borders(Borders::ALL)
         .border_style(border_style())
         .padding(padding);
-    let inner = base_block.inner(area);
+    let inner = base_block.inner(notes_area);
+
+    let mut hasher = DefaultHasher::new();
+    rev.step_summary_md.hash(&mut hasher);
+    rev.summary_md.hash(&mut hasher);
+    let content_hash = hasher.finish();
 
     let cached = cache.get_or_build_overview(
         &detail.review.id,
         rev.revision,
         inner.width,
-        overview_content_hash(&rev.step_summary_md, &rev.summary_md),
+        content_hash,
         || {
             let mut lines = Vec::new();
             if !rev.step_summary_md.trim().is_empty() {
@@ -127,9 +100,16 @@ fn render_notes(
     let scroll = detail_state.overview_scroll.min(max_scroll);
     *overview_max_scroll = Some(max_scroll);
     let title = format!(" Overview{} ", scroll_title_suffix(scroll, max_scroll));
-    let overview_block = base_block.title(title);
-
-    frame.render_widget(overview_block, area);
+    frame.render_widget(base_block.title(title), notes_area);
     render_scrolled_lines(frame, inner, cached, scroll);
-    render_vertical_scrollbar(frame, area, scroll, max_scroll);
+    render_vertical_scrollbar(frame, notes_area, scroll, max_scroll);
+
+    frame.render_widget(
+        Paragraph::new(truncate_chars(
+            " j/k/PgUp/PgDn:Scroll",
+            outer[1].width as usize,
+        ))
+        .style(Style::new().bg(BG_PANEL).fg(FG_MUTED)),
+        outer[1],
+    );
 }

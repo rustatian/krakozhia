@@ -10,13 +10,12 @@ use crate::state::{
 use krakozhia_protocol::review::ReviewSummary;
 
 use super::theme::{
-    BG_PANEL, FG_ACCENT, FG_MUTED, FG_TEXT, FG_WARNING, audit_status_badge, border_style,
-    focused_border_style, muted_style, review_status_badge, sanitize_terminal_text, selected_style,
-    truncate_chars,
+    FG_ACCENT, FG_MUTED, FG_WARNING, active_pill_style, audit_status_badge, bar_pad, border_style,
+    focused_border_style, list_scroll_offset, muted_style, panel_style, review_status_badge,
+    sanitize_terminal_text, selected_style, truncate_chars,
 };
 
-/// Renders the full-height Reviews inbox with status tabs, search prompt, and table.
-pub fn render_inbox(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
+pub(super) fn render_inbox(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     if area.width < 10 || area.height < 5 {
         return;
     }
@@ -36,7 +35,7 @@ pub fn render_inbox(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
 }
 
 fn render_top_bar(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
-    let pad = if area.width >= 90 { "  " } else { " " };
+    let pad = bar_pad(area.width);
     let mut spans = vec![Span::styled(
         format!("{pad}Krakozhia Reviews "),
         Style::new().fg(FG_ACCENT).add_modifier(Modifier::BOLD),
@@ -60,27 +59,18 @@ fn render_top_bar(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
             Style::new().fg(FG_WARNING).add_modifier(Modifier::BOLD)
         },
     ));
-    frame.render_widget(
-        Paragraph::new(Line::from(spans)).style(Style::new().bg(BG_PANEL).fg(FG_TEXT)),
-        area,
-    );
+    frame.render_widget(Paragraph::new(Line::from(spans)).style(panel_style()), area);
 }
 
 fn render_status_tabs(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
-    let pad = if area.width >= 90 { "  " } else { " " };
-    let mut spans = vec![Span::raw(pad)];
+    let mut spans = vec![Span::raw(bar_pad(area.width))];
     for filter in InboxStatusFilter::ALL {
-        let active = state.inbox.status_filter == filter;
-        let label = format!(" {} ", filter.label());
-        let style = if active {
-            Style::new()
-                .fg(BG_PANEL)
-                .bg(FG_ACCENT)
-                .add_modifier(Modifier::BOLD)
+        let style = if state.inbox.status_filter == filter {
+            active_pill_style()
         } else {
             Style::new().fg(FG_MUTED)
         };
-        spans.push(Span::styled(label, style));
+        spans.push(Span::styled(format!(" {} ", filter.label()), style));
         spans.push(Span::raw(" "));
     }
     let block = Block::default()
@@ -106,8 +96,7 @@ fn audit_cell<'a>(summary: &ReviewSummary, state: &AppState) -> Span<'a> {
         };
         return Span::styled(progress, Style::new().fg(FG_ACCENT));
     }
-    let (label, color) = audit_status_badge(audit.status);
-    Span::styled(label, Style::new().fg(color))
+    audit_status_badge(audit.status).span()
 }
 
 fn render_reviews_table(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
@@ -153,22 +142,18 @@ fn render_reviews_table(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     let title_max = title_w.max(8) as usize;
     let branch_max = branch_w.max(6) as usize;
 
-    let header_cells = if wide {
-        vec!["St", "Title", "Branch", "Audit", "Diff", "Info"]
+    let header_cells: &[&str] = if wide {
+        &["St", "Title", "Branch", "Audit", "Diff", "Info"]
     } else {
-        vec!["St", "Title", "Branch", "Audit", "Info"]
+        &["St", "Title", "Branch", "Audit", "Info"]
     };
-    let header = Row::new(header_cells)
+    let header = Row::new(header_cells.iter().copied())
         .style(Style::new().fg(FG_MUTED).add_modifier(Modifier::BOLD))
         .bottom_margin(0);
 
     let max_visible = area.height.saturating_sub(3) as usize;
     let selected = state.inbox.selected_index.min(rows.len().saturating_sub(1));
-    let scroll = if max_visible > 0 && selected >= max_visible {
-        selected + 1 - max_visible
-    } else {
-        0
-    };
+    let scroll = list_scroll_offset(selected, max_visible);
 
     let table_rows: Vec<Row<'_>> = rows
         .iter()
@@ -176,7 +161,6 @@ fn render_reviews_table(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         .skip(scroll)
         .take(max_visible.max(1))
         .map(|(idx, summary)| {
-            let (st_label, st_color) = review_status_badge(summary.review.status);
             let title_prefix = if can_approve_summary(summary) {
                 "✓ "
             } else {
@@ -207,60 +191,49 @@ fn render_reviews_table(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
                     muted_style(),
                 ));
             }
-            let info_line = Line::from(info_parts);
+
+            let mut cells = Vec::with_capacity(if wide { 6 } else { 5 });
+            cells.push(Line::from(
+                review_status_badge(summary.review.status).span(),
+            ));
+            cells.push(Line::from(Span::raw(title)));
+            cells.push(Line::from(Span::styled(branch, muted_style())));
+            cells.push(Line::from(audit_cell(summary, state)));
+            if wide {
+                cells.push(Line::from(Span::styled(
+                    format!("+{}/-{}", summary.added_lines, summary.deleted_lines),
+                    muted_style(),
+                )));
+            }
+            cells.push(Line::from(info_parts));
 
             let style = if idx == selected {
                 selected_style()
             } else {
                 Style::default()
             };
-
-            if wide {
-                Row::new(vec![
-                    Line::from(Span::styled(st_label, Style::new().fg(st_color))),
-                    Line::from(Span::raw(title)),
-                    Line::from(Span::styled(branch, muted_style())),
-                    Line::from(audit_cell(summary, state)),
-                    Line::from(Span::styled(
-                        format!("+{}/-{}", summary.added_lines, summary.deleted_lines),
-                        muted_style(),
-                    )),
-                    info_line,
-                ])
-                .style(style)
-            } else {
-                Row::new(vec![
-                    Line::from(Span::styled(st_label, Style::new().fg(st_color))),
-                    Line::from(Span::raw(title)),
-                    Line::from(Span::styled(branch, muted_style())),
-                    Line::from(audit_cell(summary, state)),
-                    info_line,
-                ])
-                .style(style)
-            }
+            Row::new(cells).style(style)
         })
         .collect();
 
-    let widths: Vec<Constraint> = if wide {
-        vec![
-            Constraint::Length(5),
-            Constraint::Length(title_w),
-            Constraint::Length(branch_w),
-            Constraint::Length(9),
-            Constraint::Length(12),
-            Constraint::Length(8),
-        ]
-    } else {
-        vec![
-            Constraint::Length(5),
-            Constraint::Length(title_w),
-            Constraint::Length(branch_w),
-            Constraint::Length(8),
-            Constraint::Length(11),
-        ]
-    };
+    let wide_widths = [
+        Constraint::Length(5),
+        Constraint::Length(title_w),
+        Constraint::Length(branch_w),
+        Constraint::Length(9),
+        Constraint::Length(12),
+        Constraint::Length(8),
+    ];
+    let narrow_widths = [
+        Constraint::Length(5),
+        Constraint::Length(title_w),
+        Constraint::Length(branch_w),
+        Constraint::Length(8),
+        Constraint::Length(11),
+    ];
+    let widths: &[Constraint] = if wide { &wide_widths } else { &narrow_widths };
 
-    let table = Table::new(table_rows, widths)
+    let table = Table::new(table_rows, widths.iter().copied())
         .column_spacing(1)
         .header(header)
         .block(block);

@@ -40,8 +40,8 @@ fn init_tracing() {
 }
 
 fn main() -> Result<()> {
-    // SAFETY: Invoked once during single-threaded startup before creating the
-    // Tokio runtime, spawning threads, or spawning any child processes.
+    // SAFETY: Run once during single-threaded startup before creating the
+    // Tokio runtime, spawning threads, or spawning child processes.
     let resume_token = unsafe { RexResumeToken::take_from_env() };
     let cli = Cli::parse();
     init_tracing();

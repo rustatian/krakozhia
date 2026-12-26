@@ -7,13 +7,11 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use crate::state::{AppState, ModalState};
 
 use super::theme::{
-    BG_PANEL, FG_ACCENT, FG_ERROR, FG_SUCCESS, FG_TEXT, FG_WARNING, centered_rect,
-    focused_border_style, muted_style, render_scrolled_lines, sanitize_terminal_text,
-    truncate_chars, wrap_styled_lines,
+    FG_ACCENT, FG_ERROR, FG_SUCCESS, FG_WARNING, focused_border_style, muted_style, panel_style,
+    render_scrolled_lines, sanitize_terminal_text, truncate_chars, wrap_styled_lines,
 };
 
-/// Renders the active modal dialog over the current screen.
-pub fn render_modal(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
+pub(super) fn render_modal(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     let Some(modal) = state.modal.as_ref() else {
         return;
     };
@@ -36,6 +34,39 @@ pub fn render_modal(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     }
 }
 
+fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
+    let clamped_x = percent_x.clamp(20, 100);
+    let clamped_y = percent_y.clamp(20, 100);
+    let vertical = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Percentage((100 - clamped_y) / 2),
+            Constraint::Percentage(clamped_y),
+            Constraint::Percentage(100 - clamped_y - (100 - clamped_y) / 2),
+        ])
+        .split(area);
+    Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Percentage((100 - clamped_x) / 2),
+            Constraint::Percentage(clamped_x),
+            Constraint::Percentage(100 - clamped_x - (100 - clamped_x) / 2),
+        ])
+        .split(vertical[1])[1]
+}
+
+fn render_popup_block(frame: &mut Frame<'_>, popup: Rect, title: &str) -> Rect {
+    frame.render_widget(Clear, popup);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(focused_border_style())
+        .style(panel_style())
+        .title(format!(" {title} "));
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+    inner
+}
+
 fn modal_frame(
     frame: &mut Frame<'_>,
     area: Rect,
@@ -44,61 +75,41 @@ fn modal_frame(
     title: &str,
 ) -> Rect {
     let popup = centered_rect(percent_x, percent_y, area);
-    frame.render_widget(Clear, popup);
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(focused_border_style())
-        .style(Style::new().bg(BG_PANEL).fg(FG_TEXT))
-        .title(format!(" {title} "));
-    let inner = block.inner(popup);
-    frame.render_widget(block, popup);
-    inner
+    render_popup_block(frame, popup, title)
 }
 
 fn render_help(frame: &mut Frame<'_>, area: Rect) {
     let inner = modal_frame(frame, area, 96, 92, "Keybindings");
-    let left = vec![
+    let heading = |title| {
         Line::from(Span::styled(
-            "Global / Detail",
+            title,
             Style::new().fg(FG_ACCENT).add_modifier(Modifier::BOLD),
-        )),
+        ))
+    };
+    let left = vec![
+        heading("Global / Detail"),
         Line::from("  1-3: Tab   Esc: Inbox   q: Quit"),
         Line::from("  r: Refresh   ?: Help"),
         Line::default(),
-        Line::from(Span::styled(
-            "Inbox",
-            Style::new().fg(FG_ACCENT).add_modifier(Modifier::BOLD),
-        )),
+        heading("Inbox"),
         Line::from("  Tab/h/l: Status   /: Filter"),
         Line::from("  j/k: Move   Enter: Open"),
         Line::from("  a: Approve   A: Archive"),
         Line::from("  x: Cancel   D: Del"),
     ];
     let right = vec![
-        Line::from(Span::styled(
-            "1:Graph",
-            Style::new().fg(FG_ACCENT).add_modifier(Modifier::BOLD),
-        )),
+        heading("1:Graph"),
         Line::from("  hjkl/Arrows: Select node"),
         Line::from("  Enter: Filter Findings"),
         Line::default(),
-        Line::from(Span::styled(
-            "2:Findings",
-            Style::new().fg(FG_ACCENT).add_modifier(Modifier::BOLD),
-        )),
+        heading("2:Findings"),
         Line::from("  Tab: Pane  S: Send Confirmed"),
         Line::from("  h: Hidden  c: Clear"),
         Line::default(),
-        Line::from(Span::styled(
-            "3:Overview",
-            Style::new().fg(FG_ACCENT).add_modifier(Modifier::BOLD),
-        )),
+        heading("3:Overview"),
         Line::from("  j/k/PgUp/PgDn: Scroll"),
         Line::default(),
-        Line::from(Span::styled(
-            "Modals",
-            Style::new().fg(FG_ACCENT).add_modifier(Modifier::BOLD),
-        )),
+        heading("Modals"),
         Line::from("  Esc: Close"),
     ];
     let cols = Layout::default()
@@ -191,14 +202,10 @@ fn render_confirm_send_confirmed(
     let y = area
         .y
         .saturating_add(area.height.saturating_sub(popup_h) / 2);
-    let popup = Rect::new(x, y, popup_w, popup_h);
-    frame.render_widget(Clear, popup);
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(focused_border_style())
-        .style(Style::new().bg(BG_PANEL).fg(FG_TEXT))
-        .title(" Send Confirmed Findings ");
-    let inner = block.inner(popup);
-    frame.render_widget(block, popup);
+    let inner = render_popup_block(
+        frame,
+        Rect::new(x, y, popup_w, popup_h),
+        "Send Confirmed Findings",
+    );
     render_scrolled_lines(frame, inner, &lines, 0);
 }

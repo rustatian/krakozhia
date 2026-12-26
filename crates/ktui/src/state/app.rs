@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use crate::rex::{RexBlockedKind, RexStatusReport, RexStatusState};
+use crate::rex::{RexStatusReport, RexStatusState};
 use krakozhia_protocol::audit::{
     ReviewAuditDetailResponse, ReviewAuditRunStatus, ReviewAuditStatus,
 };
@@ -8,16 +8,15 @@ use krakozhia_protocol::review::{ReviewDetail, ReviewStatus, ReviewSummary};
 
 use super::detail::DetailState;
 use super::guards::{
-    approve_disabled_reason, can_approve_summary, is_blocking_audit_status, is_review_closed,
+    can_approve_detail, can_approve_summary, is_blocking_audit_status, is_review_closed,
 };
 use super::inbox::{InboxState, RunningPollUpdate};
 
-pub const ACTIVE_TICK_INTERVAL: Duration = Duration::from_millis(85);
-pub const IDLE_TICK_INTERVAL: Duration = Duration::from_millis(1000);
+const ACTIVE_TICK_INTERVAL: Duration = Duration::from_millis(85);
+const IDLE_TICK_INTERVAL: Duration = Duration::from_millis(1000);
 pub const SPINNER_FRAMES: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 const REX_APP_NAME: &str = "ktui";
 
-/// Top-level route displayed by the TUI.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum Route {
     #[default]
@@ -27,15 +26,6 @@ pub enum Route {
     },
 }
 
-/// Active keyboard focus pane.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum FocusPane {
-    #[default]
-    Main,
-    Modal,
-}
-
-/// Visual severity level for transient toast messages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToastLevel {
     Info,
@@ -44,14 +34,13 @@ pub enum ToastLevel {
     Error,
 }
 
-/// Transient toast notification rendered in the TUI footer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToastState {
     pub level: ToastLevel,
     pub message: String,
 }
 
-/// Snapshotted payload displayed and validated by `ConfirmSendConfirmed`.
+/// Snapshot payload that `ConfirmSendConfirmed` displays and validates.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfirmSendConfirmedModal {
     pub review_id: String,
@@ -60,7 +49,6 @@ pub struct ConfirmSendConfirmedModal {
     pub pending_count: usize,
 }
 
-/// Active overlay dialog state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModalState {
     Help,
@@ -76,22 +64,10 @@ pub struct AnimClock {
 }
 
 impl AnimClock {
-    /// Creates a clock starting at frame zero.
-    pub const fn new() -> Self {
-        Self { frame: 0 }
-    }
-
-    /// Returns the current frame index within the spinner cycle.
-    pub const fn frame(&self) -> usize {
-        self.frame
-    }
-
-    /// Advances the clock by one frame.
     pub fn tick(&mut self) {
         self.frame = (self.frame + 1) % SPINNER_FRAMES.len();
     }
 
-    /// Returns `85ms` during active audits and `1000ms` otherwise.
     pub const fn tick_interval(has_active_audit: bool) -> Duration {
         if has_active_audit {
             ACTIVE_TICK_INTERVAL
@@ -100,17 +76,15 @@ impl AnimClock {
         }
     }
 
-    /// Returns the current Braille spinner character.
     pub const fn spinner_char(&self) -> char {
         SPINNER_FRAMES[self.frame % SPINNER_FRAMES.len()]
     }
 }
 
-/// Pure synchronous root state machine for `ktui`.
+/// Root TUI state machine.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AppState {
     pub route: Route,
-    pub focus: FocusPane,
     pub inbox: InboxState,
     pub detail: Option<DetailState>,
     pub modal: Option<ModalState>,
@@ -132,6 +106,22 @@ fn rex_report(
         title,
         msg,
     }
+}
+
+fn detail_has_blocking_audit(detail: &ReviewDetail) -> bool {
+    !is_review_closed(detail.review.status)
+        && detail
+            .latest_audit
+            .as_ref()
+            .is_some_and(|audit| is_blocking_audit_status(audit.audit.status))
+}
+
+fn summary_has_blocking_audit(summary: &ReviewSummary) -> bool {
+    !is_review_closed(summary.review.status)
+        && summary
+            .audit_summary
+            .as_ref()
+            .is_some_and(|audit| is_blocking_audit_status(audit.status))
 }
 
 fn audit_detail_progress(audit: &ReviewAuditDetailResponse) -> Option<u8> {
@@ -165,13 +155,127 @@ fn summary_progress(done: i32, failed: i32, total: i32) -> Option<u8> {
     Some(((finished.saturating_mul(100)) / total).clamp(0, 100) as u8)
 }
 
+fn derive_detail_rex_status(detail: &ReviewDetail) -> RexStatusReport {
+    let title = (!detail.review.title.is_empty()).then(|| detail.review.title.clone());
+    match detail.review.status {
+        ReviewStatus::Approved => return rex_report(RexStatusState::Done, title, None),
+        ReviewStatus::Archived => return rex_report(RexStatusState::Idle, title, None),
+        ReviewStatus::Open | ReviewStatus::ChangesRequested => {}
+    }
+
+    if let Some(audit) = detail.latest_audit.as_ref() {
+        if is_blocking_audit_status(audit.audit.status) {
+            return rex_report(
+                RexStatusState::Working {
+                    progress: audit_detail_progress(audit),
+                },
+                title,
+                Some("Audit running".to_string()),
+            );
+        }
+        let failed_runs = audit
+            .runs
+            .iter()
+            .filter(|run| run.status == ReviewAuditRunStatus::Failed)
+            .count();
+        if audit.audit.status == ReviewAuditStatus::Failed || failed_runs > 0 {
+            let msg = if failed_runs > 0 {
+                format!("{failed_runs} audit run(s) failed")
+            } else {
+                "Audit failed".to_string()
+            };
+            return rex_report(RexStatusState::Error, title, Some(msg));
+        }
+        if audit.audit.status == ReviewAuditStatus::AwaitingHuman {
+            return rex_report(
+                RexStatusState::Blocked,
+                title,
+                Some("Audit awaiting human review".to_string()),
+            );
+        }
+    }
+
+    if can_approve_detail(detail) {
+        return rex_report(
+            RexStatusState::Blocked,
+            title,
+            Some("Ready for approval".to_string()),
+        );
+    }
+    if detail
+        .latest_audit
+        .as_ref()
+        .is_some_and(|audit| audit.audit.status == ReviewAuditStatus::Completed)
+    {
+        return rex_report(RexStatusState::Done, title, None);
+    }
+    rex_report(RexStatusState::Idle, title, None)
+}
+
+fn derive_inbox_rex_status(reviews: &[ReviewSummary]) -> RexStatusReport {
+    if let Some((active, audit)) = reviews.iter().find_map(|summary| {
+        summary_has_blocking_audit(summary)
+            .then(|| summary.audit_summary.as_ref().map(|audit| (summary, audit)))
+            .flatten()
+    }) {
+        return rex_report(
+            RexStatusState::Working {
+                progress: summary_progress(
+                    audit.done_reviewers,
+                    audit.failed_reviewers,
+                    audit.total_reviewers,
+                ),
+            },
+            Some(active.review.title.clone()),
+            Some("Audit running".to_string()),
+        );
+    }
+    if let Some(failed) = reviews.iter().find(|summary| {
+        !is_review_closed(summary.review.status)
+            && summary.audit_summary.as_ref().is_some_and(|audit| {
+                audit.status == ReviewAuditStatus::Failed || audit.failed_reviewers > 0
+            })
+    }) {
+        return rex_report(
+            RexStatusState::Error,
+            Some(failed.review.title.clone()),
+            Some("Audit run failed".to_string()),
+        );
+    }
+    if let Some(blocked) = reviews.iter().find(|summary| {
+        !is_review_closed(summary.review.status)
+            && (summary
+                .audit_summary
+                .as_ref()
+                .is_some_and(|audit| audit.status == ReviewAuditStatus::AwaitingHuman)
+                || can_approve_summary(summary))
+    }) {
+        return rex_report(
+            RexStatusState::Blocked,
+            Some(blocked.review.title.clone()),
+            Some("Review needs action".to_string()),
+        );
+    }
+    if !reviews.is_empty()
+        && reviews.iter().all(|summary| {
+            summary.review.status == ReviewStatus::Approved
+                || (summary.review.status != ReviewStatus::Archived
+                    && summary
+                        .audit_summary
+                        .as_ref()
+                        .is_some_and(|audit| audit.status == ReviewAuditStatus::Completed))
+        })
+    {
+        return rex_report(RexStatusState::Done, None, None);
+    }
+    rex_report(RexStatusState::Idle, None, None)
+}
+
 impl AppState {
-    /// Creates a fresh idle `AppState` on `Route::Inbox`.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Replaces running inbox reviews from a `RunningOnly` Temporal Visibility poll.
     pub fn apply_running_inbox_reviews(
         &mut self,
         reviews: Vec<ReviewSummary>,
@@ -181,14 +285,13 @@ impl AppState {
         self.inbox.apply_running_reviews(reviews)
     }
 
-    /// Replaces completed inbox reviews from a `CompletedOnly` Temporal Visibility fetch.
     pub fn apply_completed_inbox_reviews(&mut self, reviews: Vec<ReviewSummary>) {
         self.connected = true;
         self.last_error = None;
         self.inbox.apply_completed_reviews(reviews);
     }
 
-    /// Stores a transient toast and advances `toast_seq` so runtime expiry re-arms.
+    /// Stores a toast and increments `toast_seq` so runtime expiry resets.
     pub fn set_toast(&mut self, level: ToastLevel, message: impl Into<String>) {
         self.toast_seq = self.toast_seq.wrapping_add(1);
         self.toast = Some(ToastState {
@@ -197,7 +300,7 @@ impl AppState {
         });
     }
 
-    /// Removes `deleted_id` from inbox state and clears active detail state when it matches.
+    /// Removes `deleted_id` from inbox state and clears active detail state if it matches.
     pub fn clear_deleted_review(&mut self, deleted_id: &str) -> bool {
         if !deleted_id.is_empty() {
             self.inbox.remove_review(deleted_id);
@@ -212,7 +315,6 @@ impl AppState {
         }
         self.detail = None;
         self.route = Route::Inbox;
-        self.focus = FocusPane::Main;
         if matches!(
             self.modal,
             Some(ModalState::ConfirmDelete { .. } | ModalState::ConfirmSendConfirmed(_))
@@ -222,7 +324,6 @@ impl AppState {
         true
     }
 
-    /// Stores a loaded `ReviewDetail` into the active detail state.
     pub fn apply_review_detail(&mut self, detail: ReviewDetail) {
         let target_id = detail.review.id.clone();
         let slot = match &mut self.detail {
@@ -232,7 +333,6 @@ impl AppState {
         slot.apply_detail(detail);
     }
 
-    /// Returns true when the currently viewed review has a blocking audit.
     pub fn has_active_audit_for_current_review(&self) -> bool {
         if !matches!(self.route, Route::Detail { .. }) {
             return false;
@@ -241,176 +341,41 @@ impl AppState {
             return false;
         };
         if let Some(detail) = detail_state.detail.as_ref() {
-            return !is_review_closed(detail.review.status)
-                && detail
-                    .latest_audit
-                    .as_ref()
-                    .is_some_and(|audit| is_blocking_audit_status(audit.audit.status));
+            return detail_has_blocking_audit(detail);
         }
         self.inbox
             .reviews
             .iter()
             .find(|summary| summary.review.id == detail_state.review_id)
-            .filter(|summary| !is_review_closed(summary.review.status))
-            .and_then(|summary| summary.audit_summary.as_ref())
-            .is_some_and(|audit| is_blocking_audit_status(audit.status))
+            .is_some_and(summary_has_blocking_audit)
     }
 
-    /// Returns true when either the viewed review or an inbox review has a blocking audit.
     pub fn has_active_audit(&self) -> bool {
         let loaded_detail = self.detail.as_ref().and_then(|d| d.detail.as_ref());
-        let detail_review_id = loaded_detail.map(|d| d.review.id.as_str());
-        if loaded_detail
-            .filter(|d| !is_review_closed(d.review.status))
-            .and_then(|d| d.latest_audit.as_ref())
-            .is_some_and(|audit| is_blocking_audit_status(audit.audit.status))
-        {
+        if loaded_detail.is_some_and(detail_has_blocking_audit) {
             return true;
         }
+        let detail_review_id = loaded_detail.map(|d| d.review.id.as_str());
         self.inbox.reviews.iter().any(|summary| {
-            if detail_review_id == Some(summary.review.id.as_str())
-                || is_review_closed(summary.review.status)
-            {
-                return false;
-            }
-            summary
-                .audit_summary
-                .as_ref()
-                .is_some_and(|audit| is_blocking_audit_status(audit.status))
+            detail_review_id != Some(summary.review.id.as_str())
+                && summary_has_blocking_audit(summary)
         })
     }
 
-    /// Derives the `OSC 7501` Rex status report for the current application state.
+    /// Derives the `OSC 7501` Rex status report for the current state.
     pub fn derive_rex_status(&self) -> RexStatusReport {
         if let Some(detail) = self.detail.as_ref().and_then(|d| d.detail.as_ref()) {
-            let title = (!detail.review.title.is_empty()).then(|| detail.review.title.clone());
-            if detail.review.status == ReviewStatus::Approved {
-                return rex_report(RexStatusState::Done, title, None);
-            }
-            if detail.review.status == ReviewStatus::Archived {
-                return rex_report(RexStatusState::Idle, title, None);
-            }
-            if let Some(audit) = detail.latest_audit.as_ref()
-                && is_blocking_audit_status(audit.audit.status)
-            {
-                let progress = audit_detail_progress(audit);
-                return rex_report(
-                    RexStatusState::Working { progress },
-                    title,
-                    Some("Audit running".to_string()),
-                );
-            }
-            if let Some(audit) = detail.latest_audit.as_ref() {
-                let failed_runs = audit
-                    .runs
-                    .iter()
-                    .filter(|run| run.status == ReviewAuditRunStatus::Failed)
-                    .count();
-                if audit.audit.status == ReviewAuditStatus::Failed || failed_runs > 0 {
-                    let msg = if failed_runs > 0 {
-                        format!("{failed_runs} audit run(s) failed")
-                    } else {
-                        "Audit failed".to_string()
-                    };
-                    return rex_report(RexStatusState::Error, title, Some(msg));
-                }
-                if audit.audit.status == ReviewAuditStatus::AwaitingHuman {
-                    return rex_report(
-                        RexStatusState::Blocked {
-                            kind: RexBlockedKind::Permission,
-                        },
-                        title,
-                        Some("Audit awaiting human review".to_string()),
-                    );
-                }
-            }
-            if approve_disabled_reason(detail).is_none() {
-                return rex_report(
-                    RexStatusState::Blocked {
-                        kind: RexBlockedKind::Permission,
-                    },
-                    title,
-                    Some("Ready for approval".to_string()),
-                );
-            }
-            if detail
-                .latest_audit
-                .as_ref()
-                .is_some_and(|audit| audit.audit.status == ReviewAuditStatus::Completed)
-            {
-                return rex_report(RexStatusState::Done, title, None);
-            }
-            return rex_report(RexStatusState::Idle, title, None);
+            derive_detail_rex_status(detail)
+        } else {
+            derive_inbox_rex_status(&self.inbox.reviews)
         }
-
-        if let Some(active) = self.inbox.reviews.iter().find(|summary| {
-            !is_review_closed(summary.review.status)
-                && summary
-                    .audit_summary
-                    .as_ref()
-                    .is_some_and(|audit| is_blocking_audit_status(audit.status))
-        }) && let Some(audit) = active.audit_summary.as_ref()
-        {
-            return rex_report(
-                RexStatusState::Working {
-                    progress: summary_progress(
-                        audit.done_reviewers,
-                        audit.failed_reviewers,
-                        audit.total_reviewers,
-                    ),
-                },
-                Some(active.review.title.clone()),
-                Some("Audit running".to_string()),
-            );
-        }
-        if let Some(failed) = self.inbox.reviews.iter().find(|summary| {
-            !is_review_closed(summary.review.status)
-                && summary.audit_summary.as_ref().is_some_and(|audit| {
-                    audit.status == ReviewAuditStatus::Failed || audit.failed_reviewers > 0
-                })
-        }) {
-            return rex_report(
-                RexStatusState::Error,
-                Some(failed.review.title.clone()),
-                Some("Audit run failed".to_string()),
-            );
-        }
-        if let Some(blocked) = self.inbox.reviews.iter().find(|summary| {
-            !is_review_closed(summary.review.status)
-                && (summary
-                    .audit_summary
-                    .as_ref()
-                    .is_some_and(|audit| audit.status == ReviewAuditStatus::AwaitingHuman)
-                    || can_approve_summary(summary))
-        }) {
-            return rex_report(
-                RexStatusState::Blocked {
-                    kind: RexBlockedKind::Permission,
-                },
-                Some(blocked.review.title.clone()),
-                Some("Review needs action".to_string()),
-            );
-        }
-        if !self.inbox.reviews.is_empty()
-            && self.inbox.reviews.iter().all(|summary| {
-                summary.review.status == ReviewStatus::Approved
-                    || (summary.review.status != ReviewStatus::Archived
-                        && summary
-                            .audit_summary
-                            .as_ref()
-                            .is_some_and(|audit| audit.status == ReviewAuditStatus::Completed))
-            })
-        {
-            return rex_report(RexStatusState::Done, None, None);
-        }
-        rex_report(RexStatusState::Idle, None, None)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rex::{RexBlockedKind, RexStatusState};
+    use crate::rex::RexStatusState;
     use krakozhia_protocol::audit::{ReviewAudit, ReviewAuditRun, ReviewAuditSummary};
     use krakozhia_protocol::review::Review;
 
@@ -472,7 +437,7 @@ mod tests {
         assert_eq!(AnimClock::tick_interval(true), Duration::from_millis(85));
         assert_eq!(AnimClock::tick_interval(false), Duration::from_millis(1000));
 
-        let mut clock = AnimClock::new();
+        let mut clock = AnimClock::default();
         assert_eq!(clock.spinner_char(), '⠋');
 
         for expected in SPINNER_FRAMES.iter().skip(1) {
@@ -481,7 +446,7 @@ mod tests {
         }
         clock.tick();
         assert_eq!(clock.spinner_char(), '⠋');
-        assert_eq!(clock.frame(), 0);
+        assert_eq!(clock.frame, 0);
     }
 
     #[test]
@@ -518,12 +483,7 @@ mod tests {
             Some(ReviewAuditStatus::AwaitingHuman),
             vec![make_run(ReviewAuditRunStatus::Completed)],
         ));
-        assert_eq!(
-            app.derive_rex_status().state,
-            RexStatusState::Blocked {
-                kind: RexBlockedKind::Permission,
-            }
-        );
+        assert_eq!(app.derive_rex_status().state, RexStatusState::Blocked);
 
         app.apply_review_detail(detail_with_audit(
             ReviewStatus::Approved,

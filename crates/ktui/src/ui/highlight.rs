@@ -19,14 +19,13 @@ const MAX_HIGHLIGHT_LINE_BYTES: usize = 4096;
 const MAX_HIGHLIGHT_BLOCK_BYTES: usize = 64 * 1024;
 const MAX_HIGHLIGHT_LINES: usize = 500;
 
-/// Input parameters for rendering a syntax-highlighted framed code card.
-pub struct CodeCardSpec<'a> {
-    pub header: &'a str,
-    pub code: &'a str,
-    pub lang_hint: Option<&'a str>,
-    pub file_path: Option<&'a str>,
-    pub start_line: Option<usize>,
-    pub width: u16,
+pub(super) struct CodeCardSpec<'a> {
+    pub(super) header: &'a str,
+    pub(super) code: &'a str,
+    pub(super) lang_hint: Option<&'a str>,
+    pub(super) file_path: Option<&'a str>,
+    pub(super) start_line: Option<usize>,
+    pub(super) width: u16,
 }
 
 struct HighlightEngine {
@@ -37,12 +36,6 @@ struct HighlightEngine {
 struct StyledFragment {
     text: String,
     style: Style,
-}
-
-struct CardFrame {
-    card_w: usize,
-    gutter_w: usize,
-    code_col_w: usize,
 }
 
 /// Pre-warms the syntax-highlighting engine off the UI render loop.
@@ -336,8 +329,7 @@ fn plain_code_lines(dedented: &str) -> Vec<Line<'static>> {
         .collect()
 }
 
-/// Renders code inside a framed card with syntax highlighting and optional line numbers.
-pub fn render_code_card(spec: &CodeCardSpec<'_>) -> Vec<Line<'static>> {
+pub(super) fn render_code_card(spec: &CodeCardSpec<'_>) -> Vec<Line<'static>> {
     let sanitized_full = sanitize_lines(spec.code);
     render_code_card_sanitized(&CodeCardSpec {
         code: &sanitized_full,
@@ -372,15 +364,10 @@ pub(super) fn render_code_card_sanitized(spec: &CodeCardSpec<'_>) -> Vec<Line<'s
     }
 
     let source_lines = highlight_code_lines(&dedented, spec.lang_hint, spec.file_path);
-    let line_count = source_lines.len();
-    let frame = CardFrame {
-        card_w,
-        gutter_w,
-        code_col_w: card_w - chrome_w,
-    };
+    let code_col_w = card_w - chrome_w;
 
-    let mut out = Vec::with_capacity(line_count + 2);
-    out.push(build_top_border(spec.header, frame.card_w));
+    let mut out = Vec::with_capacity(source_lines.len() + 2);
+    out.push(build_top_border(spec.header, card_w));
 
     let card_border = border_style().bg(BG_PANEL);
     let pad_bg = Style::new().bg(BG_PANEL);
@@ -388,26 +375,26 @@ pub(super) fn render_code_card_sanitized(spec: &CodeCardSpec<'_>) -> Vec<Line<'s
     let inner_sep_style = Style::new().fg(FG_BORDER).bg(BG_PANEL);
 
     for (idx, fragments) in source_lines.iter().enumerate() {
-        let wrapped = wrap_styled_line(fragments, frame.code_col_w);
+        let wrapped = wrap_styled_line(fragments, code_col_w);
         for (wrap_idx, content_spans) in wrapped.into_iter().enumerate() {
             let mut spans = Vec::with_capacity(content_spans.len() + 5);
             spans.push(Span::styled("│ ", card_border));
-            if frame.gutter_w > 0 {
+            if gutter_w > 0 {
                 let gutter_text = if wrap_idx == 0
                     && let Some(start) = spec.start_line
                 {
                     let line_no = start.saturating_add(idx);
-                    format!("{line_no:>width$}", width = frame.gutter_w)
+                    format!("{line_no:>width$}", width = gutter_w)
                 } else {
-                    " ".repeat(frame.gutter_w)
+                    " ".repeat(gutter_w)
                 };
                 spans.push(Span::styled(gutter_text, gutter_style));
                 spans.push(Span::styled(" │ ", inner_sep_style));
             }
             let used_w: usize = content_spans.iter().map(Span::width).sum();
             spans.extend(content_spans);
-            if used_w < frame.code_col_w {
-                spans.push(Span::styled(" ".repeat(frame.code_col_w - used_w), pad_bg));
+            if used_w < code_col_w {
+                spans.push(Span::styled(" ".repeat(code_col_w - used_w), pad_bg));
             }
             spans.push(Span::styled(" │", card_border));
             out.push(Line::from(spans));
@@ -415,7 +402,7 @@ pub(super) fn render_code_card_sanitized(spec: &CodeCardSpec<'_>) -> Vec<Line<'s
     }
 
     out.push(Line::from(Span::styled(
-        format!("╰{}╯", "─".repeat(frame.card_w.saturating_sub(2))),
+        format!("╰{}╯", "─".repeat(card_w.saturating_sub(2))),
         card_border,
     )));
     out

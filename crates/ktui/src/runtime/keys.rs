@@ -1,19 +1,16 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use krakozhia_protocol::review::ReviewStatus;
 use ktui::state::{
-    AppState, ConfirmSendConfirmedModal, DetailState, DetailTab, FindingsPane, FocusPane,
-    InboxStatusFilter, ModalState, Route, SendConfirmedBlock, ToastLevel,
-    approve_summary_disabled_reason, build_review_graph_layout, is_blocking_audit_status,
-    is_review_closed, send_confirmed_block_reason, sorted_confirmed_finding_ids,
+    AppState, ConfirmSendConfirmedModal, DetailState, DetailTab, FindingsPane, InboxStatusFilter,
+    ModalState, Route, SendConfirmedBlock, ToastLevel, approve_summary_disabled_reason,
+    build_review_graph_layout, is_blocking_audit_status, is_review_closed,
+    send_confirmed_block_reason, sorted_confirmed_finding_ids,
 };
-use ktui::ui::findings::confirmed_send_counts;
-use ktui::ui::graph::flattened_nodes;
 
 use super::RuntimeEffect;
 
 const PAGE_STEP: usize = 8;
 
-/// Computes the next list index for movement keys, or `None` for non-movement keys.
 fn step_list_index(current: usize, len: usize, key: KeyEvent) -> Option<usize> {
     if len == 0 {
         return None;
@@ -31,7 +28,6 @@ fn step_list_index(current: usize, len: usize, key: KeyEvent) -> Option<usize> {
     Some(next)
 }
 
-/// Computes the next scroll offset for scroll keys, or `None` for non-scroll keys.
 fn step_scroll_offset(current: usize, key: KeyEvent) -> Option<usize> {
     let next = match key.code {
         KeyCode::Down | KeyCode::Char('j') => current.saturating_add(1),
@@ -67,7 +63,6 @@ pub(super) fn handle_key_event(state: &mut AppState, key: KeyEvent) -> Vec<Runti
     }
     if key.code == KeyCode::Char('?') {
         state.modal = Some(ModalState::Help);
-        state.focus = FocusPane::Modal;
         return effects;
     }
 
@@ -82,33 +77,27 @@ fn handle_modal_key(state: &mut AppState, key: KeyEvent, effects: &mut Vec<Runti
     let Some(modal) = state.modal.take() else {
         return;
     };
-    let close_focus = |s: &mut AppState| {
-        s.focus = FocusPane::Main;
-    };
 
     match modal {
         ModalState::Help => match key.code {
-            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('?') => close_focus(state),
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('?') => {}
             _ => state.modal = Some(ModalState::Help),
         },
         ModalState::ConfirmDelete { review_id, title } => match key.code {
             KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
-                close_focus(state);
                 effects.push(RuntimeEffect::DeleteReview { review_id });
             }
-            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => close_focus(state),
+            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {}
             _ => state.modal = Some(ModalState::ConfirmDelete { review_id, title }),
         },
         ModalState::Search { mut query } => match key.code {
             KeyCode::Esc => {
                 state.inbox.search_query.clear();
                 state.inbox.clamp_selection();
-                close_focus(state);
             }
             KeyCode::Enter => {
                 state.inbox.search_query = query;
                 state.inbox.clamp_selection();
-                close_focus(state);
             }
             KeyCode::Backspace => {
                 query.pop();
@@ -126,17 +115,14 @@ fn handle_modal_key(state: &mut AppState, key: KeyEvent, effects: &mut Vec<Runti
         },
         ModalState::ConfirmSendConfirmed(payload) => match key.code {
             KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
-                close_focus(state);
                 effects.push(RuntimeEffect::SendConfirmed {
                     review_id: payload.review_id,
                     audit_id: payload.audit_id,
                     finding_ids: payload.finding_ids,
                 });
             }
-            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => close_focus(state),
-            _ => {
-                state.modal = Some(ModalState::ConfirmSendConfirmed(payload));
-            }
+            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {}
+            _ => state.modal = Some(ModalState::ConfirmSendConfirmed(payload)),
         },
     }
 }
@@ -153,142 +139,109 @@ fn switch_inbox_tab(
     }
 }
 
-fn open_selected_inbox_review(state: &mut AppState, effects: &mut Vec<RuntimeEffect>) {
-    if let Some(summary) = state.inbox.selected_review() {
-        let review_id = summary.review.id.clone();
-        state.route = Route::Detail {
-            review_id: review_id.clone(),
-        };
-        state.detail = Some(DetailState::new(review_id.clone()));
-        effects.push(RuntimeEffect::OpenDetail { review_id });
-    }
-}
-
-fn activate_selected_graph_node(state: &mut AppState) {
-    let Some(detail_state) = state.detail.as_mut() else {
-        return;
-    };
-    let Some(audit) = detail_state
-        .detail
-        .as_ref()
-        .and_then(|d| d.latest_audit.as_ref())
-    else {
-        return;
-    };
-    let layout = build_review_graph_layout(audit);
-    let nodes = flattened_nodes(&layout);
-    if nodes.is_empty() {
-        return;
-    }
-    let idx = detail_state.selected_graph_node_index.min(nodes.len() - 1);
-    let current = nodes[idx];
-    if current.can_filter_findings {
-        let node_key = current.node_key.clone();
-        detail_state.findings_node_filter = Some(node_key);
-        detail_state.selected_finding_index = 0;
-        detail_state.detail_scroll = 0;
-        detail_state.findings_pane = FindingsPane::List;
-        detail_state.select_tab(DetailTab::Findings);
-    } else {
-        state.set_toast(
-            ToastLevel::Info,
-            "Only completed reviewer or specialist nodes filter Findings.",
-        );
-    }
-}
-
 fn handle_inbox_key(state: &mut AppState, key: KeyEvent, effects: &mut Vec<RuntimeEffect>) {
     match key.code {
         KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') => {
             switch_inbox_tab(state, state.inbox.status_filter.next(), effects);
+            return;
         }
         KeyCode::BackTab | KeyCode::Left | KeyCode::Char('h') => {
             switch_inbox_tab(state, state.inbox.status_filter.prev(), effects);
+            return;
         }
         KeyCode::Down | KeyCode::Char('j') => {
-            let len = state.inbox.filtered_reviews().len();
+            let len = state.inbox.filtered_review_count();
             if len > 0 {
                 state.inbox.selected_index = (state.inbox.selected_index + 1).min(len - 1);
             }
+            return;
         }
         KeyCode::Up | KeyCode::Char('k') => {
             state.inbox.selected_index = state.inbox.selected_index.saturating_sub(1);
+            return;
         }
         KeyCode::Char('r') => {
             effects.push(RuntimeEffect::RefreshNow);
+            return;
         }
         KeyCode::Char('/') => {
             state.modal = Some(ModalState::Search {
                 query: state.inbox.search_query.clone(),
             });
-            state.focus = FocusPane::Modal;
+            return;
         }
-        KeyCode::Enter => open_selected_inbox_review(state, effects),
+        _ => {}
+    }
+
+    let Some(summary) = state.inbox.selected_review() else {
+        return;
+    };
+    let closed = is_review_closed(summary.review.status);
+    match key.code {
+        KeyCode::Enter => {
+            let review_id = summary.review.id.clone();
+            state.route = Route::Detail {
+                review_id: review_id.clone(),
+            };
+            state.detail = Some(DetailState::new(review_id.clone()));
+            effects.push(RuntimeEffect::OpenDetail { review_id });
+        }
         KeyCode::Char('a') => {
-            if let Some(summary) = state.inbox.selected_review() {
-                if let Some(reason) = approve_summary_disabled_reason(summary) {
-                    let level = if is_review_closed(summary.review.status) {
-                        ToastLevel::Info
-                    } else {
-                        ToastLevel::Warning
-                    };
-                    state.set_toast(level, reason);
+            if let Some(reason) = approve_summary_disabled_reason(summary) {
+                let level = if closed {
+                    ToastLevel::Info
                 } else {
-                    effects.push(RuntimeEffect::UpdateReviewStatus {
-                        review_id: summary.review.id.clone(),
-                        status: ReviewStatus::Approved,
-                        expected_revision: summary.review.current_revision,
-                    });
-                }
+                    ToastLevel::Warning
+                };
+                state.set_toast(level, reason);
+            } else {
+                effects.push(RuntimeEffect::UpdateReviewStatus {
+                    review_id: summary.review.id.clone(),
+                    status: ReviewStatus::Approved,
+                    expected_revision: summary.review.current_revision,
+                });
             }
         }
         KeyCode::Char('A') => {
-            if let Some(summary) = state.inbox.selected_review() {
-                if is_review_closed(summary.review.status) {
-                    state.set_toast(ToastLevel::Info, "Review is already closed.");
-                } else {
-                    effects.push(RuntimeEffect::UpdateReviewStatus {
-                        review_id: summary.review.id.clone(),
-                        status: ReviewStatus::Archived,
-                        expected_revision: summary.review.current_revision,
-                    });
-                }
+            if closed {
+                state.set_toast(ToastLevel::Info, "Review is already closed.");
+            } else {
+                effects.push(RuntimeEffect::UpdateReviewStatus {
+                    review_id: summary.review.id.clone(),
+                    status: ReviewStatus::Archived,
+                    expected_revision: summary.review.current_revision,
+                });
             }
         }
         KeyCode::Char('x') => {
-            if let Some(summary) = state.inbox.selected_review() {
-                if is_review_closed(summary.review.status) {
-                    state.set_toast(
-                        ToastLevel::Info,
-                        "Cannot cancel an audit on a closed review.",
-                    );
-                } else if let Some(audit) = summary.audit_summary.as_ref()
-                    && is_blocking_audit_status(audit.status)
-                    && !audit.audit_id.trim().is_empty()
-                {
-                    effects.push(RuntimeEffect::CancelAudit {
-                        review_id: summary.review.id.clone(),
-                        audit_id: audit.audit_id.clone(),
-                    });
-                } else {
-                    state.set_toast(ToastLevel::Info, "No running audit to cancel.");
-                }
+            if closed {
+                state.set_toast(
+                    ToastLevel::Info,
+                    "Cannot cancel an audit on a closed review.",
+                );
+            } else if let Some(audit) = summary.audit_summary.as_ref()
+                && is_blocking_audit_status(audit.status)
+                && !audit.audit_id.trim().is_empty()
+            {
+                effects.push(RuntimeEffect::CancelAudit {
+                    review_id: summary.review.id.clone(),
+                    audit_id: audit.audit_id.clone(),
+                });
+            } else {
+                state.set_toast(ToastLevel::Info, "No running audit to cancel.");
             }
         }
         KeyCode::Char('D') => {
-            if let Some(summary) = state.inbox.selected_review() {
-                if is_review_closed(summary.review.status) {
-                    state.set_toast(
-                        ToastLevel::Info,
-                        "Workflow is already completed. RustFS snapshots expire automatically after 14 days.",
-                    );
-                } else {
-                    state.modal = Some(ModalState::ConfirmDelete {
-                        review_id: summary.review.id.clone(),
-                        title: summary.review.title.clone(),
-                    });
-                    state.focus = FocusPane::Modal;
-                }
+            if closed {
+                state.set_toast(
+                    ToastLevel::Info,
+                    "Workflow is already completed. RustFS snapshots expire automatically after 14 days.",
+                );
+            } else {
+                state.modal = Some(ModalState::ConfirmDelete {
+                    review_id: summary.review.id.clone(),
+                    title: summary.review.title.clone(),
+                });
             }
         }
         _ => {}
@@ -302,7 +255,6 @@ fn return_to_inbox(state: &mut AppState, effects: &mut Vec<RuntimeEffect>) {
         state.inbox.select_review_by_id(review_id);
     }
     state.route = Route::Inbox;
-    state.focus = FocusPane::Main;
     effects.push(RuntimeEffect::BackToInbox);
 }
 
@@ -352,74 +304,59 @@ fn handle_graph_key(state: &mut AppState, key: KeyEvent) {
     let Some(detail_state) = state.detail.as_mut() else {
         return;
     };
-    let Some(detail) = detail_state.detail.as_ref() else {
-        return;
-    };
-    let Some(audit) = detail.latest_audit.as_ref() else {
+    let Some(audit) = detail_state
+        .detail
+        .as_ref()
+        .and_then(|d| d.latest_audit.as_ref())
+    else {
         return;
     };
     let layout = build_review_graph_layout(audit);
-    let nodes = flattened_nodes(&layout);
+    let nodes = layout.flattened_nodes();
     if nodes.is_empty() {
         return;
     }
     let idx = detail_state.selected_graph_node_index.min(nodes.len() - 1);
     let current = nodes[idx];
 
-    match key.code {
-        KeyCode::Down | KeyCode::Char('j') => {
-            if let Some((next_idx, _)) = nodes
+    if key.code == KeyCode::Enter {
+        if current.can_filter_findings {
+            let node_key = current.node_key.clone();
+            detail_state.findings_node_filter = Some(node_key);
+            detail_state.selected_finding_index = 0;
+            detail_state.detail_scroll = 0;
+            detail_state.findings_pane = FindingsPane::List;
+            detail_state.select_tab(DetailTab::Findings);
+        } else {
+            state.set_toast(
+                ToastLevel::Info,
+                "Only completed reviewer or specialist nodes filter Findings.",
+            );
+        }
+        return;
+    }
+
+    let next_idx = match key.code {
+        KeyCode::Down | KeyCode::Char('j') => nodes
+            .iter()
+            .position(|n| n.column == current.column && n.row == current.row + 1),
+        KeyCode::Up | KeyCode::Char('k') => current.row.checked_sub(1).and_then(|row| {
+            nodes
                 .iter()
-                .enumerate()
-                .find(|(_, n)| n.column == current.column && n.row == current.row + 1)
-            {
-                detail_state.selected_graph_node_index = next_idx;
-            }
-        }
-        KeyCode::Up | KeyCode::Char('k') => {
-            if current.row > 0
-                && let Some((next_idx, _)) = nodes
-                    .iter()
-                    .enumerate()
-                    .find(|(_, n)| n.column == current.column && n.row == current.row - 1)
-            {
-                detail_state.selected_graph_node_index = next_idx;
-            }
-        }
-        KeyCode::Right | KeyCode::Char('l') => {
-            if let Some((next_idx, _)) = nodes
-                .iter()
-                .enumerate()
-                .find(|(_, n)| n.column > current.column && n.row == current.row)
-                .or_else(|| {
-                    nodes
-                        .iter()
-                        .enumerate()
-                        .find(|(_, n)| n.column > current.column)
-                })
-            {
-                detail_state.selected_graph_node_index = next_idx;
-            }
-        }
-        KeyCode::Left | KeyCode::Char('h') => {
-            if let Some((next_idx, _)) = nodes
-                .iter()
-                .enumerate()
-                .rev()
-                .find(|(_, n)| n.column < current.column && n.row == current.row)
-                .or_else(|| {
-                    nodes
-                        .iter()
-                        .enumerate()
-                        .rev()
-                        .find(|(_, n)| n.column < current.column)
-                })
-            {
-                detail_state.selected_graph_node_index = next_idx;
-            }
-        }
-        KeyCode::Enter => activate_selected_graph_node(state),
-        _ => {}
+                .position(|n| n.column == current.column && n.row == row)
+        }),
+        KeyCode::Right | KeyCode::Char('l') => nodes
+            .iter()
+            .position(|n| n.column > current.column && n.row == current.row)
+            .or_else(|| nodes.iter().position(|n| n.column > current.column)),
+        KeyCode::Left | KeyCode::Char('h') => nodes
+            .iter()
+            .rposition(|n| n.column < current.column && n.row == current.row)
+            .or_else(|| nodes.iter().rposition(|n| n.column < current.column)),
+        _ => None,
+    };
+    if let Some(next_idx) = next_idx {
+        detail_state.selected_graph_node_index = next_idx;
     }
 }
 
@@ -435,7 +372,7 @@ fn handle_findings_key(state: &mut AppState, key: KeyEvent) {
             state.set_toast(ToastLevel::Info, "No audit available.");
             return;
         };
-        let counts = confirmed_send_counts(detail_state);
+        let counts = detail_state.confirmed_send_counts();
         if let Some(block) =
             send_confirmed_block_reason(detail.review.status, audit.audit.status, counts.confirmed)
         {
@@ -454,7 +391,6 @@ fn handle_findings_key(state: &mut AppState, key: KeyEvent) {
                 pending_count: counts.pending,
             },
         )));
-        state.focus = FocusPane::Modal;
         return;
     }
 

@@ -23,7 +23,12 @@ fn ts(secs: i64) -> DateTime<Utc> {
     DateTime::from_timestamp(secs, 0).expect("valid timestamp")
 }
 
-fn render_to_buffer_and_layout(state: &AppState, width: u16, height: u16) -> (Buffer, UiLayout) {
+struct RenderedFrame {
+    buf: Buffer,
+    layout: UiLayout,
+}
+
+fn render_frame(state: &AppState, width: u16, height: u16) -> RenderedFrame {
     let mut layout = UiLayout::default();
     let backend = TestBackend::new(width, height);
     let mut terminal = Terminal::new(backend).expect("create test terminal");
@@ -32,7 +37,10 @@ fn render_to_buffer_and_layout(state: &AppState, width: u16, height: u16) -> (Bu
             layout = render(frame, state);
         })
         .expect("draw frame");
-    (terminal.backend().buffer().clone(), layout)
+    RenderedFrame {
+        buf: terminal.backend().buffer().clone(),
+        layout,
+    }
 }
 
 fn buffer_text(buf: &Buffer) -> String {
@@ -228,7 +236,7 @@ fn sample_detail_state() -> AppState {
 fn inbox_renders_six_tabs_and_full_table_without_projects_or_activity() {
     let state = sample_inbox_state();
     for (w, h) in [(80, 24), (160, 45)] {
-        let text = buffer_text(&render_to_buffer_and_layout(&state, w, h).0);
+        let text = buffer_text(&render_frame(&state, w, h).buf);
         for label in ["Active", "Open", "Changes", "Approved", "Archived", "All"] {
             assert!(text.contains(label), "missing tab '{label}' at {w}x{h}");
         }
@@ -246,7 +254,7 @@ fn inbox_renders_six_tabs_and_full_table_without_projects_or_activity() {
     let mut offline = AppState::new();
     offline.connected = false;
     offline.last_error = Some("Temporal connect failed".to_string());
-    let offline_text = buffer_text(&render_to_buffer_and_layout(&offline, 100, 24).0);
+    let offline_text = buffer_text(&render_frame(&offline, 100, 24).buf);
     assert!(offline_text.contains("offline"));
     assert!(offline_text.contains("Disconnected from Temporal"));
 }
@@ -257,7 +265,7 @@ fn graph_renders_three_stages_and_surfaces_failed_audit_error() {
     if let Some(detail) = state.detail.as_mut() {
         detail.selected_graph_node_index = 1;
     }
-    let text = buffer_text(&render_to_buffer_and_layout(&state, 160, 45).0);
+    let text = buffer_text(&render_frame(&state, 160, 45).buf);
     assert!(text.contains("Planner"));
     assert!(text.contains("Specialists"));
     assert!(text.contains("Synthesizer"));
@@ -280,7 +288,7 @@ fn graph_renders_three_stages_and_surfaces_failed_audit_error() {
         audit.audit.error_message = "AuthExpired: agy token revoked".to_string();
         audit.runs.clear();
     }
-    let failed_text = buffer_text(&render_to_buffer_and_layout(&failed, 120, 24).0);
+    let failed_text = buffer_text(&render_frame(&failed, 120, 24).buf);
     assert!(failed_text.contains("FAILED"));
     assert!(
         failed_text.contains("AuthExpired: agy token revoked"),
@@ -296,9 +304,9 @@ fn findings_and_overview_render_markdown_scroll_and_hidden_toggle() {
         detail.findings_pane = FindingsPane::Detail;
         detail.show_hidden_findings = true;
     }
-    let (buf, layout) = render_to_buffer_and_layout(&state, 140, 40);
-    let text = buffer_text(&buf);
-    assert!(layout.findings_detail_max_scroll.is_some());
+    let rendered = render_frame(&state, 140, 40);
+    let text = buffer_text(&rendered.buf);
+    assert!(rendered.layout.findings_detail_max_scroll.is_some());
     for expected in [
         "All:2",
         "correctness-security:2",
@@ -324,9 +332,9 @@ fn findings_and_overview_render_markdown_scroll_and_hidden_toggle() {
         }
         detail.overview_scroll = 0;
     }
-    let (top_buf, top_layout) = render_to_buffer_and_layout(&state, 100, 20);
-    let top_text = buffer_text(&top_buf);
-    assert!(top_layout.overview_max_scroll.is_some_and(|m| m > 0));
+    let top = render_frame(&state, 100, 20);
+    let top_text = buffer_text(&top.buf);
+    assert!(top.layout.overview_max_scroll.is_some_and(|m| m > 0));
     assert!(top_text.contains("Added unit tests"));
     assert!(top_text.contains("[0%]"));
     assert!(!top_text.contains("Design Doc"));
@@ -335,7 +343,7 @@ fn findings_and_overview_render_markdown_scroll_and_hidden_toggle() {
     if let Some(detail) = state.detail.as_mut() {
         detail.overview_scroll = usize::MAX;
     }
-    let ov_text = buffer_text(&render_to_buffer_and_layout(&state, 100, 20).0);
+    let ov_text = buffer_text(&render_frame(&state, 100, 20).buf);
     assert!(ov_text.contains("OVERVIEW_ROW_29"));
     assert!(ov_text.contains("[100%]"));
 }
@@ -366,7 +374,7 @@ fn modals_and_escape_sanitization_render_cleanly() {
     ];
     for (name, modal, expected) in cases {
         state.modal = Some(modal);
-        let text = buffer_text(&render_to_buffer_and_layout(&state, 90, 24).0);
+        let text = buffer_text(&render_frame(&state, 90, 24).buf);
         assert!(
             text.contains(expected),
             "modal '{name}' missing '{expected}':\n{text}"
@@ -380,7 +388,7 @@ fn modals_and_escape_sanitization_render_cleanly() {
         }
     }
 
-    // Untrusted ANSI/OSC escapes are stripped before reaching the terminal buffer.
+    // Strip untrusted ANSI and OSC escape sequences before rendering.
     state.modal = None;
     if let Some(detail_state) = state.detail.as_mut() {
         detail_state.select_tab(DetailTab::Overview);
@@ -389,7 +397,7 @@ fn modals_and_escape_sanitization_render_cleanly() {
             detail.revision.summary_md = "Body\u{9b}31mClean\x07".to_string();
         }
     }
-    let clean_text = buffer_text(&render_to_buffer_and_layout(&state, 100, 24).0);
+    let clean_text = buffer_text(&render_frame(&state, 100, 24).buf);
     assert!(!clean_text.contains('\x1b'));
     assert!(!clean_text.contains('\x07'));
     assert!(!clean_text.contains('\u{9b}'));
