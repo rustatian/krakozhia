@@ -313,7 +313,7 @@ pub(super) fn apply_action_result(
                 match result {
                     Ok(reviews) => {
                         let update = state.apply_running_inbox_reviews(reviews);
-                        if update.running_closed && !ctx.completed_poll_in_flight {
+                        if update.running_closed {
                             spawn_list_reviews(
                                 ctx,
                                 ReviewListScope::CompletedOnly,

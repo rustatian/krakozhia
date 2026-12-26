@@ -283,25 +283,6 @@ impl InboxState {
         self.rebuild_merged_reviews(prev_id.as_deref());
     }
 
-    /// Replaces both running and completed inbox slices from a combined list and returns strictly new reviews.
-    pub fn apply_reviews(&mut self, reviews: Vec<ReviewSummary>) -> Vec<NewReviewNotice> {
-        let (completed, running): (Vec<_>, Vec<_>) = reviews
-            .into_iter()
-            .partition(|summary| is_review_closed(summary.review.status));
-        for summary in &completed {
-            if is_positive_timestamp(summary.review.created_at) {
-                self.max_seen_created_at = Some(
-                    self.max_seen_created_at
-                        .map_or(summary.review.created_at, |prev| {
-                            prev.max(summary.review.created_at)
-                        }),
-                );
-            }
-        }
-        self.completed_reviews = completed;
-        self.apply_running_reviews(running).new_reviews
-    }
-
     /// Removes a deleted review ID and recomputes derived inbox summaries.
     pub fn remove_review(&mut self, review_id: &str) {
         self.running_reviews.retain(|r| r.review.id != review_id);
@@ -350,9 +331,7 @@ fn derive_projects(reviews: &[ReviewSummary]) -> Vec<InboxProjectSummary> {
     let mut counts: BTreeMap<String, usize> = BTreeMap::new();
     for summary in reviews {
         let entry = counts.entry(summary.review.project.clone()).or_insert(0);
-        if summary.review.status != ReviewStatus::Archived
-            && summary.review.status != ReviewStatus::Approved
-        {
+        if !is_review_closed(summary.review.status) {
             *entry += 1;
         }
     }
@@ -468,36 +447,41 @@ mod tests {
     }
 
     #[test]
-    fn apply_reviews_derives_projects_activity_and_detects_new_reviews() {
+    fn apply_running_and_completed_reviews_derive_projects_activity_and_detect_new_reviews() {
         let mut inbox = InboxState::default();
-        let initial = inbox.apply_reviews(vec![
-            make_summary("r1", "krakozhia", ReviewStatus::Open, 100),
-            make_summary("r_arch", "krakozhia", ReviewStatus::Archived, 200),
-        ]);
-        assert!(initial.is_empty());
+        inbox.apply_completed_reviews(vec![make_summary(
+            "r_arch",
+            "krakozhia",
+            ReviewStatus::Archived,
+            200,
+        )]);
+        let initial = inbox.apply_running_reviews(vec![make_summary(
+            "r1",
+            "krakozhia",
+            ReviewStatus::Open,
+            100,
+        )]);
+        assert!(initial.new_reviews.is_empty());
         assert!(inbox.has_snapshot);
         assert_eq!(inbox.reviews.len(), 2);
         assert_eq!(inbox.projects.len(), 1);
         assert_eq!(inbox.projects[0].open_reviews, 1);
         assert_eq!(inbox.recent_activity.len(), 2);
 
-        let notices = inbox.apply_reviews(vec![
+        let update = inbox.apply_running_reviews(vec![
             make_summary("r1", "krakozhia", ReviewStatus::Open, 100),
-            make_summary("r_arch", "krakozhia", ReviewStatus::Archived, 200),
             make_summary("r_new", "rapira", ReviewStatus::Open, 300),
         ]);
-        assert_eq!(notices.len(), 1);
-        assert_eq!(notices[0].id, "r_new");
+        assert_eq!(update.new_reviews.len(), 1);
+        assert_eq!(update.new_reviews[0].id, "r_new");
         assert_eq!(inbox.projects.len(), 2);
     }
 
     #[test]
     fn filtered_reviews_handles_project_search_and_remove_clamps() {
         let mut inbox = InboxState::default();
-        inbox.apply_reviews(vec![
-            make_summary("r1", "alpha", ReviewStatus::Open, 10),
-            make_summary("r2", "beta", ReviewStatus::Archived, 20),
-        ]);
+        inbox.apply_completed_reviews(vec![make_summary("r2", "beta", ReviewStatus::Archived, 20)]);
+        inbox.apply_running_reviews(vec![make_summary("r1", "alpha", ReviewStatus::Open, 10)]);
         inbox.set_status_filter(InboxStatusFilter::Archived);
         inbox.selected_project = Some("beta".to_string());
         inbox.search_query = "R2".to_string();
@@ -535,13 +519,37 @@ mod tests {
         assert_eq!(inbox.reviews.len(), 3);
         assert!(inbox.reviews.iter().any(|r| r.review.id == "r_open_old"));
 
-        // When a running review closes, running_closed signals a one-shot completed refresh and newer completed row wins dedupe.
-        let closed = inbox.apply_running_reviews(Vec::new());
-        assert!(closed.running_closed);
+        // While r_open_old (ts 10) stays in running_reviews, an older completed row (ts 5) must not overwrite it.
+        inbox.apply_completed_reviews(vec![
+            make_summary("r_open_old", "krakozhia", ReviewStatus::Approved, 5),
+            make_summary("r_done_1", "krakozhia", ReviewStatus::Approved, 500),
+        ]);
+        assert_eq!(
+            inbox
+                .reviews
+                .iter()
+                .find(|r| r.review.id == "r_open_old")
+                .map(|r| r.review.status),
+            Some(ReviewStatus::Open)
+        );
+
+        // While r_open_old (ts 10) is still in running_reviews, a newer completed row (ts 600) wins deduplication.
         inbox.apply_completed_reviews(vec![
             make_summary("r_open_old", "krakozhia", ReviewStatus::Approved, 600),
             make_summary("r_done_1", "krakozhia", ReviewStatus::Approved, 500),
         ]);
+        assert_eq!(
+            inbox
+                .reviews
+                .iter()
+                .find(|r| r.review.id == "r_open_old")
+                .map(|r| r.review.status),
+            Some(ReviewStatus::Approved)
+        );
+
+        // Once the running slice drops r_open_old, running_closed fires and the completed entry remains Approved.
+        let closed = inbox.apply_running_reviews(Vec::new());
+        assert!(closed.running_closed);
         assert_eq!(
             inbox
                 .reviews
