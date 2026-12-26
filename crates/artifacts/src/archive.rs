@@ -208,7 +208,6 @@ pub async fn extract_repo_snapshot_async(
 /// Packs all review skills and `manifest.json` into a single deterministic `.tar.zst` bundle.
 pub fn pack_skills_bundle_tar_zst(skills: &[SkillBundleInput]) -> Result<Bytes, ArtifactError> {
     let mut manifest = SkillsBundleManifest {
-        generated_at: None,
         skills: skills.iter().map(|s| s.meta.clone()).collect(),
     };
     manifest.skills.sort_by(|a, b| a.name.cmp(&b.name));
@@ -676,7 +675,6 @@ mod tests {
         ));
 
         let valid_manifest = serde_json::to_vec(&SkillsBundleManifest {
-            generated_at: None,
             skills: vec![SkillsBundleEntry {
                 name: "rust-rules".to_string(),
                 description: "d".to_string(),
@@ -708,7 +706,6 @@ mod tests {
         ));
 
         let bad_manifest = serde_json::to_vec(&SkillsBundleManifest {
-            generated_at: None,
             skills: vec![SkillsBundleEntry {
                 name: "../../etc".to_string(),
                 description: "d".to_string(),

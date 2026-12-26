@@ -29,7 +29,7 @@ use temporalio_sdk::{
     WorkflowTermination,
 };
 
-use self::state::EnqueueAuditRequest;
+use self::state::{AuditedSnapshotBaseline, EnqueueAuditRequest};
 use crate::audit_pass::AuditPassWorkflow;
 
 pub(crate) type BoxErr = Box<dyn StdError + Send + Sync>;
@@ -51,7 +51,7 @@ pub struct ReviewWorkflow {
     pub(crate) detail: ReviewDetail,
     pub(crate) models: ReviewModelConfig,
     pub(crate) prior_audit: Option<ReviewAuditDetailResponse>,
-    pub(crate) last_audited_snapshot_key: Option<String>,
+    pub(crate) last_audited_baseline: Option<AuditedSnapshotBaseline>,
     pub(crate) pending_audit: Option<AuditPassWorkflowInput>,
     pub(crate) active_cancel: Option<WorkflowCancellationToken>,
     pub(crate) cancel_reason: String,
@@ -273,7 +273,7 @@ impl ReviewWorkflow {
             },
             models: input.models.clone(),
             prior_audit: None,
-            last_audited_snapshot_key: None,
+            last_audited_baseline: None,
             pending_audit: None,
             active_cancel: None,
             cancel_reason: String::new(),

@@ -256,8 +256,10 @@ async fn full_lifecycle_triage_validators_memo_gating_and_delta_push() {
     let wf = ops.wf.borrow();
     assert_eq!(wf.derive_phase(), ReviewPhase::AwaitingTriage);
     assert_eq!(
-        wf.last_audited_snapshot_key.as_deref(),
-        Some("reviews/rev-test1/rev-1-a1.tar.zst")
+        wf.last_audited_baseline
+            .as_ref()
+            .map(|b| (b.revision, b.snapshot_key.as_str())),
+        Some((1, "reviews/rev-test1/rev-1-a1.tar.zst"))
     );
     let audit = wf.detail.latest_audit.as_ref().unwrap();
     assert_eq!(audit.findings.len(), 3);
@@ -389,7 +391,7 @@ async fn planner_terminal_error_propagates_real_message_without_advancing_baseli
     let audit = wf.detail.latest_audit.as_ref().unwrap();
     assert_eq!(audit.audit.status, ReviewAuditStatus::Failed);
     assert_eq!(audit.audit.error_message, "AuthExpired: agy token expired");
-    assert_eq!(wf.last_audited_snapshot_key, None);
+    assert_eq!(wf.last_audited_baseline, None);
     assert!(audit.runs.iter().any(|r| {
         r.node_key == "planner"
             && r.status == ReviewAuditRunStatus::Failed
@@ -409,7 +411,7 @@ async fn partial_specialist_failure_does_not_advance_last_audited_snapshot_key()
         let wf = ops.wf.borrow();
         assert_eq!(wf.derive_phase(), ReviewPhase::AwaitingHuman);
         assert_eq!(
-            wf.last_audited_snapshot_key, None,
+            wf.last_audited_baseline, None,
             "partial specialist failure must not advance delta baseline"
         );
     }
@@ -451,8 +453,10 @@ async fn tiny_diff_and_cancel_and_status_guards_work() {
         let wf = ops.wf.borrow();
         assert_eq!(wf.derive_phase(), ReviewPhase::AwaitingHuman);
         assert_eq!(
-            wf.last_audited_snapshot_key.as_deref(),
-            Some("reviews/rev-test1/rev-1-a1.tar.zst")
+            wf.last_audited_baseline
+                .as_ref()
+                .map(|b| (b.revision, b.snapshot_key.as_str())),
+            Some((1, "reviews/rev-test1/rev-1-a1.tar.zst"))
         );
         let audit = wf.detail.latest_audit.as_ref().unwrap();
         assert!(audit.runs.iter().any(|r| r.node_key == "general"));
@@ -484,4 +488,197 @@ async fn tiny_diff_and_cancel_and_status_guards_work() {
         wf2.detail.latest_audit.as_ref().unwrap().audit.status,
         ReviewAuditStatus::Cancelled
     );
+}
+
+#[tokio::test]
+async fn triage_allows_dismissing_deduped_canonical_and_all_dismissed_clusters() {
+    let now = Utc::now();
+    let mut ops = FakeAuditOps::new(base_wf(now, false), now);
+    ops.findings_to_emit = vec![
+        sample_finding("Canonical false positive"),
+        sample_finding("Dup of canonical false positive"),
+        sample_finding("All-dismissed canonical"),
+        sample_finding("All-dismissed dup"),
+        sample_finding("Independent real finding"),
+    ];
+    ops.synth_output = Some(SynthesizerOutput {
+        summary_md: "Two clusters".to_string(),
+        clusters: vec![
+            SynthesizerCluster {
+                canonical_finding_id: 1,
+                duplicate_ids: vec![2],
+                found_by_nodes: Vec::new(),
+            },
+            SynthesizerCluster {
+                canonical_finding_id: 3,
+                duplicate_ids: vec![4],
+                found_by_nodes: Vec::new(),
+            },
+        ],
+        dismissals: vec![
+            SynthesizerDismissal {
+                finding_id: 3,
+                reason: "false positive".to_string(),
+            },
+            SynthesizerDismissal {
+                finding_id: 4,
+                reason: "false positive".to_string(),
+            },
+        ],
+    });
+
+    ops.run_pending().await;
+    let audit_id = ops
+        .wf
+        .borrow()
+        .detail
+        .latest_audit
+        .as_ref()
+        .unwrap()
+        .audit
+        .id
+        .clone();
+
+    // Dismissing canonical #1 with untouched duplicate child #2 and confirming #5 succeeds even with all-dismissed cluster 4->3.
+    let triage = SubmitTriageInput {
+        audit_id,
+        summary_md: "Dismissed #1, confirmed #5".to_string(),
+        decisions: vec![
+            TriageDecisionInput {
+                finding_id: 1,
+                triage_status: ReviewFindingTriageStatus::Dismissed,
+                likelihood: None,
+                duplicate_of_id: None,
+                main_agent_note: "not reproducible".to_string(),
+            },
+            TriageDecisionInput {
+                finding_id: 5,
+                triage_status: ReviewFindingTriageStatus::Confirmed,
+                likelihood: Some(ReviewFindingLikelihood::High),
+                duplicate_of_id: None,
+                main_agent_note: "real bug".to_string(),
+            },
+        ],
+    };
+    assert!(ops.wf.borrow().check_submit_triage(&triage).is_ok());
+    ops.wf.borrow_mut().apply_submit_triage(now, triage);
+
+    let wf = ops.wf.borrow();
+    let findings = &wf.detail.latest_audit.as_ref().unwrap().findings;
+    assert_eq!(
+        findings[1].triage_status,
+        ReviewFindingTriageStatus::Dismissed,
+        "untouched duplicate child must inherit Dismissed from canonical finding"
+    );
+    assert_eq!(
+        findings[4].triage_status,
+        ReviewFindingTriageStatus::Confirmed
+    );
+}
+
+#[tokio::test]
+async fn partial_failure_on_rev2_falls_back_to_full_on_rev3_instead_of_mismatched_delta() {
+    let now = Utc::now();
+    let mut ops = FakeAuditOps::new(base_wf(now, false), now);
+
+    // Rev 1 completes cleanly -> baseline = (1, rev-1).
+    ops.run_pending().await;
+    assert_eq!(
+        ops.wf
+            .borrow()
+            .last_audited_baseline
+            .as_ref()
+            .map(|b| b.revision),
+        Some(1)
+    );
+
+    // Push Rev 2 and fail one specialist -> prior_audit becomes Rev 2, baseline stays Rev 1.
+    ops.wf.borrow_mut().apply_push_revision(
+        now,
+        PushRevisionInput {
+            expected_revision: Some(2),
+            head_sha: "head2".to_string(),
+            snapshot_key: "reviews/rev-test1/rev-2-a2.tar.zst".to_string(),
+            ..Default::default()
+        },
+    );
+    ops.specialist_fail = Some(SpecialistLens::StandardsSimplification);
+    ops.run_pending().await;
+    assert_eq!(
+        ops.wf
+            .borrow()
+            .last_audited_baseline
+            .as_ref()
+            .map(|b| b.revision),
+        Some(1)
+    );
+
+    // Push Rev 3 -> base_revision (2) != baseline.revision (1), so Rev 3 must run Full without Rev 1 snapshot.
+    ops.wf.borrow_mut().apply_push_revision(
+        now,
+        PushRevisionInput {
+            expected_revision: Some(3),
+            head_sha: "head3".to_string(),
+            snapshot_key: "reviews/rev-test1/rev-3-a3.tar.zst".to_string(),
+            ..Default::default()
+        },
+    );
+    let wf = ops.wf.borrow();
+    let pending = wf.pending_audit.as_ref().unwrap();
+    assert_eq!(pending.ctx.mode, ReviewAuditMode::Full);
+    assert_eq!(pending.ctx.base_revision, 0);
+    assert_eq!(pending.ctx.base_snapshot_key, None);
+    assert!(pending.ctx.prior_triage_md.contains("Prior Revision 2"));
+}
+
+#[tokio::test]
+async fn audit_pass_handles_empty_plan_cancellation_and_synth_failure() {
+    let now = Utc::now();
+
+    // 1. Empty plan falls back to general reviewer and advances baseline.
+    let mut empty_ops = FakeAuditOps::new(base_wf(now, false), now);
+    empty_ops.empty_plan = true;
+    empty_ops.run_pending().await;
+    {
+        let wf = empty_ops.wf.borrow();
+        let audit = wf.detail.latest_audit.as_ref().unwrap();
+        assert_eq!(audit.audit.status, ReviewAuditStatus::AwaitingHuman);
+        assert!(audit.runs.iter().any(|r| r.node_key == "general"));
+        assert_eq!(
+            wf.last_audited_baseline.as_ref().map(|b| b.revision),
+            Some(1)
+        );
+    }
+
+    // 2. Mid-flight cancellation marks audit Cancelled with cancel_reason and leaves baseline unset.
+    let mut cancel_ops = FakeAuditOps::new(base_wf(now, false), now);
+    cancel_ops.wf.borrow_mut().cancel_reason = "operator stop".to_string();
+    cancel_ops.cancelled = true;
+    cancel_ops.specialist_cancel = Some(SpecialistLens::CorrectnessSecurity);
+    let cancel_out = cancel_ops.run_pending().await;
+    assert!(cancel_out.cancelled);
+    {
+        let wf = cancel_ops.wf.borrow();
+        let audit = wf.detail.latest_audit.as_ref().unwrap();
+        assert_eq!(audit.audit.status, ReviewAuditStatus::Cancelled);
+        assert_eq!(audit.audit.error_message, "operator stop");
+        assert_eq!(wf.last_audited_baseline, None);
+    }
+
+    // 3. Synthesizer failure preserves specialist findings and marks synthesizer run Failed.
+    let mut synth_ops = FakeAuditOps::new(base_wf(now, false), now);
+    synth_ops.findings_to_emit = vec![sample_finding("Survives synth crash")];
+    synth_ops.synth_error = Some(AuditOpError::Failed("synth timeout".to_string()));
+    synth_ops.run_pending().await;
+    {
+        let wf = synth_ops.wf.borrow();
+        let audit = wf.detail.latest_audit.as_ref().unwrap();
+        assert_eq!(audit.audit.status, ReviewAuditStatus::AwaitingTriage);
+        assert_eq!(audit.findings.len(), 1);
+        assert!(audit.runs.iter().any(|r| {
+            r.node_key == "synthesizer"
+                && r.status == ReviewAuditRunStatus::Failed
+                && r.error_message == "synth timeout"
+        }));
+    }
 }

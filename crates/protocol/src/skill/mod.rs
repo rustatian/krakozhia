@@ -1,6 +1,5 @@
 //! Review skill DTOs, limits, frontmatter parsing, validation, and content hashing.
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -101,9 +100,6 @@ pub struct SkillsBundleEntry {
 /// Manifest stored as `manifest.json` inside `skills/bundle.tar.zst`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkillsBundleManifest {
-    /// Bundle creation timestamp.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub generated_at: Option<DateTime<Utc>>,
     /// Packaged skills sorted by name.
     #[serde(default)]
     pub skills: Vec<SkillsBundleEntry>,

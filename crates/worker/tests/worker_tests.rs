@@ -44,10 +44,6 @@ impl ActivityRuntime for TestActivityRuntime {
         self.max_attempts
     }
 
-    fn is_cancelled(&self) -> bool {
-        self.cancel.is_cancelled()
-    }
-
     async fn cancelled(&self) {
         self.cancel.cancelled().await;
     }

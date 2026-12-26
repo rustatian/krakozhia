@@ -428,7 +428,6 @@ mod tests {
                     ..Default::default()
                 },
             ],
-            ..Default::default()
         };
         let ctx = ReviewActivityContext {
             project: "krakozhia".to_string(),

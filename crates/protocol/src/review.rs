@@ -80,8 +80,6 @@ pub enum FileChangeType {
     Deleted,
     /// Renamed file.
     Renamed,
-    /// Unchanged context file.
-    Context,
 }
 
 impl_str_enum!(FileChangeType, "change_type", {
@@ -89,7 +87,6 @@ impl_str_enum!(FileChangeType, "change_type", {
     Modified => "modified",
     Deleted => "deleted",
     Renamed => "renamed",
-    Context => "context",
 });
 
 /// Top-level metadata for a pre-push code review.

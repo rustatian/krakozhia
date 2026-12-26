@@ -280,8 +280,14 @@ pub fn write_under_root(
     Ok(())
 }
 
-/// Restores write permissions inside `dir` without following symlinks and removes it.
+/// Removes `dir`, restoring directory write permissions without following symlinks on `PermissionDenied`.
 pub fn remove_read_only_tree(dir: &Path) {
+    match fs::remove_dir_all(dir) {
+        Ok(()) => return,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return,
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {}
+        Err(_) => return,
+    }
     if let Ok(meta) = fs::symlink_metadata(dir)
         && meta.file_type().is_dir()
     {
@@ -307,6 +313,7 @@ fn chmod_tree_writable(dir: &Path) {
             let _ = set_mode(&path, 0o700);
             chmod_tree_writable(&path);
         } else {
+            #[cfg(not(unix))]
             let _ = set_mode(&path, 0o600);
         }
     }

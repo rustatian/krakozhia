@@ -217,14 +217,20 @@ pub async fn run(
         let desired_anim = AnimClock::tick_interval(state.has_active_audit());
         if desired_anim != current_anim_interval {
             current_anim_interval = desired_anim;
-            tick_timer = tokio::time::interval(current_anim_interval);
+            tick_timer = tokio::time::interval_at(
+                tokio::time::Instant::now() + current_anim_interval,
+                current_anim_interval,
+            );
             tick_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         }
 
         let desired_detail = detail_poll_interval(&state);
         if desired_detail != current_detail_interval {
             current_detail_interval = desired_detail;
-            detail_timer = tokio::time::interval(current_detail_interval);
+            detail_timer = tokio::time::interval_at(
+                tokio::time::Instant::now() + current_detail_interval,
+                current_detail_interval,
+            );
             detail_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         }
 

@@ -68,7 +68,10 @@ pub(crate) fn validate_triage_decisions(
                 "duplicate chain detected: {fid} -> {target}"
             )));
         }
-        if effective_status.get(&target) == Some(&ReviewFindingTriageStatus::Dismissed) {
+        if effective_status.get(&target) == Some(&ReviewFindingTriageStatus::Dismissed)
+            && seen_decisions.contains(&fid)
+            && effective_status.get(&fid) != Some(&ReviewFindingTriageStatus::Dismissed)
+        {
             return Err(val_err(format!(
                 "finding {fid} cannot duplicate dismissed finding {target}"
             )));

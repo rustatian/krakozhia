@@ -24,8 +24,6 @@ pub trait ActivityRuntime: Clone + Send + Sync + 'static {
     fn attempt(&self) -> u32;
     /// Configured maximum attempts (falls back to `default_max` when unset).
     fn max_attempts(&self, default_max: u32) -> u32;
-    /// Returns true if the activity or host has been cancelled.
-    fn is_cancelled(&self) -> bool;
     /// Waits until the activity is cancelled.
     fn cancelled(&self) -> impl std::future::Future<Output = ()> + Send;
     /// Records a Temporal heartbeat.
@@ -52,10 +50,6 @@ impl ActivityRuntime for TemporalActivityRuntime {
             .map(|p| p.maximum_attempts())
             .filter(|n| *n > 0)
             .unwrap_or(default_max)
-    }
-
-    fn is_cancelled(&self) -> bool {
-        self.0.is_cancelled()
     }
 
     async fn cancelled(&self) {
@@ -230,9 +224,6 @@ mod tests {
                 self.second_entered.notify_one();
                 std::future::pending::<()>().await;
             }
-        }
-        fn is_cancelled(&self) -> bool {
-            false
         }
         async fn cancelled(&self) {
             std::future::pending::<()>().await;

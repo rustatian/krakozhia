@@ -20,6 +20,13 @@ use temporalio_sdk::SyncWorkflowContext;
 use super::ReviewWorkflow;
 use super::render::render_prior_triage_summary;
 
+/// Cleanly audited revision baseline eligible as the `base/` snapshot for the next Delta pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AuditedSnapshotBaseline {
+    pub(crate) revision: i32,
+    pub(crate) snapshot_key: String,
+}
+
 /// Named parameters for queuing one revision audit pass.
 pub(crate) struct EnqueueAuditRequest {
     pub mode: ReviewAuditMode,
@@ -115,7 +122,10 @@ impl ReviewWorkflow {
             && output.any_succeeded
             && !snapshot_key.trim().is_empty()
         {
-            self.last_audited_snapshot_key = Some(snapshot_key.to_string());
+            self.last_audited_baseline = Some(AuditedSnapshotBaseline {
+                revision: self.detail.review.current_revision,
+                snapshot_key: snapshot_key.to_string(),
+            });
         }
         self.detail.review.updated_at = now;
     }
@@ -390,8 +400,12 @@ impl ReviewWorkflow {
         });
         self.detail.revision = revision;
 
-        let base_snapshot_key = self.last_audited_snapshot_key.clone();
-        let is_delta = base_revision > 0 && base_revision < next_rev && base_snapshot_key.is_some();
+        let base_snapshot_key = self
+            .last_audited_baseline
+            .as_ref()
+            .filter(|b| b.revision == base_revision && b.revision > 0 && b.revision < next_rev)
+            .map(|b| b.snapshot_key.clone());
+        let is_delta = base_snapshot_key.is_some();
         let mode = if is_delta {
             ReviewAuditMode::Delta
         } else {
@@ -403,7 +417,7 @@ impl ReviewWorkflow {
                 mode,
                 base_revision: if is_delta { base_revision } else { 0 },
                 snapshot_key: input.snapshot_key,
-                base_snapshot_key: if is_delta { base_snapshot_key } else { None },
+                base_snapshot_key,
                 prior_triage_md,
                 gate: input.gate,
                 models: self.models.clone(),
@@ -430,6 +444,23 @@ impl ReviewWorkflow {
                 if !dec.main_agent_note.trim().is_empty() {
                     finding.main_agent_note = dec.main_agent_note.trim().to_string();
                 }
+                finding.updated_at = now;
+            }
+        }
+        let dismissed_canonicals: BTreeSet<i64> = latest
+            .findings
+            .iter()
+            .filter(|f| f.triage_status == ReviewFindingTriageStatus::Dismissed)
+            .map(|f| f.id)
+            .collect();
+        for finding in &mut latest.findings {
+            if !decision_map.contains_key(&finding.id)
+                && finding.triage_status == ReviewFindingTriageStatus::Pending
+                && finding
+                    .duplicate_of_id
+                    .is_some_and(|target| dismissed_canonicals.contains(&target))
+            {
+                finding.triage_status = ReviewFindingTriageStatus::Dismissed;
                 finding.updated_at = now;
             }
         }

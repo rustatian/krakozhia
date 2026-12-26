@@ -87,6 +87,13 @@ fn unit_embedding(hot_index: usize) -> Vec<f32> {
     vec
 }
 
+fn near_embedding(primary_index: usize, secondary_index: usize) -> Vec<f32> {
+    let mut vec = vec![0.0f32; KB_EMBEDDING_DIMENSIONS];
+    vec[primary_index] = 0.8;
+    vec[secondary_index] = 0.6;
+    vec
+}
+
 #[tokio::test]
 async fn kb_store_hybrid_search_batch_chunks_hierarchy_and_benchmarks() {
     let db = TestDb::new().await;
@@ -172,7 +179,7 @@ async fn kb_store_hybrid_search_batch_chunks_hierarchy_and_benchmarks() {
     assert_eq!(unchanged.embedded_chunks, 1);
     assert_eq!(unchanged.document.kind, KbDocumentKind::Note);
 
-    // Multi-chunk UNNEST insert with mixed Some and None embeddings.
+    // Multi-chunk UNNEST insert with two embedded chunks (to exercise per-doc dedup) plus one NULL-embedding chunk.
     let vec_only_doc = db
         .store
         .upsert_kb_document_with_chunks(KbDocUpsertInput {
@@ -193,14 +200,30 @@ async fn kb_store_hybrid_search_batch_chunks_hierarchy_and_benchmarks() {
                 },
                 KbChunkWrite {
                     chunk_index: 1,
-                    heading: "Chunk One".to_string(),
-                    content: "Another semantic chunk for deduplication verification.".to_string(),
+                    heading: "Chunk One Embedded".to_string(),
+                    content: "Secondary semantic chunk for deduplication verification.".to_string(),
+                    embedding: Some(near_embedding(7, 8)),
+                },
+                KbChunkWrite {
+                    chunk_index: 2,
+                    heading: "Chunk Two Null".to_string(),
+                    content: "Unembedded lexical sentinel quuxdedup persisted via UNNEST."
+                        .to_string(),
                     embedding: None,
                 },
             ],
         })
         .await
         .unwrap();
+
+    // Confirm all 3 chunks (2 embedded, 1 NULL) persisted in kb_chunks.
+    let (total_chunks, embedded_chunks): (i64, i64) =
+        sqlx::query_as("SELECT COUNT(*), COUNT(embedding) FROM kb_chunks WHERE doc_id = $1::uuid")
+            .bind(&vec_only_doc.id)
+            .fetch_one(db.store.pool())
+            .await
+            .unwrap();
+    assert_eq!((total_chunks, embedded_chunks), (3, 2));
 
     let trgm_doc = db
         .store
@@ -223,7 +246,7 @@ async fn kb_store_hybrid_search_batch_chunks_hierarchy_and_benchmarks() {
         .await
         .unwrap();
 
-    // 1. Vector-only query matches vec_only_doc and deduplicates per doc.
+    // 1. Vector-only query matches both embedded chunks of vec_only_doc and deduplicates to Chunk Zero.
     let vec_hits = db
         .store
         .search_kb(&KbSearchParams {
@@ -240,7 +263,27 @@ async fn kb_store_hybrid_search_batch_chunks_hierarchy_and_benchmarks() {
         .unwrap();
     assert_eq!(vec_hits.len(), 2);
     assert_eq!(vec_hits[0].doc_id, vec_only_doc.id);
+    assert_eq!(vec_hits[0].heading, "Chunk Zero");
     assert!(vec_hits.iter().all(|h| h.doc_id != trgm_doc.id));
+
+    // Confirm NULL-embedding Chunk Two is searchable via FTS.
+    let null_chunk_hits = db
+        .store
+        .search_kb(&KbSearchParams {
+            query: "quuxdedup".to_string(),
+            query_embedding: None,
+            project_slug: Some("root".to_string()),
+            include_parents: false,
+            include_children: true,
+            kind: Some(KbDocumentKind::Note),
+            tags: vec!["rrf".to_string()],
+            limit: 5,
+        })
+        .await
+        .unwrap();
+    assert_eq!(null_chunk_hits.len(), 1);
+    assert_eq!(null_chunk_hits[0].doc_id, vec_only_doc.id);
+    assert_eq!(null_chunk_hits[0].heading, "Chunk Two Null");
 
     // 2. Typo query triggers pg_trgm fallback.
     let trgm_hits = db
@@ -500,15 +543,27 @@ async fn kb_mcp_all_tools_reembed_skip_healthz_metrics_and_no_rest_routes() {
     assert_eq!(embed_calls.load(Ordering::SeqCst), 1);
 
     // 4. kb_get_doc rejects missing selector and returns saved doc by ID.
-    let (_, err_body) = server
+    let (err_status, err_body) = server
         .send(call_mcp(
             6,
             "tools/call",
             json!({ "name": "kb_get_doc", "arguments": {} }),
         ))
         .await;
+    assert_eq!(err_status, StatusCode::OK);
     let err_json: Value = serde_json::from_slice(&err_body).unwrap();
-    assert!(err_json["error"].is_object() || err_json["result"]["isError"] == Value::Bool(true));
+    assert!(
+        err_json["error"].is_null(),
+        "expected tool error, got JSON-RPC error: {err_json}"
+    );
+    assert_eq!(err_json["result"]["isError"], Value::Bool(true));
+    let err_text = err_json["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        err_text.contains("provide id or project_slug with source_ref"),
+        "unexpected kb_get_doc error text: {err_text}"
+    );
 
     let (status, body) = server
         .send(call_mcp(

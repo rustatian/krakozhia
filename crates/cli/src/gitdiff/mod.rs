@@ -49,8 +49,6 @@ pub struct ReviewOptions {
 /// Collected full-repository snapshot, diff metadata, and Stage 0 inputs ready to upload.
 #[derive(Debug, Clone)]
 pub struct ReviewSnapshot {
-    /// Absolute path to the repository root.
-    pub repo_root: PathBuf,
     /// Project slug.
     pub project: String,
     /// Optional `owner/repo` slug.
@@ -290,7 +288,6 @@ pub async fn collect_review_snapshot(opts: &ReviewOptions) -> Result<ReviewSnaps
     };
 
     Ok(ReviewSnapshot {
-        repo_root,
         project,
         repo_full_name: normalize_repo_full_name(&workspace.repo_full_name),
         title,
@@ -317,12 +314,10 @@ pub fn evaluate_diff_gate(changed_files: &[RevisionChangedFile]) -> AuditManifes
     let mut changed_lines = 0usize;
 
     for file in changed_files {
-        if file.change_type == FileChangeType::Context
-            || matches!(
-                file.omitted_reason.trim(),
-                "lockfile" | "binary" | "submodule"
-            )
-            || is_review_lockfile(&file.path)
+        if matches!(
+            file.omitted_reason.trim(),
+            "lockfile" | "binary" | "submodule"
+        ) || is_review_lockfile(&file.path)
         {
             continue;
         }
