@@ -5,7 +5,7 @@ description: Publish Temporal-native pre-push code reviews via the krakozhia CLI
 
 # Krakozhia Code Reviews
 
-Use the `krakozhia` CLI for code reviews and skills bundle uploads, and `krakozhia` MCP tools for the hybrid knowledge base (8 KB tools at `https://kb.lab.rustatian.me/mcp`). Temporal Frontend gRPC runs at `https://temporal-grpc.lab.rustatian.me` without auth tokens. RustFS S3 runs at `https://s3.lab.rustatian.me` and requires SigV4 credentials (`KRAKOZHIA_S3_ACCESS_KEY` / `KRAKOZHIA_S3_SECRET_KEY` or their `*_FILE` paths) for `review push` and `skills upload`. Run `krakozhia help` or `krakozhia <command> --help` for exact flags.
+Use the `krakozhia` CLI for code reviews and skills bundle uploads, and `krakozhia` MCP tools for the hybrid knowledge base (8 KB tools at `https://kb.lab.rustatian.me/mcp`). Temporal Frontend gRPC runs at `https://temporal-grpc.lab.rustatian.me` without auth tokens. RustFS S3 runs at `https://s3.lab.rustatian.me` and requires SigV4 credentials (`KRAKOZHIA_S3_ACCESS_KEY` / `KRAKOZHIA_S3_SECRET_KEY` or their `*_FILE` paths) for `review push` and `skills upload` (from a non-fish shell such as `zsh`, run those commands via `fish -lc 'krakozhia ...'` so keychain credentials load from `~/.config/fish/config.fish`). Run `krakozhia help` or `krakozhia <command> --help` for exact flags.
 
 ## Review Workflow
 
