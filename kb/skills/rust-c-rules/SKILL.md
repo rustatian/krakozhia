@@ -17,6 +17,7 @@ Read the applicable `SKILL.md` and `references/*.md` files below when touching t
 ## Unsafe, FFI, and Engineering Rules
 
 - Keep Rust modules and functions concise. Split oversized files, long wiring or orchestration functions, and deep `if`/`else` chains into small cohesive modules and typed enums or structs.
+- Replace multi-branch `if`/`else if` chains (or sequential value-equality `if` returns) that dispatch on one expression, string or path literal, enum, numeric range, or small discriminant pair with a `match` expression. Keep `if`/`else if` only for unrelated boolean predicates or lazy fallible parsers, and avoid heap allocations such as `.to_ascii_lowercase()` on hot paths when `eq_ignore_ascii_case` match guards fit.
 - Use `async fn` on concrete `impl` blocks. On `pub trait` methods that require `Send` futures, use `-> impl Future<Output = ...> + Send` until stable Return Type Notation removes the `async_fn_in_trait` lint.
 - Verify `unsafe impl Send`/`Sync` invariants and guard soundness-critical invariants with runtime `assert!`, not `debug_assert!`.
 - For Rust edition 2024 FFI bindings, use `bindgen >= 0.71` (emits `unsafe extern`) and `cbindgen >= 0.28` (supports `#[unsafe(no_mangle)]`).
