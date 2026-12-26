@@ -48,7 +48,7 @@ pub(super) fn write_timeout_json(stdout: &mut (dyn Write + Send), review_id: &st
 pub(super) fn is_human_action_complete(state: &ReviewWorkflowState, ignore_approved: bool) -> bool {
     matches!(
         state.phase,
-        ReviewPhase::FixesApproved | ReviewPhase::Archived | ReviewPhase::Failed
+        ReviewPhase::FixesApproved | ReviewPhase::Failed
     ) || (state.phase == ReviewPhase::Approved && !ignore_approved)
         || state.detail.review.status == ReviewStatus::ChangesRequested
 }

@@ -236,7 +236,6 @@ pub(super) const fn review_status_badge(status: ReviewStatus) -> Badge {
         ReviewStatus::Open => Badge::new("OPEN", FG_ACCENT),
         ReviewStatus::ChangesRequested => Badge::new("CHNG", FG_WARNING),
         ReviewStatus::Approved => Badge::new("APPR", FG_SUCCESS),
-        ReviewStatus::Archived => Badge::new("ARCH", FG_MUTED),
     }
 }
 

@@ -7,8 +7,8 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use crate::state::{AppState, ModalState};
 
 use super::theme::{
-    FG_ACCENT, FG_ERROR, FG_SUCCESS, FG_WARNING, focused_border_style, muted_style, panel_style,
-    render_scrolled_lines, sanitize_terminal_text, truncate_chars, wrap_styled_lines,
+    FG_ACCENT, FG_SUCCESS, FG_WARNING, focused_border_style, muted_style, panel_style,
+    render_scrolled_lines, sanitize_terminal_text, wrap_styled_lines,
 };
 
 pub(super) fn render_modal(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
@@ -21,9 +21,6 @@ pub(super) fn render_modal(frame: &mut Frame<'_>, area: Rect, state: &AppState) 
 
     match modal {
         ModalState::Help => render_help(frame, area),
-        ModalState::ConfirmDelete { review_id, title } => {
-            render_confirm_delete(frame, area, review_id, title);
-        }
         ModalState::Search { query } => render_search(frame, area, query),
         ModalState::ConfirmSendConfirmed(payload) => render_confirm_send_confirmed(
             frame,
@@ -94,8 +91,7 @@ fn render_help(frame: &mut Frame<'_>, area: Rect) {
         heading("Inbox"),
         Line::from("  Tab/h/l: Status   /: Filter"),
         Line::from("  j/k: Move   Enter: Open"),
-        Line::from("  a: Approve   A: Archive"),
-        Line::from("  x: Cancel   D: Del"),
+        Line::from("  a: Approve   x: Cancel"),
     ];
     let right = vec![
         heading("1:Graph"),
@@ -118,32 +114,6 @@ fn render_help(frame: &mut Frame<'_>, area: Rect) {
         .split(inner);
     frame.render_widget(Paragraph::new(left).wrap(Wrap { trim: false }), cols[0]);
     frame.render_widget(Paragraph::new(right).wrap(Wrap { trim: false }), cols[1]);
-}
-
-fn render_confirm_delete(frame: &mut Frame<'_>, area: Rect, review_id: &str, title: &str) {
-    let inner = modal_frame(frame, area, 64, 36, "Delete Review");
-    let lines = vec![
-        Line::from(Span::styled(
-            "Terminate this review workflow?",
-            Style::new().fg(FG_ERROR).add_modifier(Modifier::BOLD),
-        )),
-        Line::default(),
-        Line::from(format!(
-            "{} ({})",
-            truncate_chars(title, 48),
-            sanitize_terminal_text(review_id)
-        )),
-        Line::from(Span::styled(
-            "Snapshots in RustFS expire automatically after 14 days.",
-            muted_style(),
-        )),
-        Line::default(),
-        Line::from(Span::styled(
-            "[y / Enter: Terminate]   [n / Esc: Cancel]",
-            muted_style(),
-        )),
-    ];
-    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }
 
 fn render_search(frame: &mut Frame<'_>, area: Rect, query: &str) {

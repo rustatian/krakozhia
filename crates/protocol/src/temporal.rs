@@ -93,8 +93,6 @@ pub enum ReviewPhase {
     FixesApproved,
     /// Review is approved and workflow completed.
     Approved,
-    /// Review is archived and workflow completed.
-    Archived,
     /// Latest audit failed terminally.
     Failed,
 }
@@ -105,7 +103,6 @@ impl_str_enum!(ReviewPhase, "review phase", {
     AwaitingHuman => "awaiting_human",
     FixesApproved => "fixes_approved",
     Approved => "approved",
-    Archived => "archived",
     Failed => "failed",
 });
 
@@ -479,7 +476,7 @@ pub struct ReviewWorkflowState {
     pub phase: ReviewPhase,
 }
 
-/// Output returned when `ReviewWorkflow` closes (`Approved` or `Archived`).
+/// Output returned when `ReviewWorkflow` closes (`Approved`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewWorkflowOutput {
     pub review_id: String,

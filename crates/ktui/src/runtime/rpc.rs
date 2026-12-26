@@ -223,21 +223,6 @@ pub(super) fn dispatch_effects(
                         .await;
                 });
             }
-            RuntimeEffect::DeleteReview { review_id } => {
-                let Some(client) = require_client(state, ctx) else {
-                    continue;
-                };
-                let tx = ctx.action_tx.clone();
-                tokio::spawn(async move {
-                    let result = client
-                        .terminate_review(&review_id, "deleted from ktui")
-                        .await
-                        .map_err(|e| e.to_string());
-                    let _ = tx
-                        .send(ActionResult::DeletedReview { review_id, result })
-                        .await;
-                });
-            }
             RuntimeEffect::CancelAudit {
                 review_id,
                 audit_id,
@@ -435,17 +420,6 @@ pub(super) fn apply_action_result(
                     state.apply_review_detail(wf_state.detail);
                 }
                 state.set_toast(ToastLevel::Success, message);
-                spawn_inbox_refresh(ctx, InboxRefreshTrigger::StateChanged, DEFAULT_LIST_LIMIT);
-            }
-            Err(err) => state.set_toast(ToastLevel::Error, err),
-        },
-        ActionResult::DeletedReview { review_id, result } => match result {
-            Ok(()) => {
-                if state.clear_deleted_review(&review_id) {
-                    ctx.review_fetch_seq = ctx.review_fetch_seq.wrapping_add(1);
-                    ctx.detail_poll_in_flight = false;
-                }
-                state.set_toast(ToastLevel::Info, "Review deleted.");
                 spawn_inbox_refresh(ctx, InboxRefreshTrigger::StateChanged, DEFAULT_LIST_LIMIT);
             }
             Err(err) => state.set_toast(ToastLevel::Error, err),

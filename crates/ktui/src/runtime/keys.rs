@@ -83,13 +83,6 @@ fn handle_modal_key(state: &mut AppState, key: KeyEvent, effects: &mut Vec<Runti
             KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('?') => {}
             _ => state.modal = Some(ModalState::Help),
         },
-        ModalState::ConfirmDelete { review_id, title } => match key.code {
-            KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
-                effects.push(RuntimeEffect::DeleteReview { review_id });
-            }
-            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {}
-            _ => state.modal = Some(ModalState::ConfirmDelete { review_id, title }),
-        },
         ModalState::Search { mut query } => match key.code {
             KeyCode::Esc => {
                 state.inbox.search_query.clear();
@@ -202,17 +195,6 @@ fn handle_inbox_key(state: &mut AppState, key: KeyEvent, effects: &mut Vec<Runti
                 });
             }
         }
-        KeyCode::Char('A') => {
-            if closed {
-                state.set_toast(ToastLevel::Info, "Review is already closed.");
-            } else {
-                effects.push(RuntimeEffect::UpdateReviewStatus {
-                    review_id: summary.review.id.clone(),
-                    status: ReviewStatus::Archived,
-                    expected_revision: summary.review.current_revision,
-                });
-            }
-        }
         KeyCode::Char('x') => {
             if closed {
                 state.set_toast(
@@ -229,19 +211,6 @@ fn handle_inbox_key(state: &mut AppState, key: KeyEvent, effects: &mut Vec<Runti
                 });
             } else {
                 state.set_toast(ToastLevel::Info, "No running audit to cancel.");
-            }
-        }
-        KeyCode::Char('D') => {
-            if closed {
-                state.set_toast(
-                    ToastLevel::Info,
-                    "Workflow is already completed. RustFS snapshots expire automatically after 14 days.",
-                );
-            } else {
-                state.modal = Some(ModalState::ConfirmDelete {
-                    review_id: summary.review.id.clone(),
-                    title: summary.review.title.clone(),
-                });
             }
         }
         _ => {}
@@ -570,15 +539,23 @@ mod tests {
             }]
         );
 
+        assert!(handle_key_event(&mut running, key(KeyCode::Char('A'))).is_empty());
+        assert!(handle_key_event(&mut running, key(KeyCode::Char('D'))).is_empty());
+        assert!(running.modal.is_none());
+        assert!(running.toast.is_none());
+
         let mut closed = make_inbox(ReviewStatus::Approved, None);
         closed.inbox.set_status_filter(InboxStatusFilter::Approved);
+        assert!(handle_key_event(&mut closed, key(KeyCode::Char('A'))).is_empty());
         assert!(handle_key_event(&mut closed, key(KeyCode::Char('D'))).is_empty());
         assert!(closed.modal.is_none());
+        assert!(closed.toast.is_none());
+        assert!(handle_key_event(&mut closed, key(KeyCode::Char('a'))).is_empty());
         assert!(
             closed
                 .toast
                 .as_ref()
-                .is_some_and(|t| t.message.contains("14 days"))
+                .is_some_and(|t| t.message == "Review is already closed.")
         );
 
         let mut tabs = make_inbox(ReviewStatus::Open, None);
@@ -591,6 +568,13 @@ mod tests {
             vec![RuntimeEffect::RefreshCompleted]
         );
         assert_eq!(tabs.inbox.status_filter, InboxStatusFilter::Approved);
+        assert_eq!(
+            handle_key_event(&mut tabs, key(KeyCode::Tab)),
+            vec![RuntimeEffect::RefreshCompleted]
+        );
+        assert_eq!(tabs.inbox.status_filter, InboxStatusFilter::All);
+        assert!(handle_key_event(&mut tabs, key(KeyCode::Tab)).is_empty());
+        assert_eq!(tabs.inbox.status_filter, InboxStatusFilter::Active);
     }
 
     #[test]

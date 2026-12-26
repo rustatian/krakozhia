@@ -5,14 +5,11 @@ use std::str::FromStr;
 use futures::StreamExt as _;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use temporalio_client::errors::{
-    WorkflowInteractionError, WorkflowQueryError, WorkflowStartError, WorkflowUpdateError,
-};
+use temporalio_client::errors::{WorkflowQueryError, WorkflowStartError, WorkflowUpdateError};
 use temporalio_client::{
     Client, ClientOptions, Connection, ConnectionOptions, TlsOptions, UntypedQuery, UntypedUpdate,
     UntypedWorkflow, Url, WorkflowExecuteUpdateOptions, WorkflowIdConflictPolicy,
     WorkflowIdReusePolicy, WorkflowListOptions, WorkflowQueryOptions, WorkflowStartOptions,
-    WorkflowTerminateOptions,
 };
 use temporalio_common::MemoValues;
 use temporalio_common::data_converters::{
@@ -41,9 +38,9 @@ pub enum ReviewListScope {
     /// Include only currently running workflows.
     #[default]
     RunningOnly,
-    /// Include only normally completed (`approved`/`archived`) workflows.
+    /// Include only normally completed (`approved`) workflows.
     CompletedOnly,
-    /// Include running and normally completed (`approved`/`archived`) workflows.
+    /// Include running and normally completed (`approved`) workflows.
     RunningAndCompleted,
 }
 
@@ -298,7 +295,7 @@ impl ReviewTemporalClient {
             .await
     }
 
-    /// Transitions the review lifecycle status (approve, archive, reopen, or request changes).
+    /// Transitions the review lifecycle status (approve, reopen, or request changes).
     pub async fn update_status(
         &self,
         review_id: &str,
@@ -315,25 +312,6 @@ impl ReviewTemporalClient {
     ) -> Result<ReviewWorkflowState, TemporalClientError> {
         self.exec_update(review_id, UPDATE_CANCEL_AUDIT, input)
             .await
-    }
-
-    /// Terminates a review workflow permanently.
-    pub async fn terminate_review(
-        &self,
-        review_id: &str,
-        reason: &str,
-    ) -> Result<(), TemporalClientError> {
-        let wf_id = review_workflow_id(review_id)?;
-        let handle = self
-            .client
-            .get_workflow_handle::<UntypedWorkflow>(wf_id.clone());
-        let opts = WorkflowTerminateOptions::builder()
-            .reason(reason.to_string())
-            .build();
-        handle
-            .terminate(opts)
-            .await
-            .map_err(|err| map_interaction_error(&wf_id, err))
     }
 
     async fn exec_update<T, R>(
@@ -430,19 +408,6 @@ fn map_update_error(wf_id: &str, err: WorkflowUpdateError) -> TemporalClientErro
         }
         WorkflowUpdateError::PayloadConversion(e) => TemporalClientError::Payload(e.to_string()),
         WorkflowUpdateError::Rpc(status) => map_grpc_status(
-            wf_id,
-            status.code() as i32,
-            status.message(),
-            status.to_string(),
-        ),
-        other => TemporalClientError::Rpc(other.to_string()),
-    }
-}
-
-fn map_interaction_error(wf_id: &str, err: WorkflowInteractionError) -> TemporalClientError {
-    match err {
-        WorkflowInteractionError::NotFound(_) => TemporalClientError::NotFound(wf_id.to_string()),
-        WorkflowInteractionError::Rpc(status) => map_grpc_status(
             wf_id,
             status.code() as i32,
             status.message(),
