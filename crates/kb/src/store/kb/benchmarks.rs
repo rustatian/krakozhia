@@ -49,7 +49,7 @@ impl Store {
         .fetch_one(&self.pool)
         .await
         .map_err(|err| map_missing_project_fk(err, &project_slug))?;
-        decode_benchmark_row(row)
+        Ok(decode_benchmark_row(row))
     }
 
     /// Queries benchmarks with optional filtering and baseline metric comparisons.
@@ -92,10 +92,7 @@ impl Store {
         .bind(limit)
         .fetch_all(&self.pool)
         .await?;
-        let benchmarks: Vec<KbBenchmark> = rows
-            .into_iter()
-            .map(decode_benchmark_row)
-            .collect::<Result<_, _>>()?;
+        let benchmarks: Vec<KbBenchmark> = rows.into_iter().map(decode_benchmark_row).collect();
 
         let baseline = if let Some(raw_id) = baseline_id {
             let uuid = Uuid::parse_str(raw_id).map_err(|_| {
@@ -116,7 +113,7 @@ impl Store {
                     "baseline benchmark \"{uuid}\" in project \"{project_slug}\" not found"
                 ))
             })?;
-            Some(decode_benchmark_row(row)?)
+            Some(decode_benchmark_row(row))
         } else if let Some(sha) = baseline_commit_sha {
             let row = sqlx::query(
                 "SELECT id, project_slug, suite, name, commit_sha, branch, env_label,
@@ -142,7 +139,7 @@ impl Store {
                     "baseline benchmark for commit \"{sha}\" in project \"{project_slug}\" not found"
                 ))
             })?;
-            Some(decode_benchmark_row(row)?)
+            Some(decode_benchmark_row(row))
         } else {
             None
         };
@@ -165,11 +162,11 @@ impl Store {
     }
 }
 
-fn decode_benchmark_row(row: PgRow) -> Result<KbBenchmark, StoreError> {
+fn decode_benchmark_row(row: PgRow) -> KbBenchmark {
     let id: Uuid = row.get("id");
     let metrics_json: sqlx::types::Json<Value> = row.get("metrics_json");
     let params_json: sqlx::types::Json<Value> = row.get("params_json");
-    Ok(KbBenchmark {
+    KbBenchmark {
         id: id.to_string(),
         project_slug: row.get("project_slug"),
         suite: row.get("suite"),
@@ -181,5 +178,5 @@ fn decode_benchmark_row(row: PgRow) -> Result<KbBenchmark, StoreError> {
         params_json: params_json.0,
         notes_md: row.get("notes_md"),
         recorded_at: row.get("recorded_at"),
-    })
+    }
 }

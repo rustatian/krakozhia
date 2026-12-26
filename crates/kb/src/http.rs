@@ -9,7 +9,7 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 use tower_http::compression::CompressionLayer;
 use tower_http::compression::predicate::{NotForContentType, Predicate as _, SizeAbove};
@@ -22,27 +22,20 @@ use crate::mcp::streamable_http_service;
 use crate::metrics::{MetricsRegistry, PROMETHEUS_CONTENT_TYPE};
 
 /// Maximum HTTP request body size accepted by `krakozhia-kb` (4 MiB).
-pub const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
 
-/// Health endpoint response payload.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HealthResponse {
-    /// Overall service health (`ok` or `unavailable`).
-    pub status: String,
-    /// Database health check status string.
-    pub database: String,
+#[derive(Serialize)]
+struct HealthResponse {
+    status: &'static str,
+    database: String,
 }
 
-/// Shared dependencies injected into KB HTTP and MCP handlers.
+/// Shared dependencies injected into HTTP and MCP handlers.
 #[derive(Clone)]
 pub struct AppState {
-    /// PostgreSQL store handle for the 4 KB tables.
     pub store: Store,
-    /// Prometheus HTTP request counter registry.
     pub metrics: Arc<MetricsRegistry>,
-    /// Gemini Embedding 2 client for knowledge base indexing and search.
     pub embedder: Arc<GeminiEmbedder>,
-    /// Server build version string.
     pub version: String,
 }
 
@@ -55,6 +48,7 @@ pub fn build_router_with_shutdown(state: AppState, mcp_shutdown: CancellationTok
         .route("/healthz", get(handle_healthz))
         .route("/metrics", get(handle_metrics))
         .route_service("/mcp", mcp_service)
+        // Enforce the body size limit before and after gzip decompression.
         .layer(RequestBodyLimitLayer::new(MAX_HTTP_BODY_BYTES))
         .layer(RequestDecompressionLayer::new().gzip(true))
         .layer(RequestBodyLimitLayer::new(MAX_HTTP_BODY_BYTES))
@@ -71,39 +65,34 @@ pub fn build_router_with_shutdown(state: AppState, mcp_shutdown: CancellationTok
 }
 
 async fn metrics_middleware(State(state): State<AppState>, req: Request, next: Next) -> Response {
-    let route = req
-        .extensions()
-        .get::<MatchedPath>()
-        .map_or_else(|| "unmatched".to_string(), |p| p.as_str().to_string());
+    let matched = req.extensions().get::<MatchedPath>().cloned();
     let response = next.run(req).await;
-    state.metrics.inc_http(&route, response.status().as_u16());
+    let route = matched.as_ref().map_or("unmatched", MatchedPath::as_str);
+    state.metrics.inc_http(route, response.status().as_u16());
     response
 }
 
 async fn handle_healthz(State(state): State<AppState>) -> (StatusCode, Json<HealthResponse>) {
-    match tokio::time::timeout(Duration::from_secs(3), state.store.ping()).await {
-        Ok(Ok(())) => (
-            StatusCode::OK,
-            Json(HealthResponse {
-                status: "ok".to_string(),
-                database: "ok".to_string(),
-            }),
-        ),
-        Ok(Err(err)) => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(HealthResponse {
-                status: "unavailable".to_string(),
-                database: err.to_string(),
-            }),
-        ),
-        Err(_) => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(HealthResponse {
-                status: "unavailable".to_string(),
-                database: "database ping timed out".to_string(),
-            }),
-        ),
-    }
+    let database = match tokio::time::timeout(Duration::from_secs(3), state.store.ping()).await {
+        Ok(Ok(())) => {
+            return (
+                StatusCode::OK,
+                Json(HealthResponse {
+                    status: "ok",
+                    database: "ok".to_string(),
+                }),
+            );
+        }
+        Ok(Err(err)) => err.to_string(),
+        Err(_) => "database ping timed out".to_string(),
+    };
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(HealthResponse {
+            status: "unavailable",
+            database,
+        }),
+    )
 }
 
 async fn handle_metrics(State(state): State<AppState>) -> Response {

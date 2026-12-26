@@ -1,10 +1,11 @@
-//! Stateless `rmcp 3.17.0` Streamable HTTP MCP server exposing 8 knowledge base tools.
+//! Stateless `rmcp` Streamable HTTP MCP server exposing 8 knowledge base tools.
 
 use std::sync::Arc;
 
 use krakozhia_protocol::kb::{
-    GetKbDocRequest, KbSearchRequest, ListKbDocsRequest, ListKbProjectsRequest,
-    QueryKbBenchmarksRequest, RecordKbBenchmarkRequest, SaveKbDocRequest, UpsertKbProjectRequest,
+    GetKbDocRequest, KbListDocsResponse, KbListProjectsResponse, KbSearchRequest,
+    ListKbDocsRequest, ListKbProjectsRequest, QueryKbBenchmarksRequest, RecordKbBenchmarkRequest,
+    SaveKbDocRequest, UpsertKbProjectRequest,
 };
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
@@ -14,11 +15,11 @@ use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, Stream
 use rmcp::{ErrorData as McpError, ServerHandler, tool, tool_handler, tool_router};
 use serde::Serialize;
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
 use crate::StoreError;
 use crate::http::{AppState, MAX_HTTP_BODY_BYTES};
-
-mod kb_tools;
+use crate::store::kb::normalize_optional_trimmed;
 
 /// MCP server handler exposing 8 knowledge base tools.
 #[derive(Clone)]
@@ -27,18 +28,8 @@ pub struct KbMcpServer {
     tool_router: ToolRouter<Self>,
 }
 
-impl KbMcpServer {
-    /// Builds a new MCP handler backed by `state`.
-    pub fn new(state: AppState) -> Self {
-        Self {
-            state,
-            tool_router: Self::tool_router(),
-        }
-    }
-}
-
-/// Builds a stateless `rmcp 3.17.0` Streamable HTTP service mounted at `/mcp`.
-pub fn streamable_http_service(
+/// Builds a stateless `rmcp` Streamable HTTP service mounted at `/mcp`.
+pub(crate) fn streamable_http_service(
     state: AppState,
     cancellation_token: CancellationToken,
 ) -> StreamableHttpService<KbMcpServer, NeverSessionManager> {
@@ -49,7 +40,12 @@ pub fn streamable_http_service(
         .with_max_request_body_bytes(MAX_HTTP_BODY_BYTES)
         .with_cancellation_token(cancellation_token);
     StreamableHttpService::new(
-        move || Ok(KbMcpServer::new(state.clone())),
+        move || {
+            Ok(KbMcpServer {
+                state: state.clone(),
+                tool_router: KbMcpServer::tool_router(),
+            })
+        },
         Arc::new(NeverSessionManager::default()),
         config,
     )
@@ -65,7 +61,13 @@ impl KbMcpServer {
         &self,
         Parameters(req): Parameters<ListKbProjectsRequest>,
     ) -> Result<CallToolResult, McpError> {
-        kb_tools::list_projects(&self.state, req).await
+        tool_result(
+            self.state
+                .store
+                .list_kb_projects(req.parent_slug.as_deref())
+                .await
+                .map(|projects| KbListProjectsResponse { projects }),
+        )
     }
 
     #[tool(
@@ -76,7 +78,7 @@ impl KbMcpServer {
         &self,
         Parameters(req): Parameters<UpsertKbProjectRequest>,
     ) -> Result<CallToolResult, McpError> {
-        kb_tools::upsert_project(&self.state, req).await
+        tool_result(self.state.store.upsert_kb_project(&req).await)
     }
 
     #[tool(
@@ -87,7 +89,7 @@ impl KbMcpServer {
         &self,
         Parameters(req): Parameters<SaveKbDocRequest>,
     ) -> Result<CallToolResult, McpError> {
-        kb_tools::save_doc(&self.state, req).await
+        tool_result(crate::save_document(&self.state.store, &self.state.embedder, &req).await)
     }
 
     #[tool(
@@ -98,7 +100,38 @@ impl KbMcpServer {
         &self,
         Parameters(req): Parameters<GetKbDocRequest>,
     ) -> Result<CallToolResult, McpError> {
-        kb_tools::get_doc(&self.state, req).await
+        let id = normalize_optional_trimmed(req.id.as_deref());
+        let project_slug = normalize_optional_trimmed(req.project_slug.as_deref());
+        let source_ref = normalize_optional_trimmed(req.source_ref.as_deref());
+
+        let res = match (id, project_slug, source_ref) {
+            (Some(_), Some(_), _) | (Some(_), _, Some(_)) => {
+                return Ok(tool_error(
+                    "specify either id or project_slug with source_ref, not both",
+                ));
+            }
+            (Some(raw_id), None, None) => {
+                let Ok(doc_id) = Uuid::parse_str(raw_id) else {
+                    return Ok(tool_error("invalid document id"));
+                };
+                self.state.store.get_kb_document_by_id(doc_id).await
+            }
+            (None, Some(project_slug), Some(source_ref)) => {
+                self.state
+                    .store
+                    .get_kb_document_by_source_ref(project_slug, source_ref)
+                    .await
+            }
+            (None, None, Some(_)) => {
+                return Ok(tool_error(
+                    "project_slug is required when fetching by source_ref",
+                ));
+            }
+            (None, _, None) => {
+                return Ok(tool_error("provide id or project_slug with source_ref"));
+            }
+        };
+        tool_result(res)
     }
 
     #[tool(
@@ -109,7 +142,13 @@ impl KbMcpServer {
         &self,
         Parameters(req): Parameters<ListKbDocsRequest>,
     ) -> Result<CallToolResult, McpError> {
-        kb_tools::list_docs(&self.state, req).await
+        tool_result(
+            self.state
+                .store
+                .list_kb_documents(&req)
+                .await
+                .map(|documents| KbListDocsResponse { documents }),
+        )
     }
 
     #[tool(
@@ -120,7 +159,7 @@ impl KbMcpServer {
         &self,
         Parameters(req): Parameters<KbSearchRequest>,
     ) -> Result<CallToolResult, McpError> {
-        kb_tools::search(&self.state, req).await
+        tool_result(crate::search_documents(&self.state.store, &self.state.embedder, &req).await)
     }
 
     #[tool(
@@ -131,7 +170,7 @@ impl KbMcpServer {
         &self,
         Parameters(req): Parameters<RecordKbBenchmarkRequest>,
     ) -> Result<CallToolResult, McpError> {
-        kb_tools::record_benchmark(&self.state, req).await
+        tool_result(self.state.store.record_kb_benchmark(&req).await)
     }
 
     #[tool(
@@ -142,7 +181,7 @@ impl KbMcpServer {
         &self,
         Parameters(req): Parameters<QueryKbBenchmarksRequest>,
     ) -> Result<CallToolResult, McpError> {
-        kb_tools::query_benchmarks(&self.state, req).await
+        tool_result(self.state.store.query_kb_benchmarks(&req).await)
     }
 }
 
@@ -154,17 +193,18 @@ impl ServerHandler for KbMcpServer {
     }
 }
 
-pub(super) fn structured_ok<T: Serialize>(value: &T) -> Result<CallToolResult, McpError> {
-    let json = serde_json::to_value(value).map_err(|err| {
-        McpError::internal_error(format!("failed to serialize tool response: {err}"), None)
-    })?;
-    Ok(CallToolResult::structured(json))
+fn tool_result<T: Serialize>(res: Result<T, StoreError>) -> Result<CallToolResult, McpError> {
+    match res {
+        Ok(value) => {
+            let json = serde_json::to_value(value).map_err(|err| {
+                McpError::internal_error(format!("failed to serialize tool response: {err}"), None)
+            })?;
+            Ok(CallToolResult::structured(json))
+        }
+        Err(err) => Ok(tool_error(err.client_message())),
+    }
 }
 
-pub(super) fn tool_error(message: impl Into<String>) -> CallToolResult {
+fn tool_error(message: impl Into<String>) -> CallToolResult {
     CallToolResult::error(vec![ContentBlock::text(message.into())])
-}
-
-pub(super) fn store_tool_error(err: StoreError) -> CallToolResult {
-    tool_error(err.to_api_error().message)
 }

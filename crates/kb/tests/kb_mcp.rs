@@ -21,6 +21,17 @@ use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+struct TestResponse {
+    status: StatusCode,
+    body: Vec<u8>,
+}
+
+impl TestResponse {
+    fn json(&self) -> Value {
+        serde_json::from_slice(&self.body).unwrap()
+    }
+}
+
 struct TestServer {
     addr: std::net::SocketAddr,
     client: reqwest::Client,
@@ -48,7 +59,7 @@ impl TestServer {
         }
     }
 
-    async fn send(&self, req: Request<Body>) -> (StatusCode, Vec<u8>) {
+    async fn send(&self, req: Request<Body>) -> TestResponse {
         let url = format!("http://{}{}", self.addr, req.uri());
         let mut builder = self.client.request(req.method().clone(), url);
         for (k, v) in req.headers() {
@@ -60,8 +71,8 @@ impl TestServer {
         }
         let resp = builder.send().await.unwrap();
         let status = resp.status();
-        let bytes = resp.bytes().await.unwrap().to_vec();
-        (status, bytes)
+        let body = resp.bytes().await.unwrap().to_vec();
+        TestResponse { status, body }
     }
 
     async fn stop(mut self) {
@@ -136,17 +147,20 @@ async fn kb_store_hybrid_search_batch_chunks_hierarchy_and_benchmarks() {
             .is_err()
     );
 
+    let search_tags = vec!["search".to_string()];
+    let rrf_tags = vec!["rrf".to_string()];
+
     let doc = db
         .store
         .upsert_kb_document_with_chunks(KbDocUpsertInput {
-            project_slug: "child".to_string(),
+            project_slug: "child",
             kind: KbDocumentKind::Doc,
-            title: "Vector Routing".to_string(),
-            source_ref: "arch/vector".to_string(),
+            title: "Vector Routing",
+            source_ref: "arch/vector",
             body_md: "Hybrid RRF fuses pgvector HNSW with tsvector FTS and trigram fallback.",
-            tags: vec!["search".to_string()],
-            content_sha256: "deadbeef".to_string(),
-            embedding_model: "gemini-embedding-2".to_string(),
+            tags: &search_tags,
+            content_sha256: "deadbeef",
+            embedding_model: "gemini-embedding-2",
             chunks: vec![KbChunkWrite {
                 chunk_index: 0,
                 heading: "Routing".to_string(),
@@ -158,7 +172,7 @@ async fn kb_store_hybrid_search_batch_chunks_hierarchy_and_benchmarks() {
         .await
         .unwrap();
 
-    // Unchanged metadata update preserves chunks and embeddings without re-embedding.
+    // Unchanged metadata update keeps chunks and embeddings without re-embedding.
     let existing = db
         .store
         .find_kb_document_for_reembed_check("child", "arch/vector")
@@ -179,18 +193,18 @@ async fn kb_store_hybrid_search_batch_chunks_hierarchy_and_benchmarks() {
     assert_eq!(unchanged.embedded_chunks, 1);
     assert_eq!(unchanged.document.kind, KbDocumentKind::Note);
 
-    // Multi-chunk UNNEST insert with two embedded chunks (to exercise per-doc dedup) plus one NULL-embedding chunk.
+    // Multi-chunk UNNEST insert with two embedded chunks and one NULL-embedding chunk.
     let vec_only_doc = db
         .store
         .upsert_kb_document_with_chunks(KbDocUpsertInput {
-            project_slug: "child".to_string(),
+            project_slug: "child",
             kind: KbDocumentKind::Note,
-            title: "Semantic Cluster".to_string(),
-            source_ref: "arch/semantic".to_string(),
+            title: "Semantic Cluster",
+            source_ref: "arch/semantic",
             body_md: "Completely unrelated lexical tokens alpha beta gamma.",
-            tags: vec!["rrf".to_string()],
-            content_sha256: "vecsha".to_string(),
-            embedding_model: "gemini-embedding-2".to_string(),
+            tags: &rrf_tags,
+            content_sha256: "vecsha",
+            embedding_model: "gemini-embedding-2",
             chunks: vec![
                 KbChunkWrite {
                     chunk_index: 0,
@@ -216,7 +230,7 @@ async fn kb_store_hybrid_search_batch_chunks_hierarchy_and_benchmarks() {
         .await
         .unwrap();
 
-    // Confirm all 3 chunks (2 embedded, 1 NULL) persisted in kb_chunks.
+    // Confirm all 3 chunks (2 embedded, 1 NULL) are stored in kb_chunks.
     let (total_chunks, embedded_chunks): (i64, i64) =
         sqlx::query_as("SELECT COUNT(*), COUNT(embedding) FROM kb_chunks WHERE doc_id = $1::uuid")
             .bind(&vec_only_doc.id)
@@ -228,14 +242,14 @@ async fn kb_store_hybrid_search_batch_chunks_hierarchy_and_benchmarks() {
     let trgm_doc = db
         .store
         .upsert_kb_document_with_chunks(KbDocUpsertInput {
-            project_slug: "child".to_string(),
+            project_slug: "child",
             kind: KbDocumentKind::Note,
-            title: "Trigram Target".to_string(),
-            source_ref: "arch/trgm".to_string(),
+            title: "Trigram Target",
+            source_ref: "arch/trgm",
             body_md: "Kubernetes statefulset rollout configuration.",
-            tags: vec!["rrf".to_string()],
-            content_sha256: "trgmsha".to_string(),
-            embedding_model: String::new(),
+            tags: &rrf_tags,
+            content_sha256: "trgmsha",
+            embedding_model: "",
             chunks: vec![KbChunkWrite {
                 chunk_index: 0,
                 heading: "Rollout".to_string(),
@@ -249,14 +263,14 @@ async fn kb_store_hybrid_search_batch_chunks_hierarchy_and_benchmarks() {
     // 1. Vector-only query matches both embedded chunks of vec_only_doc and deduplicates to Chunk Zero.
     let vec_hits = db
         .store
-        .search_kb(&KbSearchParams {
-            query: "zzzznomatchword".to_string(),
+        .search_kb(KbSearchParams {
+            query: "zzzznomatchword",
             query_embedding: Some(unit_embedding(7)),
-            project_slug: Some("root".to_string()),
+            project_slug: Some("root"),
             include_parents: false,
             include_children: true,
             kind: Some(KbDocumentKind::Note),
-            tags: vec!["rrf".to_string()],
+            tags: &rrf_tags,
             limit: 5,
         })
         .await
@@ -269,14 +283,14 @@ async fn kb_store_hybrid_search_batch_chunks_hierarchy_and_benchmarks() {
     // Confirm NULL-embedding Chunk Two is searchable via FTS.
     let null_chunk_hits = db
         .store
-        .search_kb(&KbSearchParams {
-            query: "quuxdedup".to_string(),
+        .search_kb(KbSearchParams {
+            query: "quuxdedup",
             query_embedding: None,
-            project_slug: Some("root".to_string()),
+            project_slug: Some("root"),
             include_parents: false,
             include_children: true,
             kind: Some(KbDocumentKind::Note),
-            tags: vec!["rrf".to_string()],
+            tags: &rrf_tags,
             limit: 5,
         })
         .await
@@ -288,14 +302,14 @@ async fn kb_store_hybrid_search_batch_chunks_hierarchy_and_benchmarks() {
     // 2. Typo query triggers pg_trgm fallback.
     let trgm_hits = db
         .store
-        .search_kb(&KbSearchParams {
-            query: "kubernetis statefulset".to_string(),
+        .search_kb(KbSearchParams {
+            query: "kubernetis statefulset",
             query_embedding: None,
-            project_slug: Some("root".to_string()),
+            project_slug: Some("root"),
             include_parents: false,
             include_children: true,
             kind: Some(KbDocumentKind::Note),
-            tags: vec!["rrf".to_string()],
+            tags: &rrf_tags,
             limit: 5,
         })
         .await
@@ -306,14 +320,14 @@ async fn kb_store_hybrid_search_batch_chunks_hierarchy_and_benchmarks() {
     // 3. Stemmed FTS query matches `doc`.
     let fts_hits = db
         .store
-        .search_kb(&KbSearchParams {
-            query: "trigrams".to_string(),
+        .search_kb(KbSearchParams {
+            query: "trigrams",
             query_embedding: None,
-            project_slug: Some("root".to_string()),
+            project_slug: Some("root"),
             include_parents: false,
             include_children: true,
             kind: Some(KbDocumentKind::Note),
-            tags: vec!["rrf".to_string()],
+            tags: &rrf_tags,
             limit: 5,
         })
         .await
@@ -438,7 +452,7 @@ async fn kb_mcp_all_tools_reembed_skip_healthz_metrics_and_no_rest_routes() {
     };
 
     // Legacy REST routes must return 404.
-    let (rest_status, _) = server
+    let rest_resp = server
         .send(
             Request::builder()
                 .method("GET")
@@ -447,12 +461,12 @@ async fn kb_mcp_all_tools_reembed_skip_healthz_metrics_and_no_rest_routes() {
                 .unwrap(),
         )
         .await;
-    assert_eq!(rest_status, StatusCode::NOT_FOUND);
+    assert_eq!(rest_resp.status, StatusCode::NOT_FOUND);
 
     // 1. tools/list exposes all 8 KB MCP tools.
-    let (status, list_body) = server.send(call_mcp(1, "tools/list", json!({}))).await;
-    assert_eq!(status, StatusCode::OK);
-    let list_json: Value = serde_json::from_slice(&list_body).unwrap();
+    let list_resp = server.send(call_mcp(1, "tools/list", json!({}))).await;
+    assert_eq!(list_resp.status, StatusCode::OK);
+    let list_json = list_resp.json();
     let mut tool_names: Vec<&str> = list_json["result"]["tools"]
         .as_array()
         .unwrap()
@@ -475,7 +489,7 @@ async fn kb_mcp_all_tools_reembed_skip_healthz_metrics_and_no_rest_routes() {
     );
 
     // 2. kb_upsert_project and kb_list_projects.
-    let (status, body) = server
+    let resp = server
         .send(call_mcp(
             2,
             "tools/call",
@@ -485,23 +499,19 @@ async fn kb_mcp_all_tools_reembed_skip_healthz_metrics_and_no_rest_routes() {
             }),
         ))
         .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(
-        serde_json::from_slice::<Value>(&body).unwrap()["result"]["isError"],
-        Value::Bool(false)
-    );
+    assert_eq!(resp.status, StatusCode::OK);
+    assert_eq!(resp.json()["result"]["isError"], Value::Bool(false));
 
-    let (status, body) = server
+    let resp = server
         .send(call_mcp(
             3,
             "tools/call",
             json!({ "name": "kb_list_projects", "arguments": {} }),
         ))
         .await;
-    assert_eq!(status, StatusCode::OK);
-    let projs: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(resp.status, StatusCode::OK);
     assert_eq!(
-        projs["result"]["structuredContent"]["projects"]
+        resp.json()["result"]["structuredContent"]["projects"]
             .as_array()
             .unwrap()
             .len(),
@@ -517,41 +527,40 @@ async fn kb_mcp_all_tools_reembed_skip_healthz_metrics_and_no_rest_routes() {
         "body_md": "# Vector\nSemantic search backed by pgvector HNSW.\n",
         "tags": ["vector"]
     });
-    let (status, body) = server
+    let resp = server
         .send(call_mcp(
             4,
             "tools/call",
             json!({ "name": "kb_save_doc", "arguments": save_args }),
         ))
         .await;
-    assert_eq!(status, StatusCode::OK);
-    let saved1: Value = serde_json::from_slice(&body).unwrap();
-    let doc_id = saved1["result"]["structuredContent"]["document"]["id"]
+    assert_eq!(resp.status, StatusCode::OK);
+    let doc_id = resp.json()["result"]["structuredContent"]["document"]["id"]
         .as_str()
         .unwrap()
         .to_string();
     assert_eq!(embed_calls.load(Ordering::SeqCst), 1);
 
-    let (status, _) = server
+    let resp = server
         .send(call_mcp(
             5,
             "tools/call",
             json!({ "name": "kb_save_doc", "arguments": save_args }),
         ))
         .await;
-    assert_eq!(status, StatusCode::OK);
+    assert_eq!(resp.status, StatusCode::OK);
     assert_eq!(embed_calls.load(Ordering::SeqCst), 1);
 
     // 4. kb_get_doc rejects missing selector and returns saved doc by ID.
-    let (err_status, err_body) = server
+    let err_resp = server
         .send(call_mcp(
             6,
             "tools/call",
             json!({ "name": "kb_get_doc", "arguments": {} }),
         ))
         .await;
-    assert_eq!(err_status, StatusCode::OK);
-    let err_json: Value = serde_json::from_slice(&err_body).unwrap();
+    assert_eq!(err_resp.status, StatusCode::OK);
+    let err_json = err_resp.json();
     assert!(
         err_json["error"].is_null(),
         "expected tool error, got JSON-RPC error: {err_json}"
@@ -565,31 +574,29 @@ async fn kb_mcp_all_tools_reembed_skip_healthz_metrics_and_no_rest_routes() {
         "unexpected kb_get_doc error text: {err_text}"
     );
 
-    let (status, body) = server
+    let resp = server
         .send(call_mcp(
             7,
             "tools/call",
             json!({ "name": "kb_get_doc", "arguments": { "id": doc_id } }),
         ))
         .await;
-    assert_eq!(status, StatusCode::OK);
-    let got: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(resp.status, StatusCode::OK);
     assert_eq!(
-        got["result"]["structuredContent"]["title"].as_str(),
+        resp.json()["result"]["structuredContent"]["title"].as_str(),
         Some("Vector Guide")
     );
 
-    let (status, body) = server
+    let resp = server
         .send(call_mcp(
             8,
             "tools/call",
             json!({ "name": "kb_list_docs", "arguments": { "project_slug": "embed-proj" } }),
         ))
         .await;
-    assert_eq!(status, StatusCode::OK);
-    let docs_list: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(resp.status, StatusCode::OK);
     assert_eq!(
-        docs_list["result"]["structuredContent"]["documents"]
+        resp.json()["result"]["structuredContent"]["documents"]
             .as_array()
             .unwrap()
             .len(),
@@ -597,7 +604,7 @@ async fn kb_mcp_all_tools_reembed_skip_healthz_metrics_and_no_rest_routes() {
     );
 
     // 5. kb_search uses embeddings.
-    let (status, body) = server
+    let resp = server
         .send(call_mcp(
             9,
             "tools/call",
@@ -607,17 +614,16 @@ async fn kb_mcp_all_tools_reembed_skip_healthz_metrics_and_no_rest_routes() {
             }),
         ))
         .await;
-    assert_eq!(status, StatusCode::OK);
-    let search_json: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(resp.status, StatusCode::OK);
     let search: KbSearchResponse =
-        serde_json::from_value(search_json["result"]["structuredContent"].clone()).unwrap();
+        serde_json::from_value(resp.json()["result"]["structuredContent"].clone()).unwrap();
     assert!(search.used_embeddings);
     assert_eq!(search.hits.len(), 1);
     assert_eq!(search.hits[0].doc_id, doc_id);
     assert_eq!(embed_calls.load(Ordering::SeqCst), 2);
 
     // 6. kb_record_benchmark and kb_query_benchmarks.
-    let (status, body) = server
+    let resp = server
         .send(call_mcp(
             10,
             "tools/call",
@@ -635,13 +641,10 @@ async fn kb_mcp_all_tools_reembed_skip_healthz_metrics_and_no_rest_routes() {
             }),
         ))
         .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(
-        serde_json::from_slice::<Value>(&body).unwrap()["result"]["isError"],
-        Value::Bool(false)
-    );
+    assert_eq!(resp.status, StatusCode::OK);
+    assert_eq!(resp.json()["result"]["isError"], Value::Bool(false));
 
-    let (status, body) = server
+    let resp = server
         .send(call_mcp(
             11,
             "tools/call",
@@ -651,10 +654,9 @@ async fn kb_mcp_all_tools_reembed_skip_healthz_metrics_and_no_rest_routes() {
             }),
         ))
         .await;
-    assert_eq!(status, StatusCode::OK);
-    let bq: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(resp.status, StatusCode::OK);
     assert_eq!(
-        bq["result"]["structuredContent"]["benchmarks"]
+        resp.json()["result"]["structuredContent"]["benchmarks"]
             .as_array()
             .unwrap()
             .len(),
@@ -662,7 +664,7 @@ async fn kb_mcp_all_tools_reembed_skip_healthz_metrics_and_no_rest_routes() {
     );
 
     // 7. GET /healthz and GET /metrics.
-    let (health_status, health_body) = server
+    let health_resp = server
         .send(
             Request::builder()
                 .method("GET")
@@ -671,11 +673,10 @@ async fn kb_mcp_all_tools_reembed_skip_healthz_metrics_and_no_rest_routes() {
                 .unwrap(),
         )
         .await;
-    assert_eq!(health_status, StatusCode::OK);
-    let health_json: Value = serde_json::from_slice(&health_body).unwrap();
-    assert_eq!(health_json["status"].as_str(), Some("ok"));
+    assert_eq!(health_resp.status, StatusCode::OK);
+    assert_eq!(health_resp.json()["status"].as_str(), Some("ok"));
 
-    let (metrics_status, metrics_body) = server
+    let metrics_resp = server
         .send(
             Request::builder()
                 .method("GET")
@@ -684,8 +685,8 @@ async fn kb_mcp_all_tools_reembed_skip_healthz_metrics_and_no_rest_routes() {
                 .unwrap(),
         )
         .await;
-    assert_eq!(metrics_status, StatusCode::OK);
-    let metrics_text = String::from_utf8(metrics_body).unwrap();
+    assert_eq!(metrics_resp.status, StatusCode::OK);
+    let metrics_text = String::from_utf8(metrics_resp.body).unwrap();
     assert!(metrics_text.contains("krakozhia_records_total{kind=\"kb_documents\"} 1"));
     assert!(metrics_text.contains("krakozhia_records_total{kind=\"kb_benchmarks\"} 1"));
     assert!(

@@ -1,15 +1,13 @@
-//! Environment-driven configuration for `krakozhia-kb`.
+//! Environment configuration for `krakozhia-kb`.
 
 use std::fmt;
 
 use anyhow::{Context, Result};
 
-/// Validated runtime configuration for `krakozhia-kb`.
+/// Runtime configuration for `krakozhia-kb`.
 #[derive(Clone)]
 pub struct KbConfig {
-    /// PostgreSQL DSN for the 4 knowledge base tables.
     pub db_dsn: String,
-    /// TCP bind address.
     pub listen_addr: String,
 }
 
@@ -23,7 +21,7 @@ impl fmt::Debug for KbConfig {
 }
 
 impl KbConfig {
-    /// Loads KB server configuration from process environment variables.
+    /// Loads server configuration from process environment variables.
     pub fn from_env() -> Result<Self> {
         let db_dsn = std::env::var("KRAKOZHIA_DB_DSN")
             .context("KRAKOZHIA_DB_DSN environment variable is required")?;

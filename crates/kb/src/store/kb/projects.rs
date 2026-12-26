@@ -55,7 +55,7 @@ impl Store {
                 .await?
             }
         };
-        rows.into_iter().map(decode_project_row).collect()
+        Ok(rows.into_iter().map(decode_project_row).collect())
     }
 
     /// Creates or replaces a knowledge base project while rejecting invalid parents and cycles.
@@ -71,7 +71,11 @@ impl Store {
         validate_json_object(&req.metadata_json, "metadata_json", false).map_err(api_err)?;
 
         let mut tx = self.pool.begin().await?;
-        acquire_hierarchy_lock(&mut tx).await?;
+        sqlx::query(
+            "SELECT pg_advisory_xact_lock(hashtext('krakozhia_kb_projects_hierarchy:' || current_schema()))",
+        )
+        .execute(&mut *tx)
+        .await?;
         if let Some(parent) = parent_slug.as_deref() {
             ensure_valid_parent(&mut tx, &slug, parent).await?;
         }
@@ -99,14 +103,14 @@ impl Store {
         .fetch_one(&mut *tx)
         .await?;
         tx.commit().await?;
-        decode_project_row(row)
+        Ok(decode_project_row(row))
     }
 
     /// Verifies that the named knowledge base project exists.
-    pub async fn ensure_kb_project_exists(&self, slug: &str) -> Result<(), StoreError> {
+    pub(crate) async fn ensure_kb_project_exists(&self, slug: &str) -> Result<(), StoreError> {
         let clean_slug = validate_kb_project_slug(slug).map_err(api_err)?;
-        let (exists,): (bool,) =
-            sqlx::query_as("SELECT EXISTS (SELECT 1 FROM kb_projects WHERE slug = $1)")
+        let exists: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM kb_projects WHERE slug = $1)")
                 .bind(&clean_slug)
                 .fetch_one(&self.pool)
                 .await?;
@@ -119,15 +123,6 @@ impl Store {
     }
 }
 
-async fn acquire_hierarchy_lock(tx: &mut Transaction<'_, Postgres>) -> Result<(), StoreError> {
-    sqlx::query(
-        "SELECT pg_advisory_xact_lock(hashtext('krakozhia_kb_projects_hierarchy:' || current_schema()))",
-    )
-    .execute(&mut **tx)
-    .await?;
-    Ok(())
-}
-
 async fn ensure_valid_parent(
     tx: &mut Transaction<'_, Postgres>,
     slug: &str,
@@ -138,8 +133,8 @@ async fn ensure_valid_parent(
             "project cannot be its own parent".to_string(),
         ));
     }
-    let (exists,): (bool,) =
-        sqlx::query_as("SELECT EXISTS (SELECT 1 FROM kb_projects WHERE slug = $1)")
+    let exists: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM kb_projects WHERE slug = $1)")
             .bind(parent_slug)
             .fetch_one(&mut **tx)
             .await?;
@@ -148,7 +143,7 @@ async fn ensure_valid_parent(
             "parent project \"{parent_slug}\" not found"
         )));
     }
-    let (creates_cycle,): (bool,) = sqlx::query_as(CHECK_ANCESTOR_CYCLE_SQL)
+    let creates_cycle: bool = sqlx::query_scalar(CHECK_ANCESTOR_CYCLE_SQL)
         .bind(parent_slug)
         .bind(slug)
         .fetch_one(&mut **tx)
@@ -161,9 +156,9 @@ async fn ensure_valid_parent(
     Ok(())
 }
 
-fn decode_project_row(row: PgRow) -> Result<KbProject, StoreError> {
+fn decode_project_row(row: PgRow) -> KbProject {
     let metadata_json: sqlx::types::Json<Value> = row.get("metadata_json");
-    Ok(KbProject {
+    KbProject {
         slug: row.get("slug"),
         name: row.get("name"),
         parent_slug: row.get("parent_slug"),
@@ -172,5 +167,5 @@ fn decode_project_row(row: PgRow) -> Result<KbProject, StoreError> {
         metadata_json: metadata_json.0,
         created_at: row.get("created_at"),
         updated_at: row.get("updated_at"),
-    })
+    }
 }

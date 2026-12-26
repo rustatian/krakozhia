@@ -13,45 +13,34 @@ use thiserror::Error;
 
 use crate::chunker::MarkdownChunk;
 
-/// Default Google Gemini API base URL.
-pub const DEFAULT_GEMINI_BASE_URL: &str = "https://generativelanguage.googleapis.com";
+const DEFAULT_GEMINI_BASE_URL: &str = "https://generativelanguage.googleapis.com";
 const EMBED_MAX_CONCURRENCY: usize = 8;
 const EMBED_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_EMBED_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_WARNING_BYTES: usize = 256;
 const MISSING_KEY_WARNING: &str = "GEMINI_API_KEY is not set; using lexical search fallback";
 
-/// Error returned while constructing a [`GeminiEmbedder`].
+/// Error returned while building a [`GeminiEmbedder`].
 #[derive(Debug, Error)]
 pub enum EmbedderError {
-    /// Configured Gemini base URL failed validation.
     #[error("invalid Gemini base URL: {0}")]
     InvalidBaseUrl(String),
-    /// HTTP client construction failed.
     #[error("failed to build HTTP client: {0}")]
     ClientBuild(String),
 }
 
-/// Outcome of embedding a single search query.
+/// Outcome of embedding a search query.
 #[derive(Debug, Clone, PartialEq)]
-pub enum QueryEmbedOutcome {
-    /// Validated query embedding vector.
+pub(crate) enum QueryEmbedOutcome {
     Vector(Vec<f32>),
-    /// Query embedding could not be produced; caller should run lexical search.
-    Fallback {
-        /// Redacted warning explaining why embedding was skipped or failed.
-        warning: String,
-    },
+    Fallback { warning: String },
 }
 
-/// Result of embedding a list of document chunks in input order.
+/// Result of embedding document chunks in input order.
 #[derive(Debug, Clone, PartialEq)]
-pub struct ChunkEmbedBatch {
-    /// Embedding vector per input chunk, aligned with the input slice index.
+pub(crate) struct ChunkEmbedBatch {
     pub vectors: Vec<Option<Vec<f32>>>,
-    /// Number of chunks that received a valid embedding vector.
     pub embedded_count: usize,
-    /// Optional redacted warning when one or more chunks failed to embed.
     pub warning: Option<String>,
 }
 
@@ -91,11 +80,6 @@ struct ApiErrorEnvelope {
 #[derive(Deserialize)]
 struct ApiErrorDetail {
     message: String,
-}
-
-struct ChunkPrompt {
-    idx: usize,
-    text: String,
 }
 
 struct IndexedEmbedResult {
@@ -200,8 +184,8 @@ impl GeminiEmbedder {
         self.api_key.is_some()
     }
 
-    /// Embeds a search query, returning a lexical fallback warning on failure or missing key.
-    pub async fn embed_query(&self, query: &str) -> QueryEmbedOutcome {
+    /// Embeds a search query and falls back with a warning on failure or a missing key.
+    pub(crate) async fn embed_query(&self, query: &str) -> QueryEmbedOutcome {
         let Some(api_key) = self.api_key.as_deref() else {
             return QueryEmbedOutcome::Fallback {
                 warning: MISSING_KEY_WARNING.to_string(),
@@ -214,8 +198,12 @@ impl GeminiEmbedder {
         }
     }
 
-    /// Embeds chunks individually with bounded concurrency while preserving input order.
-    pub async fn embed_chunks(&self, doc_title: &str, chunks: &[MarkdownChunk]) -> ChunkEmbedBatch {
+    /// Embeds chunks with bounded concurrency while keeping input order.
+    pub(crate) async fn embed_chunks(
+        &self,
+        doc_title: &str,
+        chunks: &[MarkdownChunk],
+    ) -> ChunkEmbedBatch {
         if chunks.is_empty() {
             return ChunkEmbedBatch {
                 vectors: Vec::new(),
@@ -231,21 +219,12 @@ impl GeminiEmbedder {
             };
         };
 
-        let prompts: Vec<ChunkPrompt> = chunks
-            .iter()
-            .enumerate()
-            .map(|(idx, chunk)| ChunkPrompt {
-                idx,
-                text: format_document_prompt(doc_title, &chunk.heading, &chunk.content),
-            })
-            .collect();
-        let results: Vec<IndexedEmbedResult> = stream::iter(prompts)
-            .map(|prompt| async move {
-                let outcome = self.embed_text(api_key, &prompt.text).await;
-                IndexedEmbedResult {
-                    idx: prompt.idx,
-                    outcome,
-                }
+        let results: Vec<IndexedEmbedResult> = stream::iter(0..chunks.len())
+            .map(|idx| async move {
+                let chunk = &chunks[idx];
+                let text = format_document_prompt(doc_title, &chunk.heading, &chunk.content);
+                let outcome = self.embed_text(api_key, &text).await;
+                IndexedEmbedResult { idx, outcome }
             })
             .buffer_unordered(EMBED_MAX_CONCURRENCY)
             .collect()
@@ -329,8 +308,7 @@ impl GeminiEmbedder {
     }
 }
 
-/// Formats document text for Gemini Embedding 2 retrieval indexing.
-pub fn format_document_prompt(doc_title: &str, heading: &str, content: &str) -> String {
+fn format_document_prompt(doc_title: &str, heading: &str, content: &str) -> String {
     let heading = heading.trim();
     let doc_title = doc_title.trim();
     match (doc_title.is_empty(), heading.is_empty()) {
@@ -343,8 +321,7 @@ pub fn format_document_prompt(doc_title: &str, heading: &str, content: &str) -> 
     }
 }
 
-/// Formats a search query for Gemini Embedding 2 retrieval search.
-pub fn format_query_prompt(query: &str) -> String {
+fn format_query_prompt(query: &str) -> String {
     format!("task: search result | query: {}", query.trim())
 }
 
