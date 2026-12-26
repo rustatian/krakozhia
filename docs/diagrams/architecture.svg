@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 500" width="1120" height="500" role="img" aria-labelledby="arch-title arch-desc">
   <title id="arch-title">Krakozhia Temporal-Native Architecture</title>
-  <desc id="arch-desc">Architecture diagram of the 6-crate Rust 2024 workspace showing coding agents calling 8 KB MCP tools on krakozhia-server (kb.lab.rustatian.me), ktui and krakozhia CLI talking directly to Temporal Frontend gRPC (temporal-grpc.lab.rustatian.me) for ReviewWorkflow and AuditPassWorkflow, krakozhia CLI and isolated Fedora 45 review workers talking to RustFS S3 (s3.lab.rustatian.me) for full-repo snapshots and skills/bundle.tar.zst, and PostgreSQL 19 storing only 4 KB tables.</desc>
+  <desc id="arch-desc">Architecture diagram of the 7-crate Rust 2024 workspace showing coding agents calling 8 KB MCP tools on krakozhia-kb (kb.lab.rustatian.me), standalone krakozhia-workflow hosting ReviewWorkflow and AuditPassWorkflow, ktui and krakozhia CLI talking directly to Temporal Frontend gRPC (temporal-grpc.lab.rustatian.me), krakozhia CLI and isolated Fedora 45 review workers talking to RustFS S3 (s3.lab.rustatian.me) with 14-day review snapshot expiry and permanent skills/bundle.tar.zst, and PostgreSQL 19 storing only 4 KB tables.</desc>
   <defs>
     <style>
       .sans { font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", sans-serif; }
@@ -35,8 +35,8 @@
   <rect x="4" y="4" width="1112" height="492" rx="14" fill="#f6f7f5" stroke="#d5dcd7" stroke-width="1.5"/>
 
   <!-- Header -->
-  <text x="28" y="34" class="sans title">System Architecture (Temporal-Native, 6 Crates)</text>
-  <text x="28" y="53" class="sans subtitle">ReviewWorkflow and AuditPassWorkflow drive reviews. PostgreSQL 19 keeps 4 KB tables. RustFS stores 2 object patterns.</text>
+  <text x="28" y="34" class="sans title">System Architecture (Temporal-Native, 7 Crates)</text>
+  <text x="28" y="53" class="sans subtitle">krakozhia-kb serves MCP only. krakozhia-workflow hosts ReviewWorkflow and AuditPassWorkflow. RustFS expires reviews/ in 14d.</text>
   <line x1="28" y1="66" x2="1092" y2="66" stroke="#d5dcd7" stroke-width="1"/>
 
   <!-- Column 1 Header -->
@@ -66,8 +66,8 @@
   <path d="M 28 242 Q 28 232 38 232 L 332 232 Q 342 232 342 242 L 342 260 L 28 260 Z" fill="#e7f0fb"/>
   <text x="42" y="250" class="sans card-title" fill="#1c559c">ktui (Rex)</text>
   <text x="328" y="250" text-anchor="end" class="mono" font-size="10" fill="#1c559c">Temporal gRPC</text>
-  <text x="42" y="278" class="sans body">Inbox, Graph, Findings, Overview</text>
-  <text x="42" y="295" class="mono code">list_workflows memo + get_state polling</text>
+  <text x="42" y="278" class="sans body">Keyboard-only: Inbox, Graph, Findings, Overview</text>
+  <text x="42" y="295" class="mono code">Offline startup + lazy connect + 10s watch</text>
   <text x="42" y="312" class="sans muted">Updates: status, fix_plan, cancel; terminate</text>
   <text x="42" y="326" class="sans muted">OSC 7501 status, signed OSC 7577 resume</text>
 
@@ -77,43 +77,43 @@
   <text x="42" y="366" class="sans card-title" fill="#1b6e42">krakozhia CLI</text>
   <text x="328" y="366" text-anchor="end" class="mono" font-size="10" fill="#1b6e42">gRPC + S3</text>
   <text x="42" y="391" class="mono code">krakozhia review push|triage|watch</text>
-  <text x="42" y="406" class="mono code">krakozhia review list|delete</text>
+  <text x="42" y="406" class="mono code">krakozhia review list</text>
   <text x="42" y="421" class="mono code">krakozhia skills upload --manifest ...</text>
-  <text x="42" y="438" class="sans muted">Full repo snapshot + Stage 0 gate + secret scan</text>
-  <text x="42" y="454" class="sans muted">No HTTP client, no KB subcommands</text>
+  <text x="42" y="438" class="sans muted">Full repo snapshot + Stage 0 diff gate</text>
+  <text x="42" y="454" class="sans muted">Bounded git IO + transient RPC retry backoff</text>
 
-  <!-- Column 2A (Cluster): krakozhia-server -->
-  <rect x="430" y="112" width="290" height="222" rx="10" fill="#ffffff" stroke="#9bbbe6" stroke-width="1.8"/>
-  <path d="M 430 122 Q 430 112 440 112 L 710 112 Q 720 112 720 122 L 720 140 L 430 140 Z" fill="#e7f0fb"/>
-  <text x="446" y="130" class="mono card-title" fill="#1c559c">krakozhia-server</text>
-  <text x="704" y="130" text-anchor="end" class="sans" font-size="10.2" fill="#1c559c">Fedora 45</text>
+  <!-- Column 2A (Cluster): krakozhia-kb -->
+  <rect x="430" y="112" width="290" height="106" rx="10" fill="#ffffff" stroke="#8fc4be" stroke-width="1.8"/>
+  <path d="M 430 122 Q 430 112 440 112 L 710 112 Q 720 112 720 122 L 720 140 L 430 140 Z" fill="#e4f1ef"/>
+  <text x="446" y="130" class="mono card-title" fill="#185c56">krakozhia-kb</text>
+  <text x="704" y="130" text-anchor="end" class="sans" font-size="10.2" fill="#185c56">Fedora 45 :8080</text>
+  <text x="446" y="159" class="mono code">/mcp (8 KB tools, stateless rmcp)</text>
+  <text x="446" y="176" class="mono code">/healthz   /metrics</text>
+  <text x="446" y="194" class="sans muted">Zero Temporal deps; Gemini Embedding 2</text>
+  <text x="446" y="209" class="sans muted">kb.lab.rustatian.me -&gt; krakozhia:8080</text>
 
-  <rect x="444" y="148" width="262" height="60" rx="7" fill="#f6f9fd" stroke="#bfd4ef" stroke-width="1"/>
-  <text x="456" y="165" class="sans card-title" font-size="11.5" fill="#1c559c">KB HTTP Listener (:8080)</text>
-  <text x="456" y="181" class="mono code">/mcp (8 KB tools, rmcp)</text>
-  <text x="456" y="196" class="mono code">/api/v1/kb/*  /healthz  /metrics</text>
+  <!-- Column 2B (Cluster): krakozhia-workflow -->
+  <rect x="430" y="230" width="290" height="106" rx="10" fill="#ffffff" stroke="#b69cd9" stroke-width="1.8"/>
+  <path d="M 430 240 Q 430 230 440 230 L 710 230 Q 720 230 720 240 L 720 258 L 430 258 Z" fill="#efe9f9"/>
+  <text x="446" y="248" class="mono card-title" fill="#5b3491">krakozhia-workflow</text>
+  <text x="704" y="248" text-anchor="end" class="sans" font-size="10.2" fill="#5b3491">Fedora 45 (1 rep)</text>
+  <text x="446" y="276" class="mono code">ReviewWorkflow + AuditPassWorkflow</text>
+  <text x="446" y="292" class="mono code">queue: krakozhia-review-workflow</text>
+  <text x="446" y="309" class="sans muted">Zero DB, HTTP, or S3 credentials</text>
+  <text x="446" y="325" class="sans muted">ScheduleAndStartToClose + non-retryable</text>
 
-  <rect x="444" y="216" width="262" height="62" rx="7" fill="#f7f4fc" stroke="#cbb9e6" stroke-width="1"/>
-  <text x="456" y="233" class="sans card-title" font-size="11.5" fill="#5b3491">In-Process Workflow Worker</text>
-  <text x="456" y="249" class="mono code">krakozhia-review-workflow</text>
-  <text x="456" y="264" class="sans muted">ReviewWorkflow + AuditPassWorkflow</text>
-
-  <rect x="444" y="286" width="262" height="38" rx="7" fill="#e4f1ef" stroke="#8fc4be" stroke-width="1"/>
-  <text x="456" y="302" class="sans card-title" font-size="11" fill="#185c56">kb.lab.rustatian.me -&gt; :8080</text>
-  <text x="456" y="316" class="sans muted">Folded PostgreSQL 19 KB store</text>
-
-  <!-- Column 2B (Cluster): RustFS S3 -->
+  <!-- Column 2C (Cluster): RustFS S3 -->
   <rect x="430" y="362" width="290" height="106" rx="10" fill="#ffffff" stroke="#d9b282" stroke-width="1.5"/>
   <path d="M 430 372 Q 430 362 440 362 L 710 362 Q 720 362 720 372 L 720 390 L 430 390 Z" fill="#fdf2e4"/>
   <text x="446" y="380" class="sans card-title" fill="#8f4f0e">RustFS (S3 Object Store)</text>
   <text x="704" y="380" text-anchor="end" class="mono" font-size="10" fill="#8f4f0e">:9000</text>
   <text x="446" y="407" class="mono code">reviews/{id}/rev-{n}-{attempt}.tar.zst</text>
   <text x="446" y="422" class="sans muted">meta.json, diff.patch, repo/, before/</text>
-  <text x="446" y="436" class="sans muted">optional DESIGN_DOC.md</text>
-  <text x="446" y="453" class="mono code">skills/bundle.tar.zst (28 skills)</text>
+  <text x="446" y="436" class="sans muted">Lifecycle rule: expire reviews/ after 14d</text>
+  <text x="446" y="453" class="mono code">skills/bundle.tar.zst (permanent)</text>
 
   <!-- Column 3A (Cluster): PostgreSQL 19 -->
-  <rect x="772" y="112" width="304" height="104" rx="10" fill="#ffffff" stroke="#b69cd9" stroke-width="1.5"/>
+  <rect x="772" y="112" width="304" height="106" rx="10" fill="#ffffff" stroke="#b69cd9" stroke-width="1.5"/>
   <path d="M 772 122 Q 772 112 782 112 L 1066 112 Q 1076 112 1076 122 L 1076 140 L 772 140 Z" fill="#efe9f9"/>
   <text x="786" y="130" class="sans card-title" fill="#5b3491">PostgreSQL 19 (CNPG)</text>
   <text x="1062" y="130" text-anchor="end" class="mono" font-size="10" fill="#5b3491">4 KB tables</text>
@@ -137,11 +137,11 @@
   <text x="786" y="380" class="sans card-title" fill="#1b6e42">krakozhia-worker Pods</text>
   <text x="1062" y="380" text-anchor="end" class="mono" font-size="10" fill="#1b6e42">Fedora 45</text>
   <text x="786" y="407" class="sans muted">8 activities: plan, general, 5 lenses, synth</text>
-  <text x="786" y="423" class="sans muted">Default model: gemini-4-neon-high (high)</text>
-  <text x="786" y="439" class="sans muted">ETag skills cache + full repo/ cwd for rg</text>
+  <text x="786" y="423" class="sans muted">Default model: gemini-4-neon-high (conc=1)</text>
+  <text x="786" y="439" class="sans muted">Mounted S3 key files + ETag skills cache</text>
   <text x="786" y="455" class="sans muted">Inline Temporal outcomes, KEDA autoscaled</text>
 
-  <!-- Edges: Agents -> Server -->
+  <!-- Edges: Agents -> krakozhia-kb -->
   <path d="M 342 165 L 430 165" fill="none" stroke="#185c56" stroke-width="1.5" marker-end="url(#arr-teal)"/>
   <text x="386" y="157" text-anchor="middle" class="sans edge-lbl">HTTP /mcp</text>
 
@@ -156,12 +156,13 @@
   <path d="M 342 424 L 430 424" fill="none" stroke="#8f4f0e" stroke-width="1.5" marker-end="url(#arr-amber)"/>
   <text x="386" y="416" text-anchor="middle" class="sans edge-lbl">S3 (HTTPS)</text>
 
-  <!-- Edges: Server -> PostgreSQL, Temporal -->
+  <!-- Edges: krakozhia-kb -> PostgreSQL -->
   <path d="M 720 165 L 772 165" fill="none" stroke="#5b3491" stroke-width="1.5" marker-end="url(#arr-purple)"/>
   <text x="746" y="157" text-anchor="middle" class="sans edge-lbl">sqlx</text>
 
-  <path d="M 720 250 L 772 250" fill="none" stroke="#1c559c" stroke-width="1.5" marker-end="url(#arr-blue)"/>
-  <text x="746" y="242" text-anchor="middle" class="sans edge-lbl">poll</text>
+  <!-- Edges: krakozhia-workflow -> Temporal -->
+  <path d="M 720 282 L 772 282" fill="none" stroke="#1c559c" stroke-width="1.5" marker-end="url(#arr-blue)"/>
+  <text x="746" y="274" text-anchor="middle" class="sans edge-lbl">poll</text>
 
   <!-- Edge: Workers -> Temporal -->
   <path d="M 924 362 L 924 344" fill="none" stroke="#4a5552" stroke-width="1.2" stroke-dasharray="4 3" marker-end="url(#arr-slate)"/>
