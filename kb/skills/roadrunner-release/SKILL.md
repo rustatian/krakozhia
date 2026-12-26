@@ -19,7 +19,7 @@ Use this procedure to prepare, publish, and verify a RoadRunner minor or patch r
 2. Inspect open issues, merged PRs, and open `release-please` PRs across `roadrunner`, shared libraries (`api-go`, `api-plugins`, `context`, `endure`, `errors`, `events`, `goridge`, `pool`, `priority_queue`, `tcplisten`), bundled plugins, `roadrunner-server/docs`, and `roadrunner-server/velox`.
 3. Inspect upstream Go dependency changelogs for security patches and bug fixes before selecting version bumps.
 4. Exclude archived or retired plugins: never release, update, or add `roadrunner-server/tcp` (archived), `gzip`, or `zstd` (replaced by `compression`).
-5. Handle `temporalio/roadrunner-temporal` separately (external organization); check replay nondeterminism (`[TMPRL1100]`) before bumping or merging Temporal PRs.
+5. Handle `temporalio/roadrunner-temporal` separately (external organization): check replay nondeterminism (`[TMPRL1100]`) before bumping or merging Temporal PRs, fill PR sidebar fields (`Assignees`: PR author and `rustatian`; `Labels`: `B-bug` for fixes, `C-enhancement` for features; no RoadRunner Project `#4` or milestones), and publish releases manually (no `release-please`) with a signed tag (`git tag -s vX.Y.Z <sha> -m "vX.Y.Z"` and `git push origin vX.Y.Z`) plus `gh release create vX.Y.Z --title "vX.Y.Z" --notes-file <file> --latest --verify-tag` using Section 3 STE notes (include `⚠️` warnings for replay changes).
 6. Confirm the release scope, plugin list, and deferred items with the user before making mutations.
 
 ## 2. Release Libraries and Plugins in Dependency Order
