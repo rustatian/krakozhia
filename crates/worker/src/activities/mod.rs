@@ -20,10 +20,8 @@ use temporalio_sdk::activities::{ActivityContext, ActivityError};
 use temporalio_sdk::runtime::worker_tuner::{FixedSizeSlotSupplier, TunerHolder};
 use temporalio_sdk::{Runtime, Worker, WorkerOptions};
 use thiserror::Error;
-use tokio_util::sync::CancellationToken;
 
 use crate::config::WorkerConfig;
-use crate::progress::TemporalActivityRuntime;
 use crate::skills_cache::SkillsBundleCache;
 
 pub mod planner;
@@ -35,86 +33,60 @@ const WORKER_GRACEFUL_SHUTDOWN: Duration = Duration::from_secs(20 * 60);
 /// Error returned while initializing or running Temporal worker queue pollers.
 #[derive(Debug, Error)]
 pub enum WorkerRunError {
-    /// Work root setup error.
     #[error("{0}")]
     Artifact(#[from] ArtifactError),
-    /// Filesystem I/O failure.
     #[error("{0}")]
     Io(#[from] std::io::Error),
-    /// Configured reviewer CLI executable could not be resolved.
     #[error("reviewer executable {command:?} not found: {source}")]
     ExecutableNotFound {
-        /// Configured command or path.
         command: String,
-        /// Underlying lookup error.
         #[source]
         source: std::io::Error,
     },
-    /// Temporal client connection error.
     #[error("{0}")]
     TemporalClient(#[from] TemporalClientError),
-    /// Temporal SDK runtime or worker failure.
     #[error("{0}")]
     Runtime(String),
 }
 
-/// Shared worker dependencies cloned into every activity invocation.
-#[derive(Clone)]
+/// Shared worker dependencies registered as the Temporal activity host on `REVIEW_WORKER_QUEUE`.
 pub struct WorkerState {
-    /// RustFS artifact store handle.
     pub artifacts: ArtifactStore,
-    /// Single-bundle ETag-cached skills store.
     pub skills_cache: SkillsBundleCache,
-    /// Validated worker runtime configuration.
     pub config: WorkerConfig,
-    /// Resolved reviewer CLI binary path.
     pub resolved_bin: PathBuf,
 }
 
-/// Activity host registered on `REVIEW_WORKER_QUEUE`.
-pub struct ReviewActivities {
-    state: Arc<WorkerState>,
-}
-
 #[activities]
-impl ReviewActivities {
-    /// Runs the Stage 1 specialist planner.
+impl WorkerState {
     #[activity(name = ACTIVITY_PLAN_REVIEW)]
     pub async fn plan_review(
         self: Arc<Self>,
         ctx: ActivityContext,
         input: PlanReviewInput,
     ) -> Result<PlanOutcome, ActivityError> {
-        planner::run_plan_review(&self.state, TemporalActivityRuntime(ctx), input).await
+        planner::run_plan_review(&self, ctx, input).await
     }
 
-    /// Runs the tiny-diff or fallback general reviewer.
     #[activity(name = ACTIVITY_REVIEW_GENERAL)]
     pub async fn review_general(
         self: Arc<Self>,
         ctx: ActivityContext,
         input: GeneralReviewInput,
     ) -> Result<StepOutcome, ActivityError> {
-        specialist::run_general_review(&self.state, TemporalActivityRuntime(ctx), input).await
+        specialist::run_general_review(&self, ctx, input).await
     }
 
-    /// Runs the correctness and security specialist.
     #[activity(name = ACTIVITY_REVIEW_CORRECTNESS_SECURITY)]
     pub async fn review_correctness_security(
         self: Arc<Self>,
         ctx: ActivityContext,
         input: SpecialistReviewInput,
     ) -> Result<StepOutcome, ActivityError> {
-        specialist::run_specialist_review(
-            &self.state,
-            TemporalActivityRuntime(ctx),
-            SpecialistLens::CorrectnessSecurity,
-            input,
-        )
-        .await
+        specialist::run_specialist_review(&self, ctx, SpecialistLens::CorrectnessSecurity, input)
+            .await
     }
 
-    /// Runs the standards and simplification specialist.
     #[activity(name = ACTIVITY_REVIEW_STANDARDS_SIMPLIFICATION)]
     pub async fn review_standards_simplification(
         self: Arc<Self>,
@@ -122,134 +94,115 @@ impl ReviewActivities {
         input: SpecialistReviewInput,
     ) -> Result<StepOutcome, ActivityError> {
         specialist::run_specialist_review(
-            &self.state,
-            TemporalActivityRuntime(ctx),
+            &self,
+            ctx,
             SpecialistLens::StandardsSimplification,
             input,
         )
         .await
     }
 
-    /// Runs the tests and verification specialist.
     #[activity(name = ACTIVITY_REVIEW_TESTS_VERIFICATION)]
     pub async fn review_tests_verification(
         self: Arc<Self>,
         ctx: ActivityContext,
         input: SpecialistReviewInput,
     ) -> Result<StepOutcome, ActivityError> {
-        specialist::run_specialist_review(
-            &self.state,
-            TemporalActivityRuntime(ctx),
-            SpecialistLens::TestsVerification,
-            input,
-        )
-        .await
+        specialist::run_specialist_review(&self, ctx, SpecialistLens::TestsVerification, input)
+            .await
     }
 
-    /// Runs the performance and systems specialist.
     #[activity(name = ACTIVITY_REVIEW_PERFORMANCE_SYSTEMS)]
     pub async fn review_performance_systems(
         self: Arc<Self>,
         ctx: ActivityContext,
         input: SpecialistReviewInput,
     ) -> Result<StepOutcome, ActivityError> {
-        specialist::run_specialist_review(
-            &self.state,
-            TemporalActivityRuntime(ctx),
-            SpecialistLens::PerformanceSystems,
-            input,
-        )
-        .await
+        specialist::run_specialist_review(&self, ctx, SpecialistLens::PerformanceSystems, input)
+            .await
     }
 
-    /// Runs the infrastructure and operations specialist.
     #[activity(name = ACTIVITY_REVIEW_INFRA_OPS)]
     pub async fn review_infra_ops(
         self: Arc<Self>,
         ctx: ActivityContext,
         input: SpecialistReviewInput,
     ) -> Result<StepOutcome, ActivityError> {
-        specialist::run_specialist_review(
-            &self.state,
-            TemporalActivityRuntime(ctx),
-            SpecialistLens::InfraOps,
-            input,
-        )
-        .await
+        specialist::run_specialist_review(&self, ctx, SpecialistLens::InfraOps, input).await
     }
 
-    /// Runs the Stage 2 finding synthesizer.
     #[activity(name = ACTIVITY_SYNTHESIZE_FINDINGS)]
     pub async fn synthesize_findings(
         self: Arc<Self>,
         ctx: ActivityContext,
         input: SynthesizeInput,
     ) -> Result<SynthesisOutcome, ActivityError> {
-        synthesizer::run_synthesize_findings(&self.state, TemporalActivityRuntime(ctx), input).await
+        synthesizer::run_synthesize_findings(&self, ctx, input).await
     }
 }
 
 /// Connects to Temporal and polls the configured reviewer activity task queue until `shutdown`.
 pub async fn run_workers(
-    config: WorkerConfig,
+    mut config: WorkerConfig,
     artifacts: ArtifactStore,
-    shutdown: CancellationToken,
+    shutdown: impl Future<Output = ()>,
 ) -> Result<(), WorkerRunError> {
     create_dir_all_private(&config.work_root)?;
-    let work_root = if config.work_root.is_absolute() {
-        config.work_root.clone()
-    } else {
-        std::env::current_dir()?.join(&config.work_root)
-    };
-    let mut cfg = config;
-    cfg.work_root = work_root.clone();
+    if !config.work_root.is_absolute() {
+        config.work_root = std::env::current_dir()?.join(&config.work_root);
+    }
 
-    let prune_root = work_root.clone();
+    let prune_root = config.work_root.clone();
     let _ =
         tokio::task::spawn_blocking(move || crate::job_workspace::prune_leftover_jobs(&prune_root))
             .await;
 
-    let resolved_bin =
-        resolve_executable(&cfg.cli_bin).map_err(|source| WorkerRunError::ExecutableNotFound {
-            command: cfg.cli_bin.clone(),
+    let resolved_bin = resolve_executable(&config.cli_bin).map_err(|source| {
+        WorkerRunError::ExecutableNotFound {
+            command: config.cli_bin.clone(),
             source,
-        })?;
+        }
+    })?;
 
     let runtime = Runtime::from_current_tokio(Default::default())
         .map_err(|err| WorkerRunError::Runtime(err.to_string()))?;
     let temporal_client =
-        connect_temporal_client(&cfg.temporal_address, &cfg.temporal_namespace).await?;
+        connect_temporal_client(&config.temporal_address, &config.temporal_namespace).await?;
 
-    let state = Arc::new(WorkerState {
+    let task_queue = config.task_queue.clone();
+    let cli_bin = config.cli_bin.clone();
+    let concurrency = config.concurrency;
+    let state = WorkerState {
         artifacts,
-        skills_cache: SkillsBundleCache::new(&work_root),
-        config: cfg.clone(),
+        skills_cache: SkillsBundleCache::new(&config.work_root),
+        config,
         resolved_bin,
-    });
+    };
 
     let tuner = TunerHolder::builder()
         .workflow_task_slot_supplier(FixedSizeSlotSupplier::new(1))
-        .activity_task_slot_supplier(FixedSizeSlotSupplier::new(cfg.concurrency))
+        .activity_task_slot_supplier(FixedSizeSlotSupplier::new(concurrency))
         .local_activity_task_slot_supplier(FixedSizeSlotSupplier::new(1))
         .nexus_task_slot_supplier(FixedSizeSlotSupplier::new(1))
         .build();
-    let worker_options = WorkerOptions::new(cfg.task_queue.clone())
+    let worker_options = WorkerOptions::new(task_queue.clone())
         .tuner(tuner)
         .graceful_shutdown_period(WORKER_GRACEFUL_SHUTDOWN)
-        .register_activities(ReviewActivities { state })
+        .register_activities(state)
         .build();
     let worker = Worker::new(&runtime, temporal_client, worker_options)
         .map_err(|err| WorkerRunError::Runtime(err.to_string()))?;
 
     tracing::info!(
-        task_queue = %cfg.task_queue,
-        cli_bin = %cfg.cli_bin,
-        concurrency = cfg.concurrency,
+        task_queue = %task_queue,
+        cli_bin = %cli_bin,
+        concurrency,
         "starting krakozhia-worker queue poller"
     );
-    worker.run_until(shutdown.cancelled()).await.map_err(|err| {
-        WorkerRunError::Runtime(format!("worker queue {} stopped: {err}", cfg.task_queue))
-    })
+    worker
+        .run_until(shutdown)
+        .await
+        .map_err(|err| WorkerRunError::Runtime(format!("worker queue {task_queue} stopped: {err}")))
 }
 
 fn resolve_executable(raw: &str) -> std::io::Result<PathBuf> {

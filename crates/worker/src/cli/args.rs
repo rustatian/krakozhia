@@ -5,17 +5,12 @@ use std::path::PathBuf;
 /// Options used to build and run one reviewer CLI invocation.
 #[derive(Debug, Clone, Default)]
 pub struct ReviewerRunOptions {
-    /// Resolved executable path.
     pub binary: PathBuf,
     /// Reviewer `--mode` flag value (defaults to `"plan"`).
     pub cli_mode: String,
-    /// Optional extra constant CLI arguments configured on the worker.
     pub extra_args: Vec<String>,
-    /// Model identifier override.
     pub model: String,
-    /// Prompt text passed to the CLI.
     pub prompt: String,
-    /// Working directory for the subprocess.
     pub work_dir: PathBuf,
     /// Read-only snapshot reference directory passed via `--add-dir`.
     pub ref_dir: PathBuf,
@@ -26,11 +21,12 @@ pub struct ReviewerRunOptions {
 }
 
 /// Builds exact CLI arguments for one reviewer invocation.
-pub fn build_reviewer_command_args(opts: &ReviewerRunOptions) -> Vec<String> {
-    let mode = if opts.cli_mode.trim().is_empty() {
+pub(super) fn build_reviewer_command_args(opts: &ReviewerRunOptions) -> Vec<String> {
+    let raw_mode = opts.cli_mode.trim();
+    let mode = if raw_mode.is_empty() {
         "plan"
     } else {
-        opts.cli_mode.trim()
+        raw_mode
     };
     let mut args = vec![
         "--no-server".to_string(),

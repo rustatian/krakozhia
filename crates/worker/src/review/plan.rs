@@ -9,18 +9,14 @@ use krakozhia_protocol::temporal::{AuditManifestGate, is_infra_path, is_perf_sys
 use super::lenses::MAX_ACTIVE_SPECIALIST_LENSES;
 
 /// Maximum planner focus bullets kept per specialist lens.
-pub const MAX_FOCUS_BULLETS_PER_LENS: usize = 6;
+pub(super) const MAX_FOCUS_BULLETS_PER_LENS: usize = 6;
 
 /// Validated typed specialist plan returned by `plan_review`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Default)]
 pub struct ValidatedPlan {
-    /// Concise plan summary.
     pub summary: String,
-    /// True when deterministic rules replaced the planner output.
     pub used_fallback: bool,
-    /// Selected specialist steps.
     pub steps: Vec<PlannedSpecialist>,
-    /// Omitted specialist lenses with reasons.
     pub skipped: Vec<SkippedSpecialist>,
 }
 
@@ -68,7 +64,7 @@ pub fn validate_plan_to_steps(
         selected_set.insert(lens);
         steps.push(PlannedSpecialist {
             lens,
-            focus_bullets: clean_strings_limit(&item.focus_bullets, MAX_FOCUS_BULLETS_PER_LENS),
+            focus_bullets: clean_focus_bullets(&item.focus_bullets),
             assigned_skills: filter_valid_lens_skills(
                 &item.assigned_skills,
                 lens.as_str(),
@@ -183,15 +179,6 @@ pub fn build_deterministic_fallback_steps(
     }
 }
 
-/// Formats planner focus bullets as a Markdown bullet list.
-pub fn format_focus_md(bullets: &[String]) -> String {
-    clean_strings_limit(bullets, MAX_FOCUS_BULLETS_PER_LENS)
-        .iter()
-        .map(|item| format!("- {item}"))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 fn fallback_skip_reason(
     lens: SpecialistLens,
     docs_only: bool,
@@ -227,19 +214,14 @@ fn fallback_skip_reason(
     }
 }
 
-fn clean_strings_limit(input: &[String], limit: usize) -> Vec<String> {
-    let mut out = Vec::with_capacity(input.len().min(limit));
-    for raw in input {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        out.push(trimmed.to_string());
-        if limit > 0 && out.len() >= limit {
-            break;
-        }
-    }
-    out
+fn clean_focus_bullets(input: &[String]) -> Vec<String> {
+    input
+        .iter()
+        .map(|raw| raw.trim())
+        .filter(|trimmed| !trimmed.is_empty())
+        .take(MAX_FOCUS_BULLETS_PER_LENS)
+        .map(str::to_string)
+        .collect()
 }
 
 fn filter_valid_lens_skills(

@@ -10,12 +10,11 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 
 /// Structured output emitted by general and specialist reviewer steps.
-#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+#[derive(Deserialize, JsonSchema)]
 pub struct RawReviewOutput {
-    /// Concise review summary Markdown.
     #[serde(default)]
+    #[expect(dead_code, reason = "included in generated reviewer JSON schema")]
     pub summary_md: String,
-    /// Anchorable findings emitted by this step.
     #[serde(default)]
     pub findings: Vec<RawFindingInput>,
 }
@@ -78,14 +77,10 @@ fn normalize_node(
         return value;
     };
 
-    if let Some(ref_str) = map
-        .get("$ref")
-        .and_then(Value::as_str)
-        .map(ToString::to_string)
-        && let Some(name) = ref_str
-            .strip_prefix("#/$defs/")
-            .or_else(|| ref_str.strip_prefix("#/definitions/"))
-        && let Some(target) = defs.get(name)
+    if let Some(name) = map.get("$ref").and_then(Value::as_str).and_then(|r| {
+        r.strip_prefix("#/$defs/")
+            .or_else(|| r.strip_prefix("#/definitions/"))
+    }) && let Some(target) = defs.get(name)
         && visiting.insert(name.to_string())
     {
         let resolved = normalize_node(target.clone(), defs, visiting);
@@ -115,17 +110,12 @@ fn normalize_node(
         map.insert("items".to_string(), normalize_node(items, defs, visiting));
     }
 
-    if let Some(props_val) = map.remove("properties")
-        && let Some(props_map) = props_val.as_object()
-    {
+    if let Some(Value::Object(props_map)) = map.remove("properties") {
         let mut clean_props = Map::new();
         let mut required = Vec::with_capacity(props_map.len());
         for (key, prop_schema) in props_map {
             required.push(Value::String(key.clone()));
-            clean_props.insert(
-                key.clone(),
-                normalize_node(prop_schema.clone(), defs, visiting),
-            );
+            clean_props.insert(key, normalize_node(prop_schema, defs, visiting));
         }
         required.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
         map.insert("properties".to_string(), Value::Object(clean_props));

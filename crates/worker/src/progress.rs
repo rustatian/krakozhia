@@ -33,18 +33,13 @@ pub trait ActivityRuntime: Clone + Send + Sync + 'static {
     ) -> impl std::future::Future<Output = ()> + Send;
 }
 
-/// Production `ActivityRuntime` backed by Temporal's `ActivityContext`.
-#[derive(Clone)]
-pub struct TemporalActivityRuntime(pub ActivityContext);
-
-impl ActivityRuntime for TemporalActivityRuntime {
+impl ActivityRuntime for ActivityContext {
     fn attempt(&self) -> u32 {
-        self.0.info().attempt.max(1)
+        self.info().attempt.max(1)
     }
 
     fn max_attempts(&self, default_max: u32) -> u32 {
-        self.0
-            .info()
+        self.info()
             .retry_policy
             .as_ref()
             .map(|p| p.maximum_attempts())
@@ -53,29 +48,25 @@ impl ActivityRuntime for TemporalActivityRuntime {
     }
 
     async fn cancelled(&self) {
-        self.0.cancelled().await;
+        self.cancelled().await;
     }
 
     async fn record_heartbeat(&self, hb: ReviewerHeartbeat) {
-        let _ = self.0.record_heartbeat(hb).await;
+        let _ = self.record_heartbeat(hb).await;
     }
 }
 
-struct HeartbeatState {
-    stage: String,
-    bg_task: Option<JoinHandle<()>>,
-}
-
-/// Records periodic Temporal heartbeats with zero HTTP callbacks.
-pub struct HeartbeatReporter<R: ActivityRuntime> {
+/// Records periodic Temporal heartbeats without HTTP callbacks.
+pub(crate) struct HeartbeatReporter<R: ActivityRuntime> {
     runtime: R,
-    state: Arc<Mutex<HeartbeatState>>,
+    stage: Arc<Mutex<String>>,
+    bg_task: Option<JoinHandle<()>>,
     notify: Arc<Notify>,
     stop: CancellationToken,
 }
 
 impl<R: ActivityRuntime> HeartbeatReporter<R> {
-    /// Starts background Temporal heartbeating and sends an initial heartbeat.
+    /// Starts background Temporal heartbeats and sends an initial heartbeat.
     pub async fn start(runtime: R, stage: &str) -> Self {
         runtime
             .record_heartbeat(ReviewerHeartbeat {
@@ -83,14 +74,11 @@ impl<R: ActivityRuntime> HeartbeatReporter<R> {
             })
             .await;
 
-        let state = Arc::new(Mutex::new(HeartbeatState {
-            stage: stage.to_string(),
-            bg_task: None,
-        }));
+        let stage = Arc::new(Mutex::new(stage.to_string()));
         let stop = CancellationToken::new();
         let notify = Arc::new(Notify::new());
         let bg_rt = runtime.clone();
-        let bg_state = Arc::clone(&state);
+        let bg_stage = Arc::clone(&stage);
         let bg_notify = Arc::clone(&notify);
         let bg_stop = stop.clone();
 
@@ -107,35 +95,36 @@ impl<R: ActivityRuntime> HeartbeatReporter<R> {
                 if bg_stop.is_cancelled() {
                     return;
                 }
-                let snap = {
-                    let guard = bg_state.lock().unwrap_or_else(PoisonError::into_inner);
-                    ReviewerHeartbeat {
-                        stage: guard.stage.clone(),
-                    }
+                let snap = ReviewerHeartbeat {
+                    stage: bg_stage
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .clone(),
                 };
                 bg_rt.record_heartbeat(snap).await;
             }
         });
-        state.lock().unwrap_or_else(PoisonError::into_inner).bg_task = Some(bg_task);
 
         Self {
             runtime,
-            state,
+            stage,
+            bg_task: Some(bg_task),
             notify,
             stop,
         }
     }
 
-    /// Updates tracked stage message and nudges the background heartbeat loop on change.
+    /// Updates the tracked stage and triggers an immediate background heartbeat on change.
     pub fn note_progress(&self, stage: &str) {
         if self.stop.is_cancelled() || stage.is_empty() {
             return;
         }
         let changed = {
-            let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            let changed = stage != guard.stage;
+            let mut guard = self.stage.lock().unwrap_or_else(PoisonError::into_inner);
+            let changed = *guard != stage;
             if changed {
-                guard.stage = stage.to_string();
+                guard.clear();
+                guard.push_str(stage);
             }
             changed
         };
@@ -147,27 +136,22 @@ impl<R: ActivityRuntime> HeartbeatReporter<R> {
     /// Records one immediate heartbeat with `stage`.
     pub async fn push_now(&self, stage: &str) {
         let hb = {
-            let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut guard = self.stage.lock().unwrap_or_else(PoisonError::into_inner);
             if !stage.is_empty() {
-                guard.stage = stage.to_string();
+                guard.clear();
+                guard.push_str(stage);
             }
             ReviewerHeartbeat {
-                stage: guard.stage.clone(),
+                stage: guard.clone(),
             }
         };
         self.runtime.record_heartbeat(hb).await;
     }
 
     /// Stops the background heartbeat loop cleanly.
-    pub async fn close(self) {
+    pub async fn close(mut self) {
         self.stop.cancel();
-        let bg_task = self
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .bg_task
-            .take();
-        if let Some(task) = bg_task {
+        if let Some(task) = self.bg_task.take() {
             task.abort();
             let _ = task.await;
         }
@@ -177,13 +161,7 @@ impl<R: ActivityRuntime> HeartbeatReporter<R> {
 impl<R: ActivityRuntime> Drop for HeartbeatReporter<R> {
     fn drop(&mut self) {
         self.stop.cancel();
-        let bg_task = self
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .bg_task
-            .take();
-        if let Some(task) = bg_task {
+        if let Some(task) = self.bg_task.take() {
             task.abort();
         }
     }
@@ -247,7 +225,6 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
         let stop = reporter.stop.clone();
-        let state = Arc::clone(&reporter.state);
         reporter.note_progress("running");
         tokio::time::timeout(Duration::from_secs(2), second_entered.notified())
             .await
@@ -256,13 +233,6 @@ mod tests {
 
         drop(reporter);
         assert!(stop.is_cancelled());
-        assert!(
-            state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .bg_task
-                .is_none()
-        );
         tokio::time::timeout(Duration::from_secs(2), second_aborted.notified())
             .await
             .expect("Drop must abort in-flight background heartbeat task");

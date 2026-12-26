@@ -5,8 +5,7 @@ use std::path::Path;
 
 use krakozhia_protocol::error::ApiError;
 use krakozhia_protocol::finding::{
-    RawFindingInput, ReviewFindingReference, ReviewFindingSide, normalize_code_references,
-    normalize_review_path,
+    RawFindingInput, ReviewFindingSide, normalize_code_references, normalize_review_path,
 };
 use krakozhia_protocol::temporal::VerifiedFinding;
 use krakozhia_protocol::truncate_utf8;
@@ -20,111 +19,93 @@ pub fn verify_and_normalize_finding_on_disk(
     snapshot_dir: &Path,
 ) -> Result<VerifiedFinding, ApiError> {
     let references = normalize_code_references(&raw.references)?;
-    let trimmed = raw.file_path.trim();
-    if raw.side == ReviewFindingSide::General || trimmed.is_empty() {
-        return Ok(build_general_finding(raw, String::new(), true, references));
-    }
-    let Ok(clean_path) = normalize_review_path(trimmed) else {
-        return Ok(build_general_finding(raw, String::new(), false, references));
-    };
-
-    let primary = read_snapshot_side(snapshot_dir, &clean_path, raw.side);
-    let mut side = raw.side;
-    let (content, from_primary) = match primary {
-        Some(text) if !text.is_empty() => (text, true),
-        _ => match read_fallback_side(snapshot_dir, &clean_path, raw.side) {
-            Some(fb) => {
-                side = fb.side;
-                (fb.content, false)
-            }
-            None => {
-                return Ok(build_general_finding(raw, clean_path, false, references));
-            }
-        },
-    };
-
-    let lines = split_lines(&content);
-    let anchor_verified = from_primary && lines_in_range(&lines, raw.start_line, raw.end_line);
-    if raw.start_line <= 0 {
-        return Ok(build_general_finding(
-            raw,
-            clean_path,
-            anchor_verified,
-            references,
-        ));
-    }
-    let max_i32 = i32::try_from(lines.len()).unwrap_or(i32::MAX);
-    let start_line = raw.start_line.min(max_i32);
-    let end_line = raw.end_line.max(start_line).min(max_i32);
-    let code_snippet = extract_line_snippet(&lines, start_line, end_line);
-    if code_snippet.is_empty() {
-        side = ReviewFindingSide::General;
-    }
-
-    Ok(VerifiedFinding {
+    let mut finding = VerifiedFinding {
         title: raw.title.trim().to_string(),
         severity: raw.severity,
         likelihood: raw.likelihood,
         category: raw.category,
-        file_path: clean_path,
-        side,
-        start_line,
-        end_line,
-        code_snippet,
-        anchor_verified,
-        body_md: raw.body_md.trim().to_string(),
-        trigger_md: raw.trigger_md.trim().to_string(),
-        suggested_fix_md: raw.suggested_fix_md.trim().to_string(),
-        references,
-    })
-}
-
-fn build_general_finding(
-    raw: &RawFindingInput,
-    file_path: String,
-    anchor_verified: bool,
-    references: Vec<ReviewFindingReference>,
-) -> VerifiedFinding {
-    VerifiedFinding {
-        title: raw.title.trim().to_string(),
-        severity: raw.severity,
-        likelihood: raw.likelihood,
-        category: raw.category,
-        file_path,
+        file_path: String::new(),
         side: ReviewFindingSide::General,
         start_line: 0,
         end_line: 0,
         code_snippet: String::new(),
-        anchor_verified,
+        anchor_verified: false,
         body_md: raw.body_md.trim().to_string(),
         trigger_md: raw.trigger_md.trim().to_string(),
         suggested_fix_md: raw.suggested_fix_md.trim().to_string(),
         references,
+    };
+
+    let trimmed = raw.file_path.trim();
+    if raw.side == ReviewFindingSide::General || trimmed.is_empty() {
+        finding.anchor_verified = true;
+        return Ok(finding);
     }
+    let Ok(clean_path) = normalize_review_path(trimmed) else {
+        return Ok(finding);
+    };
+    finding.file_path = clean_path;
+
+    let Some(snapshot) = read_snapshot_with_fallback(snapshot_dir, &finding.file_path, raw.side)
+    else {
+        return Ok(finding);
+    };
+    if raw.start_line <= 0 {
+        return Ok(finding);
+    }
+
+    let lines = split_lines(&snapshot.content);
+    let max_i32 = i32::try_from(lines.len()).unwrap_or(i32::MAX);
+    let start_line = raw.start_line.min(max_i32);
+    let end_line = raw.end_line.max(start_line).min(max_i32);
+    let code_snippet = extract_line_snippet(&lines, start_line, end_line);
+
+    finding.anchor_verified =
+        snapshot.from_primary && lines_in_range(&lines, raw.start_line, raw.end_line);
+    finding.side = if code_snippet.is_empty() {
+        ReviewFindingSide::General
+    } else {
+        snapshot.side
+    };
+    finding.start_line = start_line;
+    finding.end_line = end_line;
+    finding.code_snippet = code_snippet;
+    Ok(finding)
 }
 
-struct SnapshotFallback {
+struct ResolvedSnapshotFile {
     side: ReviewFindingSide,
     content: String,
+    from_primary: bool,
 }
 
-fn read_fallback_side(
+fn read_snapshot_with_fallback(
     snapshot_dir: &Path,
     clean_path: &str,
     primary_side: ReviewFindingSide,
-) -> Option<SnapshotFallback> {
+) -> Option<ResolvedSnapshotFile> {
+    if let Some(content) = read_snapshot_side(snapshot_dir, clean_path, primary_side)
+        && !content.is_empty()
+    {
+        return Some(ResolvedSnapshotFile {
+            side: primary_side,
+            content,
+            from_primary: true,
+        });
+    }
     let fallback_side = match primary_side {
         ReviewFindingSide::After => ReviewFindingSide::Before,
         ReviewFindingSide::Before => ReviewFindingSide::After,
         ReviewFindingSide::General => return None,
     };
-    let text = read_snapshot_side(snapshot_dir, clean_path, fallback_side)?;
-    if text.is_empty() {
+    let content = read_snapshot_side(snapshot_dir, clean_path, fallback_side)?;
+    if content.is_empty() {
         return None;
     }
-    Some(SnapshotFallback {
+    Some(ResolvedSnapshotFile {
         side: fallback_side,
-        content: text,
+        content,
+        from_primary: false,
     })
 }
 
@@ -181,6 +162,7 @@ fn extract_line_snippet(lines: &[&str], start_line: i32, end_line: i32) -> Strin
 
 #[cfg(test)]
 mod tests {
+    use krakozhia_protocol::finding::ReviewFindingReference;
     use tempfile::TempDir;
 
     use super::*;

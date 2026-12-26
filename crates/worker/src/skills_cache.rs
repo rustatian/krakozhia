@@ -20,20 +20,16 @@ const STALE_BUNDLE_MAX_AGE: Duration = Duration::from_secs(30 * 60);
 /// Error returned while refreshing skills or materializing a full-repo review job.
 #[derive(Debug, Error)]
 pub enum WorkspaceError {
-    /// RustFS or archive error.
     #[error("{0}")]
     Artifact(#[from] ArtifactError),
-    /// Filesystem I/O failure.
     #[error("{0}")]
     Io(#[from] std::io::Error),
-    /// Blocking task join failure.
     #[error("{0}")]
     Join(#[from] tokio::task::JoinError),
 }
 
 struct CachedBundleState {
     etag: String,
-    dir: PathBuf,
     manifest: SkillsBundleManifest,
 }
 
@@ -61,11 +57,9 @@ impl Drop for SkillsBundleLease {
 
 /// Resolved extracted skills directory, parsed manifest, and active pruning lease.
 pub struct CachedSkillsBundle {
-    /// Directory holding extracted skill folders and `manifest.json`.
     pub dir: PathBuf,
-    /// Parsed bundle manifest.
     pub manifest: SkillsBundleManifest,
-    /// Lease keeping `dir` pinned against stale-bundle pruning until dropped.
+    /// Pins `dir` against stale-bundle pruning until dropped.
     pub lease: Option<SkillsBundleLease>,
 }
 
@@ -115,47 +109,33 @@ impl SkillsBundleCache {
         };
 
         let target_name = sanitize_segment(&etag);
-        // Acquire lease before verifying or extracting so concurrent refreshes never prune this ETag dir.
+        // Acquire a lease before checking or extracting so concurrent refreshes do not prune this directory.
         let lease = self.acquire_lease(&target_name);
+        let target_dir = self.root.join(&target_name);
 
-        let cached = {
+        let cached_manifest = {
             let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             guard
                 .as_ref()
                 .filter(|current| current.etag == etag)
-                .map(|current| (current.dir.clone(), current.manifest.clone()))
+                .map(|current| current.manifest.clone())
         };
-        if let Some((dir, manifest)) = cached {
-            let check_dir = dir.clone();
-            let exists = tokio::task::spawn_blocking(move || check_dir.is_dir()).await?;
-            if exists {
+        if let Some(manifest) = cached_manifest {
+            let check_dir = target_dir.clone();
+            if tokio::task::spawn_blocking(move || check_dir.is_dir()).await? {
                 return Ok(CachedSkillsBundle {
-                    dir,
+                    dir: target_dir,
                     manifest,
                     lease: Some(lease),
                 });
             }
         }
 
-        let target_dir = self.root.join(&target_name);
         let check_target = target_dir.clone();
-        if let Some(manifest) = tokio::task::spawn_blocking(
-            move || -> Result<Option<SkillsBundleManifest>, WorkspaceError> {
-                let manifest_path = check_target.join("manifest.json");
-                match fs::read_to_string(&manifest_path) {
-                    Ok(raw) => {
-                        let parsed: SkillsBundleManifest = serde_json::from_str(&raw)
-                            .map_err(|err| WorkspaceError::Artifact(ArtifactError::Json(err)))?;
-                        Ok(Some(parsed))
-                    }
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                    Err(err) => Err(WorkspaceError::Io(err)),
-                }
-            },
-        )
-        .await??
+        if let Some(manifest) =
+            tokio::task::spawn_blocking(move || read_cached_manifest(&check_target)).await??
         {
-            self.store_cached(etag, target_dir.clone(), manifest.clone());
+            self.store_cached(etag, manifest.clone());
             return Ok(CachedSkillsBundle {
                 dir: target_dir,
                 manifest,
@@ -183,12 +163,9 @@ impl SkillsBundleCache {
                     Ok(()) => extracted,
                     Err(err) => {
                         remove_read_only_tree(&tmp_dir);
-                        let manifest_path = final_dir.join("manifest.json");
-                        if let Ok(raw) = fs::read_to_string(&manifest_path) {
-                            serde_json::from_str(&raw)
-                                .map_err(|e| WorkspaceError::Artifact(ArtifactError::Json(e)))?
-                        } else {
-                            return Err(WorkspaceError::Io(err));
+                        match read_cached_manifest(&final_dir)? {
+                            Some(manifest) => manifest,
+                            None => return Err(WorkspaceError::Io(err)),
                         }
                     }
                 };
@@ -203,7 +180,7 @@ impl SkillsBundleCache {
             })
             .await??;
 
-        self.store_cached(etag, target_dir.clone(), manifest.clone());
+        self.store_cached(etag, manifest.clone());
         Ok(CachedSkillsBundle {
             dir: target_dir,
             manifest,
@@ -211,13 +188,19 @@ impl SkillsBundleCache {
         })
     }
 
-    fn store_cached(&self, etag: String, dir: PathBuf, manifest: SkillsBundleManifest) {
+    fn store_cached(&self, etag: String, manifest: SkillsBundleManifest) {
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        *guard = Some(CachedBundleState {
-            etag,
-            dir,
-            manifest,
-        });
+        *guard = Some(CachedBundleState { etag, manifest });
+    }
+}
+
+fn read_cached_manifest(dir: &Path) -> Result<Option<SkillsBundleManifest>, WorkspaceError> {
+    match fs::read_to_string(dir.join("manifest.json")) {
+        Ok(raw) => serde_json::from_str(&raw)
+            .map(Some)
+            .map_err(|err| WorkspaceError::Artifact(ArtifactError::Json(err))),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(WorkspaceError::Io(err)),
     }
 }
 

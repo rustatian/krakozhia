@@ -8,11 +8,9 @@ use super::subprocess::RunnerError;
 const MAX_RAW_FALLBACK_LINES: usize = 32;
 
 /// Parsed result produced after consuming a reviewer stdout stream.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ParsedStreamResult {
-    /// Final structured JSON or text response.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct ParsedStreamResult {
     pub final_text: String,
-    /// Structured stream error message, if reported.
     pub stream_error: String,
 }
 
@@ -41,7 +39,7 @@ impl RawFallbackBuffer {
 
 /// Typed JSONL parser for reviewer `--output-format stream-json` stdout.
 #[derive(Default)]
-pub struct ReviewerStreamParser {
+pub(super) struct ReviewerStreamParser {
     last_text: String,
     stream_error: String,
     fallback: RawFallbackBuffer,
@@ -86,7 +84,7 @@ struct ReviewerStreamEvent {
 }
 
 impl ReviewerStreamParser {
-    /// Processes one UTF-8 line from stdout, emitting optional stage updates.
+    /// Processes one UTF-8 line from stdout and emits optional stage updates.
     pub fn process_line(&mut self, raw_line: &str, on_progress: &mut dyn FnMut(&str)) {
         let line = raw_line.trim();
         if line.is_empty() {
@@ -130,31 +128,29 @@ impl ReviewerStreamParser {
             }
         }
 
-        let stage = match kind {
-            "init" | "session.started" => Some("Started review session".to_string()),
+        match kind {
+            "init" | "session.started" => on_progress("Started review session"),
             "step_update" => {
                 let tool = first_non_empty(&[ev.tool_name.trim(), ev.name.trim()]);
+                let step_type = ev.step_type.trim();
                 if !tool.is_empty() {
-                    Some(format!("Calling tool: {tool}"))
-                } else if !ev.step_type.trim().is_empty() {
-                    Some(format!("Running step: {}", ev.step_type.trim()))
+                    on_progress(&format!("Calling tool: {tool}"));
+                } else if !step_type.is_empty() {
+                    on_progress(&format!("Running step: {step_type}"));
                 } else {
-                    Some("Reasoning over code paths".to_string())
+                    on_progress("Reasoning over code paths");
                 }
             }
             "tool_use" | "tool_call" => {
                 let tool = first_non_empty(&[ev.tool_name.trim(), ev.name.trim()]);
-                Some(if tool.is_empty() {
-                    "Running tool".to_string()
+                if tool.is_empty() {
+                    on_progress("Running tool");
                 } else {
-                    format!("Calling tool: {tool}")
-                })
+                    on_progress(&format!("Calling tool: {tool}"));
+                }
             }
-            "result" => Some("Formatting final response".to_string()),
-            _ => None,
-        };
-        if let Some(label) = stage {
-            on_progress(&label);
+            "result" => on_progress("Formatting final response"),
+            _ => {}
         }
 
         if let Some(so) = ev
@@ -197,7 +193,7 @@ impl ReviewerStreamParser {
 }
 
 /// Decodes raw, markdown-fenced, or prose-wrapped structured JSON output.
-pub fn decode_structured_json<T: DeserializeOwned>(raw: &str) -> Result<T, RunnerError> {
+pub(crate) fn decode_structured_json<T: DeserializeOwned>(raw: &str) -> Result<T, RunnerError> {
     let mut cleaned = raw.trim();
     if cleaned.is_empty() {
         return Err(RunnerError::Json(
@@ -269,32 +265,22 @@ fn extract_error_value(raw: Option<&serde_json::Value>) -> String {
     }
 }
 
-#[derive(Default)]
-struct ParsedResultValue {
-    final_text: String,
-    stream_error: String,
-}
-
-fn parse_result_value(raw: Option<&serde_json::Value>) -> ParsedResultValue {
+fn parse_result_value(raw: Option<&serde_json::Value>) -> ParsedStreamResult {
     let Some(val) = raw else {
-        return ParsedResultValue::default();
+        return ParsedStreamResult::default();
     };
     match val {
-        serde_json::Value::String(s) => ParsedResultValue {
+        serde_json::Value::String(s) => ParsedStreamResult {
             final_text: s.trim().to_string(),
-            ..ParsedResultValue::default()
+            ..ParsedStreamResult::default()
         },
         serde_json::Value::Object(_) => {
-            let Ok(obj) = <StreamResultObject as serde::Deserialize>::deserialize(val) else {
-                return ParsedResultValue::default();
+            let Ok(obj) = StreamResultObject::deserialize(val) else {
+                return ParsedStreamResult::default();
             };
             let obj_err = extract_error_value(obj.error.as_ref());
             if obj.is_error || is_error_status(&obj.status) || !obj_err.is_empty() {
-                let status = if obj.status.trim().is_empty() {
-                    "error"
-                } else {
-                    obj.status.trim()
-                };
+                let status = first_non_empty(&[obj.status.trim(), "error"]);
                 let fallback = format!("reviewer reported {}", status.to_ascii_lowercase());
                 let msg = extract_error_value(obj.message.as_ref());
                 let stream_error = first_non_empty(&[
@@ -305,24 +291,24 @@ fn parse_result_value(raw: Option<&serde_json::Value>) -> ParsedResultValue {
                     &fallback,
                 ])
                 .to_string();
-                return ParsedResultValue {
+                return ParsedStreamResult {
                     final_text: String::new(),
                     stream_error,
                 };
             }
             if let Some(so) = obj.structured_output.as_ref().filter(|v| v.is_object()) {
-                return ParsedResultValue {
+                return ParsedStreamResult {
                     final_text: so.to_string(),
                     stream_error: String::new(),
                 };
             }
             let final_text = first_non_empty(&[obj.response.trim(), obj.text.trim()]).to_string();
-            ParsedResultValue {
+            ParsedStreamResult {
                 final_text,
                 stream_error: String::new(),
             }
         }
-        _ => ParsedResultValue::default(),
+        _ => ParsedStreamResult::default(),
     }
 }
 

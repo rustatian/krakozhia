@@ -11,13 +11,11 @@ use tokio_util::sync::CancellationToken;
 
 use super::args::{ReviewerRunOptions, build_reviewer_command_args};
 use super::stream::ReviewerStreamParser;
-use crate::env::{kill_process_group, terminate_process_group};
 
 /// Maximum JSONL line length accepted from reviewer stdout (4 MiB).
 pub const MAX_REVIEWER_JSONL_LINE_BYTES: usize = 4 << 20;
-/// Maximum stderr bytes captured from a reviewer subprocess (64 KiB).
-pub const MAX_REVIEWER_STDERR_BYTES: usize = 64 << 10;
 
+const MAX_REVIEWER_STDERR_BYTES: usize = 64 << 10;
 const PROCESS_TERM_GRACE: Duration = Duration::from_secs(5);
 const PROCESS_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const STDERR_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
@@ -25,21 +23,15 @@ const STDERR_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 /// Error returned while preparing or executing reviewer CLI subprocesses.
 #[derive(Debug, Error)]
 pub enum RunnerError {
-    /// Structured JSON decoding failed.
     #[error("{0}")]
     Json(String),
-    /// Subprocess was cancelled before completion.
     #[error("reviewer subprocess cancelled")]
     Cancelled,
-    /// Subprocess exited with a failure status, stream error, or oversized stdout line.
     #[error("{message}")]
     Exit {
-        /// Human-readable error message.
         message: String,
-        /// Partial CLI result captured before failure.
         result: ReviewerCliResult,
     },
-    /// Filesystem or process I/O error.
     #[error("{0}")]
     Io(#[from] io::Error),
 }
@@ -47,7 +39,6 @@ pub enum RunnerError {
 /// Final output captured from one reviewer CLI subprocess run.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ReviewerCliResult {
-    /// Final response text.
     pub final_text: String,
     /// Captured stderr text (capped at 64 KiB).
     pub stderr: String,
@@ -70,9 +61,16 @@ impl ProcessGroupGuard {
 impl Drop for ProcessGroupGuard {
     fn drop(&mut self) {
         if let Some(pid) = self.pid {
-            let _ = kill_process_group(pid);
+            kill_process_group(pid);
         }
     }
+}
+
+enum StreamStop {
+    Eof,
+    Cancelled,
+    Oversized,
+    ReadError(String),
 }
 
 /// Runs one reviewer CLI subprocess with bounded stdout/stderr and process-group cleanup.
@@ -107,27 +105,25 @@ pub async fn run_reviewer_cli(
     let mut parser = ReviewerStreamParser::default();
     let mut stdout_reader = BufReader::new(stdout);
     let mut line_buf = Vec::new();
-    let mut cancelled = false;
-    let mut oversized = false;
-    let mut read_error = None;
+    let mut stop = StreamStop::Eof;
 
     loop {
         line_buf.clear();
         tokio::select! {
             biased;
             () = cancel.cancelled() => {
-                cancelled = true;
+                stop = StreamStop::Cancelled;
                 break;
             }
             read_res = read_bounded_line(&mut stdout_reader, &mut line_buf, MAX_REVIEWER_JSONL_LINE_BYTES) => {
                 match read_res {
                     Ok(LineRead::Eof) => break,
                     Ok(LineRead::Oversized) => {
-                        oversized = true;
+                        stop = StreamStop::Oversized;
                         break;
                     }
                     Err(err) => {
-                        read_error = Some(err.to_string());
+                        stop = StreamStop::ReadError(err.to_string());
                         break;
                     }
                     Ok(LineRead::Line) => {
@@ -142,22 +138,12 @@ pub async fn run_reviewer_cli(
     drop(stdout_reader);
 
     let mut wait_err = None;
-    let status = if cancelled || oversized || read_error.is_some() {
-        let status = terminate_and_wait(&mut child, pid, PROCESS_TERM_GRACE).await;
-        if status.is_some() {
-            pg_guard.disarm();
-        }
-        status
-    } else {
-        tokio::select! {
+    let status = match stop {
+        StreamStop::Eof => tokio::select! {
             biased;
             () = cancel.cancelled() => {
-                cancelled = true;
-                let status = terminate_and_wait(&mut child, pid, PROCESS_TERM_GRACE).await;
-                if status.is_some() {
-                    pg_guard.disarm();
-                }
-                status
+                stop = StreamStop::Cancelled;
+                terminate_and_wait(&mut child, pid, &mut pg_guard).await
             }
             res = child.wait() => match res {
                 Ok(status) => {
@@ -169,6 +155,9 @@ pub async fn run_reviewer_cli(
                     None
                 }
             }
+        },
+        StreamStop::Cancelled | StreamStop::Oversized | StreamStop::ReadError(_) => {
+            terminate_and_wait(&mut child, pid, &mut pg_guard).await
         }
     };
 
@@ -188,7 +177,7 @@ pub async fn run_reviewer_cli(
     if let Some(err) = wait_err {
         return Err(RunnerError::Io(err));
     }
-    if cancelled {
+    if matches!(stop, StreamStop::Cancelled) {
         return Err(RunnerError::Cancelled);
     }
 
@@ -198,18 +187,24 @@ pub async fn run_reviewer_cli(
         stderr: stderr_text.trim().to_string(),
     };
 
-    if let Some(err) = read_error {
-        return Err(RunnerError::Exit {
-            message: format!("stdout read error: {err}"),
-            result,
-        });
+    match stop {
+        StreamStop::ReadError(err) => {
+            return Err(RunnerError::Exit {
+                message: format!("stdout read error: {err}"),
+                result,
+            });
+        }
+        StreamStop::Oversized => {
+            return Err(RunnerError::Exit {
+                message: format!(
+                    "stdout line exceeded {MAX_REVIEWER_JSONL_LINE_BYTES} bytes limit"
+                ),
+                result,
+            });
+        }
+        StreamStop::Eof | StreamStop::Cancelled => {}
     }
-    if oversized {
-        return Err(RunnerError::Exit {
-            message: format!("stdout line exceeded {MAX_REVIEWER_JSONL_LINE_BYTES} bytes limit"),
-            result,
-        });
-    }
+
     let Some(exit_status) = status else {
         return Err(RunnerError::Cancelled);
     };
@@ -239,25 +234,54 @@ enum LineRead {
 async fn terminate_and_wait(
     child: &mut tokio::process::Child,
     pid: Option<u32>,
-    grace: Duration,
+    pg_guard: &mut ProcessGroupGuard,
 ) -> Option<std::process::ExitStatus> {
-    let Some(child_pid) = pid else {
+    if let Some(child_pid) = pid {
+        terminate_process_group(child_pid);
+        // Keep the direct child unreaped (`WNOWAIT`) until `SIGKILL` runs so
+        // `SIGTERM`-ignoring grandchildren exit without a PID reuse race.
+        wait_for_exit_unreaped(child_pid, PROCESS_TERM_GRACE).await;
+        kill_process_group(child_pid);
+    } else {
         let _ = child.kill().await;
-        return tokio::time::timeout(grace, child.wait())
-            .await
-            .ok()
-            .and_then(Result::ok);
-    };
-    let _ = terminate_process_group(child_pid);
-    // Keep the direct child unreaped (`WNOWAIT`) until `kill(-pid, SIGKILL)` runs so
-    // `SIGTERM`-ignoring grandchildren exit and PID reuse cannot occur before `SIGKILL`.
-    wait_for_exit_unreaped(child_pid, grace).await;
-    let _ = kill_process_group(child_pid);
-    tokio::time::timeout(grace, child.wait())
+    }
+    let status = tokio::time::timeout(PROCESS_TERM_GRACE, child.wait())
         .await
         .ok()
-        .and_then(Result::ok)
+        .and_then(Result::ok);
+    if status.is_some() {
+        pg_guard.disarm();
+    }
+    status
 }
+
+#[cfg(unix)]
+fn terminate_process_group(pid: u32) {
+    signal_process_group(pid, libc::SIGTERM);
+}
+
+#[cfg(unix)]
+fn kill_process_group(pid: u32) {
+    signal_process_group(pid, libc::SIGKILL);
+}
+
+#[cfg(unix)]
+fn signal_process_group(pid: u32, signal: libc::c_int) {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return;
+    }
+    let pgid = -(pid as libc::pid_t);
+    // SAFETY: `pid` lies in `1..=i32::MAX`, so `pgid` is strictly negative and cannot target 0 or -1.
+    unsafe {
+        libc::kill(pgid, signal);
+    }
+}
+
+#[cfg(not(unix))]
+fn terminate_process_group(_pid: u32) {}
+
+#[cfg(not(unix))]
+fn kill_process_group(_pid: u32) {}
 
 #[cfg(unix)]
 async fn wait_for_exit_unreaped(pid: u32, grace: Duration) {
