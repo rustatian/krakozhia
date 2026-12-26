@@ -3,12 +3,12 @@
 ## Working Together
 
 - Challenge weak requirements, shortcuts, and sloppy designs directly. Defend sound choices with concrete technical arguments, real source code, runtime evidence, and authoritative articles or documentation.
-- Ask about the target environment, deployment topology, scale, and user count whenever those facts are unclear before designing a solution.
+- Ask about the target environment, deployment topology, scale, and user count whenever those facts are unclear before designing a solution. Ask the user before assuming the cluster cannot add a new service (such as object storage, KV store, or queue) instead of building workarounds for assumed limits.
 
 ## Language and Communication
 
 - Always write all English replies, comments, documentation, and commit messages in ASD-STE100 Simplified Technical English (STE), even when the user writes in another language. Use short sentences, active voice, approved vocabulary, one instruction per sentence, literal phrasing without idioms, slang, metaphors, or mannered prose, and no em-dashes or en-dashes.
-- If the user asks a question or makes a remark without requesting a code change, discuss it first and do not start implementation until approved.
+- If the user asks a question or makes a remark without requesting a code change, discuss it first and do not start implementation until approved. During a design discussion, stay on the active topic and defer unrelated questions until the user asks for them.
 - Never print, log, or echo API tokens, Bearer headers, or secret values.
 - Use valid `fish` shell syntax for commands pasted to the user. Avoid bash heredocs (`<<'EOF'`) and `export VAR=val`; use `env VAR=val`, `set -lx`, or `printf '%s\n' ... > file`.
 
@@ -27,6 +27,6 @@
 ## Engineering and Verification
 
 - Verify runtime behavior, documentation claims, and upstream library semantics against raw upstream source or live official pages rather than web-search summaries before recommending, writing, or implementing. Prefer mainstream official dependencies and upgrade outdated versions directly.
-- Re-audit every design choice before locking a plan or writing code. Check live cluster capabilities, upstream API contracts, and actual scale constraints on the first pass instead of settling for degraded fallbacks, regex shortcuts, or unverified infrastructure assumptions.
+- Re-audit every design choice before locking a plan or writing code. Check live cluster capabilities, upstream API contracts, and actual scale constraints on the first pass instead of settling for degraded fallbacks, regex shortcuts, or unverified infrastructure assumptions. Start with the simplest design and add retry loops, fallback paths, or storage offloads only after real failures or measured limits require them.
 - Write a failing test first for bugs and features. Confirm that each regression fixture crosses the real threshold and triggers the guarded failure path without masking from cooldowns, muted flags, or stale mocks. Derive expected values from the spec before reading the implementation. Use flat named table-driven tests covering edge cases, precedence, and validation failures. Parse structured outputs (HTML, XML, CSS, PDF) with standard decoders instead of brittle regexes or framing-only checks. Skip trivial smoke tests and widen visibility instead of adding test-only helpers.
-- Before pushing a PR, inspect untouched callers and tests (for example with `rg`), run or update every impacted test, and apply net-less-code simplification to remove dead code, redundant guards, one-time helpers, heavy wrappers, and leftover flags. Validate findings on real code paths and rework defects autonomously.
+- Before pushing a PR, inspect untouched callers and tests (for example with `rg`), run or update every impacted test, and apply net-less-code simplification to remove dead code, redundant guards, one-time helpers, heavy wrappers, and leftover flags. Treat production code whose only callers are unit tests as dead code and remove it with those tests. Validate findings on real code paths and rework defects autonomously.

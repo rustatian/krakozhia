@@ -16,6 +16,8 @@ Read the applicable `SKILL.md` and `references/*.md` files below when touching t
 
 ## Unsafe, FFI, and Engineering Rules
 
+- Keep Rust modules and functions concise. Split oversized files, long wiring or orchestration functions, and deep `if`/`else` chains into small cohesive modules and typed enums or structs.
+- Use `async fn` on concrete `impl` blocks. On `pub trait` methods that require `Send` futures, use `-> impl Future<Output = ...> + Send` until stable Return Type Notation removes the `async_fn_in_trait` lint.
 - Verify `unsafe impl Send`/`Sync` invariants and guard soundness-critical invariants with runtime `assert!`, not `debug_assert!`.
 - For Rust edition 2024 FFI bindings, use `bindgen >= 0.71` (emits `unsafe extern`) and `cbindgen >= 0.28` (supports `#[unsafe(no_mangle)]`).
 - Use private named structs for multi-field results, stored state, and related parameters in Rust. Never return opaque tuples such as `(usize, usize)`, even in private helpers. Use tuples only when an external API requires them or the types are distinct and immediately clear.
