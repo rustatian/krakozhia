@@ -370,6 +370,7 @@ mod tests {
         let added = inbox.apply_running_reviews(vec![
             make_summary("r_open", "krakozhia", ReviewStatus::Open, 100),
             make_summary("r_new", "rapira", ReviewStatus::Open, 600),
+            make_summary("r_closed_lag", "rapira", ReviewStatus::Approved, 650),
         ]);
         assert_eq!(added.new_reviews.len(), 1);
         assert_eq!(added.new_reviews[0].id, "r_new");

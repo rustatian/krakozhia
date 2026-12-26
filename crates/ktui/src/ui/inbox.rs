@@ -104,11 +104,90 @@ fn audit_cell<'a>(summary: &ReviewSummary, state: &AppState) -> Span<'a> {
     audit_status_badge(audit.status).span()
 }
 
+const STATUS_W: u16 = 5;
+const WIDE_AUDIT_W: u16 = 9;
+const NARROW_AUDIT_W: u16 = 8;
+const WIDE_DIFF_W: u16 = 12;
+const WIDE_INFO_W: u16 = 8;
+const NARROW_INFO_W: u16 = 11;
+const COL_SPACING: u16 = 1;
+const RULE_12: &str = "────────────";
+
+fn fixed_rule(width: u16) -> &'static str {
+    let bytes = usize::from(width).min(12) * '─'.len_utf8();
+    &RULE_12[..bytes]
+}
+
+struct ColumnConstraints {
+    items: [Constraint; 6],
+    len: usize,
+}
+
+impl ColumnConstraints {
+    fn as_slice(&self) -> &[Constraint] {
+        &self.items[..self.len]
+    }
+}
+
 #[derive(Clone, Copy)]
 struct InboxTableColumns {
     wide: bool,
     title_w: u16,
     branch_w: u16,
+}
+
+impl InboxTableColumns {
+    const fn audit_w(self) -> u16 {
+        if self.wide {
+            WIDE_AUDIT_W
+        } else {
+            NARROW_AUDIT_W
+        }
+    }
+
+    const fn info_w(self) -> u16 {
+        if self.wide {
+            WIDE_INFO_W
+        } else {
+            NARROW_INFO_W
+        }
+    }
+
+    const fn fixed_width(wide: bool) -> u16 {
+        if wide {
+            STATUS_W + WIDE_AUDIT_W + WIDE_DIFF_W + WIDE_INFO_W + COL_SPACING * 5
+        } else {
+            STATUS_W + NARROW_AUDIT_W + NARROW_INFO_W + COL_SPACING * 4
+        }
+    }
+
+    const fn constraints(self) -> ColumnConstraints {
+        if self.wide {
+            ColumnConstraints {
+                items: [
+                    Constraint::Length(STATUS_W),
+                    Constraint::Length(self.title_w),
+                    Constraint::Length(self.branch_w),
+                    Constraint::Length(WIDE_AUDIT_W),
+                    Constraint::Length(WIDE_DIFF_W),
+                    Constraint::Length(WIDE_INFO_W),
+                ],
+                len: 6,
+            }
+        } else {
+            ColumnConstraints {
+                items: [
+                    Constraint::Length(STATUS_W),
+                    Constraint::Length(self.title_w),
+                    Constraint::Length(self.branch_w),
+                    Constraint::Length(NARROW_AUDIT_W),
+                    Constraint::Length(NARROW_INFO_W),
+                    Constraint::Length(0),
+                ],
+                len: 5,
+            }
+        }
+    }
 }
 
 enum InboxDisplayRow<'a> {
@@ -137,34 +216,43 @@ fn build_display_rows<'a>(
             .collect();
     }
 
-    let mut in_work = Vec::new();
-    let mut approved = Vec::new();
-    for (review_idx, &summary) in rows.iter().enumerate() {
-        let item = InboxDisplayRow::Review {
-            review_idx,
-            summary,
-        };
-        if summary.review.status.is_closed() {
-            approved.push(item);
-        } else {
-            in_work.push(item);
-        }
-    }
-
-    let mut display_rows = Vec::with_capacity(rows.len() + 2);
-    if !in_work.is_empty() {
+    let in_work_count = rows
+        .iter()
+        .filter(|summary| !summary.review.status.is_closed())
+        .count();
+    let approved_count = rows.len().saturating_sub(in_work_count);
+    let mut display_rows = Vec::with_capacity(
+        rows.len() + usize::from(in_work_count > 0) + usize::from(approved_count > 0),
+    );
+    if in_work_count > 0 {
         display_rows.push(InboxDisplayRow::Section {
-            label: format!("In Work ({})", in_work.len()),
+            label: format!("In Work ({in_work_count})"),
             approved: false,
         });
-        display_rows.extend(in_work);
+        display_rows.extend(
+            rows.iter()
+                .enumerate()
+                .filter(|(_, summary)| !summary.review.status.is_closed())
+                .map(|(review_idx, summary)| InboxDisplayRow::Review {
+                    review_idx,
+                    summary,
+                }),
+        );
     }
-    if !approved.is_empty() {
+    if approved_count > 0 {
         display_rows.push(InboxDisplayRow::Section {
-            label: format!("Approved ({})", approved.len()),
+            label: format!("Approved ({approved_count})"),
             approved: true,
         });
-        display_rows.extend(approved);
+        display_rows.extend(
+            rows.iter()
+                .enumerate()
+                .filter(|(_, summary)| summary.review.status.is_closed())
+                .map(|(review_idx, summary)| InboxDisplayRow::Review {
+                    review_idx,
+                    summary,
+                }),
+        );
     }
     display_rows
 }
@@ -189,21 +277,24 @@ fn render_section_row(label: &str, approved: bool, cols: InboxTableColumns) -> R
     }
 
     let mut cells = Vec::with_capacity(if cols.wide { 6 } else { 5 });
-    cells.push(Line::from(Span::styled("─────", rule_style)));
+    cells.push(Line::from(Span::styled(fixed_rule(STATUS_W), rule_style)));
     cells.push(Line::from(title_spans));
     cells.push(Line::from(Span::styled(
         "─".repeat(usize::from(cols.branch_w)),
         rule_style,
     )));
     cells.push(Line::from(Span::styled(
-        "─".repeat(if cols.wide { 9 } else { 8 }),
+        fixed_rule(cols.audit_w()),
         rule_style,
     )));
     if cols.wide {
-        cells.push(Line::from(Span::styled("─".repeat(12), rule_style)));
+        cells.push(Line::from(Span::styled(
+            fixed_rule(WIDE_DIFF_W),
+            rule_style,
+        )));
     }
     cells.push(Line::from(Span::styled(
-        "─".repeat(if cols.wide { 8 } else { 11 }),
+        fixed_rule(cols.info_w()),
         rule_style,
     )));
     Row::new(cells)
@@ -276,7 +367,7 @@ fn render_review_row<'a>(
         Span::raw(title)
     };
     let audit_span = if dim_approved {
-        Span::styled(audit_cell(summary, state).content.into_owned(), dim_style)
+        Span::styled(audit_cell(summary, state).content, dim_style)
     } else {
         audit_cell(summary, state)
     };
@@ -336,7 +427,7 @@ fn render_reviews_table(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     }
 
     let wide = area.width >= 96;
-    let fixed: u16 = if wide { 39 } else { 28 };
+    let fixed = InboxTableColumns::fixed_width(wide);
     let flex = inner.width.saturating_sub(fixed);
     let longest_branch = rows
         .iter()
@@ -395,25 +486,9 @@ fn render_reviews_table(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         })
         .collect();
 
-    let wide_widths = [
-        Constraint::Length(5),
-        Constraint::Length(title_w),
-        Constraint::Length(branch_w),
-        Constraint::Length(9),
-        Constraint::Length(12),
-        Constraint::Length(8),
-    ];
-    let narrow_widths = [
-        Constraint::Length(5),
-        Constraint::Length(title_w),
-        Constraint::Length(branch_w),
-        Constraint::Length(8),
-        Constraint::Length(11),
-    ];
-    let widths: &[Constraint] = if wide { &wide_widths } else { &narrow_widths };
-
-    let table = Table::new(table_rows, widths.iter().copied())
-        .column_spacing(1)
+    let constraints = cols.constraints();
+    let table = Table::new(table_rows, constraints.as_slice().iter().copied())
+        .column_spacing(COL_SPACING)
         .header(header)
         .block(block);
     frame.render_widget(table, area);
