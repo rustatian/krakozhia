@@ -91,7 +91,7 @@ fn sample_inbox_state() -> AppState {
         ReviewSummary {
             review: Review {
                 id: "rev_2".to_string(),
-                project: "krakozhia".to_string(),
+                project: "rapira".to_string(),
                 title: "Refactor auth middleware".to_string(),
                 branch: "refactor/auth".to_string(),
                 status: ReviewStatus::ChangesRequested,
@@ -106,7 +106,7 @@ fn sample_inbox_state() -> AppState {
         ReviewSummary {
             review: Review {
                 id: "rev_3".to_string(),
-                project: "krakozhia".to_string(),
+                project: "velox".to_string(),
                 title: "Ship auth audit logs".to_string(),
                 branch: "feat/auth-logs".to_string(),
                 status: ReviewStatus::Approved,
@@ -289,6 +289,18 @@ fn inbox_renders_five_tabs_and_separates_in_work_from_approved() {
             "at {w}x{h}:\n{text}"
         );
         assert!(text.contains("In Work (2)"), "at {w}x{h}:\n{text}");
+        assert!(
+            text.contains("Project"),
+            "missing Project header at {w}x{h}:\n{text}"
+        );
+        assert!(
+            text.contains("krakozhia"),
+            "missing krakozhia project at {w}x{h}:\n{text}"
+        );
+        assert!(
+            text.contains("rapira"),
+            "missing rapira project at {w}x{h}:\n{text}"
+        );
         assert!(text.contains("Add auth token check"), "at {w}x{h}:\n{text}");
         assert!(
             text.contains("Refactor auth middleware"),
@@ -302,6 +314,7 @@ fn inbox_renders_five_tabs_and_separates_in_work_from_approved() {
             "A:Archive",
             "D:Del",
             "Ship auth audit logs",
+            "velox",
             "Draft",
             "Projects",
             "Activity",
@@ -319,6 +332,8 @@ fn inbox_renders_five_tabs_and_separates_in_work_from_approved() {
         .set_status_filter(InboxStatusFilter::Approved);
     let approved_text = buffer_text(&render_frame(&approved_tab, 120, 24).buf);
     assert!(approved_text.contains("Approved (1)"), "\n{approved_text}");
+    assert!(approved_text.contains("Project"), "\n{approved_text}");
+    assert!(approved_text.contains("velox"), "\n{approved_text}");
     assert!(
         approved_text.contains("Ship auth audit logs"),
         "\n{approved_text}"
@@ -332,6 +347,21 @@ fn inbox_renders_five_tabs_and_separates_in_work_from_approved() {
     for (w, h) in [(80, 24), (120, 24)] {
         let all_rendered = render_frame(&all_tab, w, h);
         let all_text = buffer_text(&all_rendered.buf);
+        let st_hdr = find_text_pos(&all_rendered.buf, "St")
+            .unwrap_or_else(|| panic!("St header missing in All tab at {w}x{h}:\n{all_text}"));
+        let proj_hdr = find_text_pos(&all_rendered.buf, "Project")
+            .unwrap_or_else(|| panic!("Project header missing in All tab at {w}x{h}:\n{all_text}"));
+        let title_hdr = find_text_pos(&all_rendered.buf, "Title")
+            .unwrap_or_else(|| panic!("Title header missing in All tab at {w}x{h}:\n{all_text}"));
+        let branch_hdr = find_text_pos(&all_rendered.buf, "Branch")
+            .unwrap_or_else(|| panic!("Branch header missing in All tab at {w}x{h}:\n{all_text}"));
+        assert_eq!(st_hdr.y, proj_hdr.y);
+        assert_eq!(proj_hdr.y, title_hdr.y);
+        assert_eq!(title_hdr.y, branch_hdr.y);
+        assert!(
+            st_hdr.x < proj_hdr.x && proj_hdr.x < title_hdr.x && title_hdr.x < branch_hdr.x,
+            "unexpected column order in All tab at {w}x{h}:\n{all_text}"
+        );
         let in_work_hdr = find_text_pos(&all_rendered.buf, "In Work (2)")
             .unwrap_or_else(|| panic!("In Work section header missing in All tab at {w}x{h}"));
         let open_pos = find_text_pos(&all_rendered.buf, "Add auth token check")
@@ -340,6 +370,10 @@ fn inbox_renders_five_tabs_and_separates_in_work_from_approved() {
             .unwrap_or_else(|| panic!("Approved section header missing in All tab at {w}x{h}"));
         let appr_pos = find_text_pos(&all_rendered.buf, "Ship auth audit logs")
             .unwrap_or_else(|| panic!("approved row missing in All tab at {w}x{h}"));
+        let appr_proj_pos = find_text_pos(&all_rendered.buf, "velox").unwrap_or_else(|| {
+            panic!("approved project missing in All tab at {w}x{h}:\n{all_text}")
+        });
+        assert_eq!(appr_proj_pos.y, appr_pos.y);
         assert!(
             in_work_hdr.y < open_pos.y
                 && open_pos.y < approved_hdr.y
@@ -353,6 +387,14 @@ fn inbox_renders_five_tabs_and_separates_in_work_from_approved() {
         assert!(
             unselected_appr_cell.modifier.contains(Modifier::DIM),
             "unselected approved row must render dimmed at {w}x{h}"
+        );
+        let unselected_proj_cell = all_rendered
+            .buf
+            .cell((appr_proj_pos.x, appr_proj_pos.y))
+            .expect("approved project cell");
+        assert!(
+            unselected_proj_cell.modifier.contains(Modifier::DIM),
+            "unselected approved project must render dimmed at {w}x{h}"
         );
         if w < 96 {
             let narrow_added = find_text_pos(&all_rendered.buf, "+18")
@@ -379,6 +421,9 @@ fn inbox_renders_five_tabs_and_separates_in_work_from_approved() {
     let selected_rendered = render_frame(&all_tab, 120, 10);
     let sel_pos = find_text_pos(&selected_rendered.buf, "Ship auth audit logs")
         .expect("selected approved row must stay visible when scrolled in short viewport");
+    let sel_proj_pos = find_text_pos(&selected_rendered.buf, "velox")
+        .expect("selected approved project must stay visible");
+    assert_eq!(sel_proj_pos.y, sel_pos.y);
     let selected_appr_cell = selected_rendered
         .buf
         .cell((sel_pos.x, sel_pos.y))
@@ -387,6 +432,14 @@ fn inbox_renders_five_tabs_and_separates_in_work_from_approved() {
         !selected_appr_cell.modifier.contains(Modifier::DIM),
         "selected approved row must not be dimmed"
     );
+    let selected_proj_cell = selected_rendered
+        .buf
+        .cell((sel_proj_pos.x, sel_proj_pos.y))
+        .expect("selected approved project cell");
+    assert!(
+        !selected_proj_cell.modifier.contains(Modifier::DIM),
+        "selected approved project must not be dimmed"
+    );
 
     let mut offline = AppState::new();
     offline.connected = false;
@@ -394,6 +447,111 @@ fn inbox_renders_five_tabs_and_separates_in_work_from_approved() {
     let offline_text = buffer_text(&render_frame(&offline, 100, 24).buf);
     assert!(offline_text.contains("offline"));
     assert!(offline_text.contains("Disconnected from Temporal"));
+}
+
+#[test]
+fn inbox_project_column_edge_cases() {
+    struct Case {
+        name: &'static str,
+        project: &'static str,
+        expected_snippet: &'static str,
+        expect_truncated: bool,
+    }
+
+    let cases = [
+        Case {
+            name: "empty project falls back to dash",
+            project: "",
+            expected_snippet: "-",
+            expect_truncated: false,
+        },
+        Case {
+            name: "whitespace project falls back to dash",
+            project: "   \t  ",
+            expected_snippet: "-",
+            expect_truncated: false,
+        },
+        Case {
+            name: "escape sequences stripped from project",
+            project: "proj\x1b]7501;state=error\x1b\\ok\x07",
+            expected_snippet: "projok",
+            expect_truncated: false,
+        },
+        Case {
+            name: "long project truncates without hiding title or branch",
+            project: "very-long-organization-project-slug",
+            expected_snippet: "very-long",
+            expect_truncated: true,
+        },
+    ];
+
+    for case in cases {
+        let mut state = AppState::new();
+        state.connected = true;
+        state.inbox.has_snapshot = true;
+        state.inbox.status_filter = InboxStatusFilter::Active;
+        state.inbox.reviews = vec![ReviewSummary {
+            review: Review {
+                id: "rev_edge".to_string(),
+                project: case.project.to_string(),
+                title: "Fix auth check".to_string(),
+                branch: "feat/auth".to_string(),
+                status: ReviewStatus::Open,
+                current_revision: 1,
+                updated_at: ts(1_760_000_000),
+                ..Default::default()
+            },
+            added_lines: 5,
+            deleted_lines: 2,
+            ..Default::default()
+        }];
+
+        for (w, h) in [(80, 24), (120, 24)] {
+            let rendered = render_frame(&state, w, h);
+            let text = buffer_text(&rendered.buf);
+            assert!(
+                !text.contains('\x1b') && !text.contains('\x07') && !text.contains('\u{9b}'),
+                "{} leaked control characters at {w}x{h}:\n{text}",
+                case.name
+            );
+            let proj_hdr = find_text_pos(&rendered.buf, "Project").unwrap_or_else(|| {
+                panic!("{} missing Project header at {w}x{h}:\n{text}", case.name)
+            });
+            let title_hdr = find_text_pos(&rendered.buf, "Title").unwrap_or_else(|| {
+                panic!("{} missing Title header at {w}x{h}:\n{text}", case.name)
+            });
+            assert_eq!(proj_hdr.y, title_hdr.y);
+            assert!(proj_hdr.x < title_hdr.x);
+            let title_pos = find_text_pos(&rendered.buf, "Fix auth check")
+                .unwrap_or_else(|| panic!("{} hid title at {w}x{h}:\n{text}", case.name));
+            let branch_pos = find_text_pos(&rendered.buf, "feat/auth")
+                .unwrap_or_else(|| panic!("{} hid branch at {w}x{h}:\n{text}", case.name));
+            assert_eq!(title_pos.y, branch_pos.y);
+
+            let mut row_project = String::new();
+            for x in proj_hdr.x..title_hdr.x {
+                if let Some(cell) = rendered.buf.cell((x, title_pos.y)) {
+                    row_project.push_str(cell.symbol());
+                }
+            }
+            let row_project = row_project.trim();
+            if case.expect_truncated {
+                assert!(
+                    row_project.starts_with(case.expected_snippet) && row_project.ends_with("..."),
+                    "{} expected truncated '{}' in project cell '{}', at {w}x{h}:\n{text}",
+                    case.name,
+                    case.expected_snippet,
+                    row_project
+                );
+            } else {
+                assert_eq!(
+                    row_project, case.expected_snippet,
+                    "{} project cell mismatch at {w}x{h}:\n{text}",
+                    case.name
+                );
+            }
+        }
+    }
 }
 
 #[test]

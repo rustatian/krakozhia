@@ -10,7 +10,8 @@ use krakozhia_protocol::review::{ReviewStatus, ReviewSummary};
 use super::theme::{
     FG_ACCENT, FG_MUTED, FG_SUCCESS, FG_WARNING, active_pill_style, audit_status_badge, bar_pad,
     border_style, focused_border_style, list_scroll_offset, muted_style, panel_style,
-    review_status_badge, sanitize_terminal_text, selected_style, truncate_chars,
+    review_status_badge, sanitize_terminal_text, selected_style, truncate_display_width,
+    truncate_sanitized_display_width,
 };
 
 pub(super) fn render_inbox(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
@@ -54,7 +55,7 @@ fn render_top_bar(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     let filter_label = if state.inbox.search_query.is_empty() {
         "/:filter".to_string()
     } else {
-        format!("/{}", truncate_chars(&state.inbox.search_query, 28))
+        format!("/{}", truncate_display_width(&state.inbox.search_query, 28))
     };
     spans.push(Span::styled(
         filter_label,
@@ -104,13 +105,19 @@ fn audit_cell<'a>(summary: &ReviewSummary, state: &AppState) -> Span<'a> {
     audit_status_badge(audit.status).span()
 }
 
-const STATUS_W: u16 = 5;
+const STATUS_W: u16 = 4;
 const WIDE_AUDIT_W: u16 = 9;
-const NARROW_AUDIT_W: u16 = 8;
+const NARROW_AUDIT_W: u16 = 7;
 const WIDE_DIFF_W: u16 = 12;
 const WIDE_INFO_W: u16 = 8;
-const NARROW_INFO_W: u16 = 11;
+const NARROW_INFO_W: u16 = 10;
 const COL_SPACING: u16 = 1;
+const PROJECT_HEADER_W: usize = 7;
+const BRANCH_HEADER_W: usize = 6;
+const MIN_TITLE_W: u16 = 14;
+const MIN_PROJECT_CAP: usize = 10;
+const MAX_PROJECT_CAP: usize = 24;
+const MIN_BRANCH_CAP: usize = 14;
 const RULE_12: &str = "────────────";
 
 fn fixed_rule(width: u16) -> &'static str {
@@ -118,8 +125,18 @@ fn fixed_rule(width: u16) -> &'static str {
     &RULE_12[..bytes]
 }
 
+fn sanitized_project_text(raw: &str) -> String {
+    let clean = sanitize_terminal_text(raw);
+    let trimmed = clean.trim();
+    if trimmed.is_empty() {
+        "-".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 struct ColumnConstraints {
-    items: [Constraint; 6],
+    items: [Constraint; 7],
     len: usize,
 }
 
@@ -129,14 +146,19 @@ impl ColumnConstraints {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct InboxTableColumns {
     wide: bool,
+    project_w: u16,
     title_w: u16,
     branch_w: u16,
 }
 
 impl InboxTableColumns {
+    const fn col_count(self) -> usize {
+        if self.wide { 7 } else { 6 }
+    }
+
     const fn audit_w(self) -> u16 {
         if self.wide {
             WIDE_AUDIT_W
@@ -155,9 +177,51 @@ impl InboxTableColumns {
 
     const fn fixed_width(wide: bool) -> u16 {
         if wide {
-            STATUS_W + WIDE_AUDIT_W + WIDE_DIFF_W + WIDE_INFO_W + COL_SPACING * 5
+            STATUS_W + WIDE_AUDIT_W + WIDE_DIFF_W + WIDE_INFO_W + COL_SPACING * 6
         } else {
-            STATUS_W + NARROW_AUDIT_W + NARROW_INFO_W + COL_SPACING * 4
+            STATUS_W + NARROW_AUDIT_W + NARROW_INFO_W + COL_SPACING * 5
+        }
+    }
+
+    const fn header_cells(self) -> &'static [&'static str] {
+        if self.wide {
+            &["St", "Project", "Title", "Branch", "Audit", "Diff", "Info"]
+        } else {
+            &["St", "Project", "Title", "Branch", "Audit", "Info"]
+        }
+    }
+
+    fn compute(
+        wide: bool,
+        inner_width: u16,
+        longest_project: usize,
+        longest_branch: usize,
+    ) -> Self {
+        let fixed = Self::fixed_width(wide);
+        let flex = inner_width.saturating_sub(fixed);
+        let min_title = MIN_TITLE_W.min(flex);
+        let meta_budget = flex.saturating_sub(min_title);
+
+        let longest_project = longest_project.max(PROJECT_HEADER_W);
+        let longest_branch = longest_branch.max(BRANCH_HEADER_W);
+
+        // Keep room for Branch so a long Project name does not collapse Branch in narrow viewports.
+        let min_branch = (BRANCH_HEADER_W as u16).min(meta_budget / 2);
+        let max_project_allowed = meta_budget.saturating_sub(min_branch);
+        let project_cap = ((usize::from(flex) * 24) / 100).clamp(MIN_PROJECT_CAP, MAX_PROJECT_CAP);
+        let project_w = (longest_project.min(project_cap) as u16).min(max_project_allowed);
+
+        let max_branch_allowed = meta_budget.saturating_sub(project_w);
+        let title_and_branch = flex.saturating_sub(project_w);
+        let branch_cap = ((usize::from(title_and_branch) * 40) / 100).max(MIN_BRANCH_CAP);
+        let branch_w = (longest_branch.min(branch_cap) as u16).min(max_branch_allowed);
+
+        let title_w = flex.saturating_sub(project_w).saturating_sub(branch_w);
+        Self {
+            wide,
+            project_w,
+            title_w,
+            branch_w,
         }
     }
 
@@ -166,25 +230,27 @@ impl InboxTableColumns {
             ColumnConstraints {
                 items: [
                     Constraint::Length(STATUS_W),
+                    Constraint::Length(self.project_w),
                     Constraint::Length(self.title_w),
                     Constraint::Length(self.branch_w),
                     Constraint::Length(WIDE_AUDIT_W),
                     Constraint::Length(WIDE_DIFF_W),
                     Constraint::Length(WIDE_INFO_W),
                 ],
-                len: 6,
+                len: 7,
             }
         } else {
             ColumnConstraints {
                 items: [
                     Constraint::Length(STATUS_W),
+                    Constraint::Length(self.project_w),
                     Constraint::Length(self.title_w),
                     Constraint::Length(self.branch_w),
                     Constraint::Length(NARROW_AUDIT_W),
                     Constraint::Length(NARROW_INFO_W),
                     Constraint::Length(0),
                 ],
-                len: 5,
+                len: 6,
             }
         }
     }
@@ -264,20 +330,24 @@ fn render_section_row(label: &str, approved: bool, cols: InboxTableColumns) -> R
     } else {
         Style::new().fg(FG_ACCENT).add_modifier(Modifier::BOLD)
     };
-    let title_max = usize::from(cols.title_w.max(1));
-    let shown_label = truncate_chars(label, title_max);
-    let label_chars = shown_label.chars().count();
+    let title_max = usize::from(cols.title_w);
+    let shown_label = truncate_display_width(label, title_max);
+    let label_width = Span::raw(shown_label.as_str()).width();
     let mut title_spans = vec![Span::styled(shown_label, label_style)];
-    if title_max > label_chars + 1 {
+    if title_max > label_width + 1 {
         title_spans.push(Span::raw(" "));
         title_spans.push(Span::styled(
-            "─".repeat(title_max - label_chars - 1),
+            "─".repeat(title_max - label_width - 1),
             rule_style,
         ));
     }
 
-    let mut cells = Vec::with_capacity(if cols.wide { 6 } else { 5 });
+    let mut cells = Vec::with_capacity(cols.col_count());
     cells.push(Line::from(Span::styled(fixed_rule(STATUS_W), rule_style)));
+    cells.push(Line::from(Span::styled(
+        "─".repeat(usize::from(cols.project_w)),
+        rule_style,
+    )));
     cells.push(Line::from(title_spans));
     cells.push(Line::from(Span::styled(
         "─".repeat(usize::from(cols.branch_w)),
@@ -306,8 +376,6 @@ fn render_review_row<'a>(
     cols: InboxTableColumns,
     state: &AppState,
 ) -> Row<'a> {
-    let title_max = cols.title_w.max(8) as usize;
-    let branch_max = cols.branch_w.max(6) as usize;
     let is_approved = summary.review.status == ReviewStatus::Approved;
     let dim_approved = is_approved && !is_selected;
     let dim_style = muted_style().add_modifier(Modifier::DIM);
@@ -317,16 +385,24 @@ fn render_review_row<'a>(
         muted_style()
     };
 
+    let project = truncate_sanitized_display_width(
+        &sanitized_project_text(&summary.review.project),
+        usize::from(cols.project_w),
+    );
     let title_prefix = if can_approve_summary(summary) {
         "✓ "
     } else {
         ""
     };
-    let title = format!(
-        "{title_prefix}{}",
-        truncate_chars(&summary.review.title, title_max)
-    );
-    let branch = truncate_chars(&summary.review.branch, branch_max);
+    let title = if title_prefix.is_empty() {
+        truncate_display_width(&summary.review.title, usize::from(cols.title_w))
+    } else {
+        let mut raw = String::with_capacity(title_prefix.len() + summary.review.title.len());
+        raw.push_str(title_prefix);
+        raw.push_str(&summary.review.title);
+        truncate_display_width(&raw, usize::from(cols.title_w))
+    };
+    let branch = truncate_display_width(&summary.review.branch, usize::from(cols.branch_w));
     let confirmed_count = summary
         .audit_summary
         .as_ref()
@@ -372,8 +448,9 @@ fn render_review_row<'a>(
         audit_cell(summary, state)
     };
 
-    let mut cells = Vec::with_capacity(if cols.wide { 6 } else { 5 });
+    let mut cells = Vec::with_capacity(cols.col_count());
     cells.push(Line::from(status_span));
+    cells.push(Line::from(Span::styled(project, secondary_style)));
     cells.push(Line::from(title_span));
     cells.push(Line::from(Span::styled(branch, secondary_style)));
     cells.push(Line::from(audit_span));
@@ -427,33 +504,25 @@ fn render_reviews_table(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     }
 
     let wide = area.width >= 96;
-    let fixed = InboxTableColumns::fixed_width(wide);
-    let flex = inner.width.saturating_sub(fixed);
+    let longest_project = rows
+        .iter()
+        .map(|r| {
+            let clean = sanitized_project_text(&r.review.project);
+            Span::raw(clean.as_str()).width()
+        })
+        .max()
+        .unwrap_or(PROJECT_HEADER_W);
     let longest_branch = rows
         .iter()
-        .map(|r| sanitize_terminal_text(&r.review.branch).chars().count())
+        .map(|r| {
+            let clean = sanitize_terminal_text(&r.review.branch);
+            Span::raw(clean.as_str()).width()
+        })
         .max()
-        .unwrap_or(6)
-        .max(6);
-    let branch_cap = ((usize::from(flex) * 42) / 100).max(16);
-    let min_title = 14u16.min(flex);
-    let max_branch_allowed = flex.saturating_sub(min_title);
-    let branch_w = (longest_branch.min(branch_cap) as u16)
-        .min(max_branch_allowed)
-        .max(10u16.min(max_branch_allowed));
-    let title_w = flex.saturating_sub(branch_w);
-    let cols = InboxTableColumns {
-        wide,
-        title_w,
-        branch_w,
-    };
+        .unwrap_or(BRANCH_HEADER_W);
+    let cols = InboxTableColumns::compute(wide, inner.width, longest_project, longest_branch);
 
-    let header_cells: &[&str] = if wide {
-        &["St", "Title", "Branch", "Audit", "Diff", "Info"]
-    } else {
-        &["St", "Title", "Branch", "Audit", "Info"]
-    };
-    let header = Row::new(header_cells.iter().copied())
+    let header = Row::new(cols.header_cells().iter().copied())
         .style(Style::new().fg(FG_MUTED).add_modifier(Modifier::BOLD))
         .bottom_margin(0);
 
@@ -492,4 +561,135 @@ fn render_reviews_table(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         .header(header)
         .block(block);
     frame.render_widget(table, area);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inbox_table_columns_fit_and_protect_title_and_branch() {
+        struct Case {
+            name: &'static str,
+            wide: bool,
+            inner_width: u16,
+            longest_project: usize,
+            longest_branch: usize,
+            expected_project: u16,
+            expected_title: u16,
+            expected_branch: u16,
+        }
+
+        let cases = [
+            Case {
+                name: "zero inner width",
+                wide: false,
+                inner_width: 0,
+                longest_project: 9,
+                longest_branch: 12,
+                expected_project: 0,
+                expected_title: 0,
+                expected_branch: 0,
+            },
+            Case {
+                name: "ultra narrow reserves title first",
+                wide: false,
+                inner_width: 36,
+                longest_project: 15,
+                longest_branch: 20,
+                expected_project: 0,
+                expected_title: 10,
+                expected_branch: 0,
+            },
+            Case {
+                name: "tight narrow splits meta between project and branch",
+                wide: false,
+                inner_width: 56,
+                longest_project: 20,
+                longest_branch: 20,
+                expected_project: 10,
+                expected_title: 14,
+                expected_branch: 6,
+            },
+            Case {
+                name: "standard 80-col narrow",
+                wide: false,
+                inner_width: 76,
+                longest_project: 9,
+                longest_branch: 14,
+                expected_project: 9,
+                expected_title: 27,
+                expected_branch: 14,
+            },
+            Case {
+                name: "standard 80-col caps long project and branch",
+                wide: false,
+                inner_width: 76,
+                longest_project: 30,
+                longest_branch: 35,
+                expected_project: 12,
+                expected_title: 23,
+                expected_branch: 15,
+            },
+            Case {
+                name: "wide 120-col short metadata uses header widths",
+                wide: true,
+                inner_width: 112,
+                longest_project: 1,
+                longest_branch: 4,
+                expected_project: 7,
+                expected_title: 60,
+                expected_branch: 6,
+            },
+            Case {
+                name: "wide 160-col caps huge project",
+                wide: true,
+                inner_width: 152,
+                longest_project: 40,
+                longest_branch: 31,
+                expected_project: 24,
+                expected_title: 58,
+                expected_branch: 31,
+            },
+        ];
+
+        for case in cases {
+            let cols = InboxTableColumns::compute(
+                case.wide,
+                case.inner_width,
+                case.longest_project,
+                case.longest_branch,
+            );
+            assert_eq!(
+                cols,
+                InboxTableColumns {
+                    wide: case.wide,
+                    project_w: case.expected_project,
+                    title_w: case.expected_title,
+                    branch_w: case.expected_branch,
+                },
+                "{}",
+                case.name
+            );
+            assert_eq!(
+                cols.project_w + cols.title_w + cols.branch_w,
+                case.inner_width
+                    .saturating_sub(InboxTableColumns::fixed_width(case.wide)),
+                "{} flex sum",
+                case.name
+            );
+            assert_eq!(
+                cols.constraints().as_slice().len(),
+                cols.header_cells().len(),
+                "{} header count",
+                case.name
+            );
+            assert_eq!(
+                cols.constraints().as_slice().len(),
+                cols.col_count(),
+                "{} col count",
+                case.name
+            );
+        }
+    }
 }
