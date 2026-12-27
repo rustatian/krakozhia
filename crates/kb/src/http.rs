@@ -7,8 +7,9 @@ use axum::extract::{MatchedPath, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
+use krakozhia_protocol::kb::{KB_REVIEW_SYNC_PATH, KbReviewSyncPayload};
 use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 use tower_http::compression::CompressionLayer;
@@ -16,10 +17,10 @@ use tower_http::compression::predicate::{NotForContentType, Predicate as _, Size
 use tower_http::decompression::RequestDecompressionLayer;
 use tower_http::limit::RequestBodyLimitLayer;
 
-use crate::Store;
 use crate::embedder::GeminiEmbedder;
 use crate::mcp::streamable_http_service;
 use crate::metrics::{MetricsRegistry, PROMETHEUS_CONTENT_TYPE};
+use crate::{Store, StoreError};
 
 /// Maximum HTTP request body size accepted by `krakozhia-kb` (4 MiB).
 pub(crate) const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
@@ -28,6 +29,11 @@ pub(crate) const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
 struct HealthResponse {
     status: &'static str,
     database: String,
+}
+
+#[derive(Serialize)]
+struct ErrorResponse<'a> {
+    error: &'a str,
 }
 
 /// Shared dependencies injected into HTTP and MCP handlers.
@@ -47,6 +53,7 @@ pub fn build_router_with_shutdown(state: AppState, mcp_shutdown: CancellationTok
     Router::new()
         .route("/healthz", get(handle_healthz))
         .route("/metrics", get(handle_metrics))
+        .route(KB_REVIEW_SYNC_PATH, post(handle_sync_review))
         .route_service("/mcp", mcp_service)
         // Enforce the body size limit before and after gzip decompression.
         .layer(RequestBodyLimitLayer::new(MAX_HTTP_BODY_BYTES))
@@ -106,4 +113,27 @@ async fn handle_metrics(State(state): State<AppState>) -> Response {
         body,
     )
         .into_response()
+}
+
+async fn handle_sync_review(
+    State(state): State<AppState>,
+    Json(payload): Json<KbReviewSyncPayload>,
+) -> Response {
+    match crate::sync_review(&state.store, &state.embedder, &payload).await {
+        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        Err(err) => {
+            let status = match err {
+                StoreError::InvalidArgument(_) => StatusCode::BAD_REQUEST,
+                StoreError::NotFound(_) => StatusCode::NOT_FOUND,
+                StoreError::Database(_) | StoreError::Other(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            };
+            (
+                status,
+                Json(ErrorResponse {
+                    error: err.client_message(),
+                }),
+            )
+                .into_response()
+        }
+    }
 }

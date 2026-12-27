@@ -12,10 +12,16 @@ struct Migration {
     sql: &'static str,
 }
 
-const MIGRATIONS: &[Migration] = &[Migration {
-    version: "044_kb_schema.sql",
-    sql: include_str!("migrations/044_kb_schema.sql"),
-}];
+const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: "044_kb_schema.sql",
+        sql: include_str!("migrations/044_kb_schema.sql"),
+    },
+    Migration {
+        version: "045_review_history.sql",
+        sql: include_str!("migrations/045_review_history.sql"),
+    },
+];
 
 impl Store {
     /// Applies embedded SQL migrations in order under a schema-scoped advisory lock.
@@ -118,6 +124,10 @@ mod tests {
                 "kb_chunks",
                 "kb_documents",
                 "kb_projects",
+                "kb_review_audits",
+                "kb_review_findings",
+                "kb_review_revisions",
+                "kb_reviews",
                 "schema_migrations",
             ]
         );

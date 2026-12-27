@@ -7,18 +7,22 @@ use thiserror::Error;
 
 pub(crate) mod kb;
 mod migrate;
+pub(crate) mod reviews;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 
 pub use kb::{
     KbChunkWrite, KbDocUpsertInput, KbExistingDocCheck, KbSearchParams, KbUnchangedDocResult,
 };
+pub use reviews::{ExistingFindingEmbedding, FindingEmbeddingUpdate, KbReviewSearchParams};
 
 /// Aggregate row counts returned by knowledge base store stats.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct StoreStats {
     pub kb_documents: i64,
     pub kb_benchmarks: i64,
+    pub kb_reviews: i64,
+    pub kb_review_findings: i64,
 }
 
 /// Error returned by PostgreSQL store operations.
@@ -77,18 +81,22 @@ impl Store {
         Ok(())
     }
 
-    /// Returns aggregate knowledge base row counts from PostgreSQL.
+    /// Returns aggregate knowledge base and review history row counts from PostgreSQL.
     pub(crate) async fn stats(&self) -> Result<StoreStats, StoreError> {
         let row = sqlx::query(
             "SELECT
                 (SELECT COUNT(*) FROM kb_documents) AS kb_documents,
-                (SELECT COUNT(*) FROM kb_benchmarks) AS kb_benchmarks",
+                (SELECT COUNT(*) FROM kb_benchmarks) AS kb_benchmarks,
+                (SELECT COUNT(*) FROM kb_reviews) AS kb_reviews,
+                (SELECT COUNT(*) FROM kb_review_findings) AS kb_review_findings",
         )
         .fetch_one(&self.pool)
         .await?;
         Ok(StoreStats {
             kb_documents: sqlx::Row::get(&row, "kb_documents"),
             kb_benchmarks: sqlx::Row::get(&row, "kb_benchmarks"),
+            kb_reviews: sqlx::Row::get(&row, "kb_reviews"),
+            kb_review_findings: sqlx::Row::get(&row, "kb_review_findings"),
         })
     }
 }
