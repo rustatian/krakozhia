@@ -1,7 +1,7 @@
 //! Full-repository git snapshot collection and Stage 0 diff gate evaluation.
 
-use std::collections::{BTreeSet, HashSet};
-use std::path::PathBuf;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use krakozhia_artifacts::{MAX_SNAPSHOT_ENTRIES, MAX_SNAPSHOT_TOTAL_BYTES, RepoSnapshotInput};
@@ -26,9 +26,12 @@ mod refs;
 mod working_tree;
 
 use self::files::{
-    BatchBudget, collect_before_files, collect_commit_repo_files, collect_diff_patch,
+    BatchBudget, UntrackedDiffPatch, UntrackedFileMeta, collect_before_files,
+    collect_commit_repo_files, collect_diff_patch,
 };
-use self::parse::{parse_git_null_list, parse_git_numstat, parse_git_raw};
+use self::parse::{
+    GitDiffEntry, GitNumstatEntry, parse_git_null_list, parse_git_numstat, parse_git_raw,
+};
 use self::refs::{resolve_git_review_refs, resolve_workspace, run_git_bytes, run_git_trimmed};
 use self::working_tree::collect_working_tree_repo_files;
 
@@ -41,6 +44,38 @@ pub struct ReviewOptions {
     pub range: Option<String>,
     pub working_tree: bool,
     pub title: Option<String>,
+    pub prior_base_sha: Option<String>,
+    pub prior_head_sha: Option<String>,
+}
+
+#[derive(Default)]
+struct DeltaCollection {
+    prior_head_sha: String,
+    changed_files: Vec<RevisionChangedFile>,
+    patch: Option<String>,
+}
+
+struct ChangedFilesSummary {
+    changed_files: Vec<RevisionChangedFile>,
+    seen_changed: HashSet<String>,
+    added_lines: i32,
+    deleted_lines: i32,
+}
+
+struct GitRawAndNumstat {
+    entries: Vec<GitDiffEntry>,
+    numstats: HashMap<String, GitNumstatEntry>,
+}
+
+struct DeltaInputs<'a> {
+    repo_root: &'a Path,
+    prior_base_sha: Option<&'a str>,
+    current_base_sha: &'a str,
+    prior_head_sha: &'a str,
+    head_sha: Option<&'a str>,
+    repo_omitted: &'a HashMap<String, String>,
+    untracked_meta: &'a [UntrackedFileMeta],
+    untracked_patches: &'a [UntrackedDiffPatch],
 }
 
 /// Full-repository snapshot, diff metadata, and Stage 0 inputs ready to upload.
@@ -88,40 +123,9 @@ pub async fn collect_review_snapshot(opts: &ReviewOptions) -> Result<ReviewSnaps
     let project = non_empty(opts.project.as_deref()).map_or(workspace.project, str::to_string);
 
     let refs = resolve_git_review_refs(&repo_root, opts).await?;
-    let mut raw_args = vec![
-        "-c",
-        "core.quotePath=false",
-        "diff",
-        "--no-ext-diff",
-        "--find-renames",
-        "-z",
-        "--raw",
-        "--no-abbrev",
-        &refs.base_sha,
-    ];
-    let mut numstat_args = vec![
-        "-c",
-        "core.quotePath=false",
-        "diff",
-        "--no-ext-diff",
-        "--find-renames",
-        "-z",
-        "--numstat",
-        &refs.base_sha,
-    ];
-    if !opts.working_tree {
-        raw_args.push(&refs.head_sha);
-        numstat_args.push(&refs.head_sha);
-    }
-
-    let raw_diff = run_git_bytes(&repo_root, &raw_args)
-        .await
-        .context("git diff --raw")?;
-    let numstat_raw = run_git_bytes(&repo_root, &numstat_args)
-        .await
-        .context("git diff --numstat")?;
-    let entries = parse_git_raw(&raw_diff)?;
-    let numstats = parse_git_numstat(&numstat_raw);
+    let head_arg = (!opts.working_tree).then_some(refs.head_sha.as_str());
+    let GitRawAndNumstat { entries, numstats } =
+        run_git_raw_and_numstat(&repo_root, &refs.base_sha, head_arg).await?;
 
     let untracked = if opts.working_tree {
         let raw_untracked = run_git_bytes(
@@ -185,58 +189,39 @@ pub async fn collect_review_snapshot(opts: &ReviewOptions) -> Result<ReviewSnaps
         collect_commit_repo_files(&repo_root, &refs.head_sha, repo_budget).await?
     };
 
+    let summary = assemble_changed_files(
+        entries,
+        &numstats,
+        &before_result.omitted_by_path,
+        &repo_collection.omitted_by_path,
+        &repo_collection.untracked_meta,
+    );
+
     let diff_patch = collect_diff_patch(
         &repo_root,
         &refs.base_sha,
-        (!opts.working_tree).then_some(refs.head_sha.as_str()),
-        &repo_collection.untracked_diff_patch,
+        head_arg,
+        &repo_collection.untracked_patches,
+        &summary.seen_changed,
     )
     .await?;
 
-    let mut before_omitted = before_result.omitted_by_path;
-    let mut repo_omitted = repo_collection.omitted_by_path;
-    let mut changed_files =
-        Vec::with_capacity(entries.len() + repo_collection.untracked_meta.len());
-    let track_seen = !repo_collection.untracked_meta.is_empty();
-    let mut seen_changed = HashSet::with_capacity(if track_seen { entries.len() } else { 0 });
-    let mut total_added = 0i32;
-    let mut total_deleted = 0i32;
-
-    for entry in entries {
-        if track_seen {
-            seen_changed.insert(entry.path.clone());
+    let delta = match non_empty(opts.prior_head_sha.as_deref()) {
+        Some(prior) => {
+            collect_delta_changes(&DeltaInputs {
+                repo_root: &repo_root,
+                prior_base_sha: non_empty(opts.prior_base_sha.as_deref()),
+                current_base_sha: &refs.base_sha,
+                prior_head_sha: prior,
+                head_sha: head_arg,
+                repo_omitted: &repo_collection.omitted_by_path,
+                untracked_meta: &repo_collection.untracked_meta,
+                untracked_patches: &repo_collection.untracked_patches,
+            })
+            .await
         }
-        let stat = numstats.get(&entry.path).copied().unwrap_or_default();
-        let omitted_reason = before_omitted
-            .remove(&entry.path)
-            .or_else(|| repo_omitted.remove(&entry.path))
-            .unwrap_or_default();
-        total_added = total_added.saturating_add(stat.added);
-        total_deleted = total_deleted.saturating_add(stat.deleted);
-        changed_files.push(RevisionChangedFile {
-            path: entry.path,
-            old_path: entry.old_path,
-            change_type: entry.change_type,
-            added_lines: stat.added,
-            deleted_lines: stat.deleted,
-            omitted_reason,
-        });
-    }
-
-    for untracked_info in repo_collection.untracked_meta {
-        if seen_changed.contains(&untracked_info.path) {
-            continue;
-        }
-        total_added = total_added.saturating_add(untracked_info.added_lines);
-        changed_files.push(RevisionChangedFile {
-            path: untracked_info.path,
-            old_path: String::new(),
-            change_type: FileChangeType::Added,
-            added_lines: untracked_info.added_lines,
-            deleted_lines: 0,
-            omitted_reason: untracked_info.omitted_reason,
-        });
-    }
+        None => DeltaCollection::default(),
+    };
 
     let snapshot_origin = if opts.working_tree {
         SnapshotOrigin::WorkingTree
@@ -246,19 +231,20 @@ pub async fn collect_review_snapshot(opts: &ReviewOptions) -> Result<ReviewSnaps
     let tracked_file_count = repo_collection.files.len();
     let skipped_repo_files = repo_collection.skipped_count;
 
-    let file_count = i32::try_from(changed_files.len()).unwrap_or(i32::MAX);
+    let file_count = i32::try_from(summary.changed_files.len()).unwrap_or(i32::MAX);
     let snapshot_input = RepoSnapshotInput {
         meta: RevisionSnapshotMeta {
             base_sha: refs.base_sha.clone(),
             head_sha: refs.head_sha.clone(),
+            prior_head_sha: delta.prior_head_sha,
             snapshot_origin,
-            changed_files,
+            changed_files: summary.changed_files,
+            delta_changed_files: delta.changed_files,
             tracked_file_count,
             skipped_repo_files,
-            ..Default::default()
         },
         diff_patch,
-        delta_patch: None,
+        delta_patch: delta.patch,
         repo_files: repo_collection.files,
         before_files: before_result.files,
     };
@@ -274,27 +260,218 @@ pub async fn collect_review_snapshot(opts: &ReviewOptions) -> Result<ReviewSnaps
         snapshot_origin,
         snapshot_input,
         file_count,
-        added_lines: total_added,
-        deleted_lines: total_deleted,
+        added_lines: summary.added_lines,
+        deleted_lines: summary.deleted_lines,
     })
 }
 
-/// Evaluates tiny-diff, docs-only, touched paths, and languages from changed files.
+async fn run_git_raw_and_numstat(
+    repo_root: &Path,
+    base_sha: &str,
+    head_sha: Option<&str>,
+) -> Result<GitRawAndNumstat> {
+    let mut raw_args = vec![
+        "-c",
+        "core.quotePath=false",
+        "diff",
+        "--no-ext-diff",
+        "--find-renames",
+        "-z",
+        "--raw",
+        "--no-abbrev",
+        base_sha,
+    ];
+    let mut numstat_args = vec![
+        "-c",
+        "core.quotePath=false",
+        "diff",
+        "--no-ext-diff",
+        "--find-renames",
+        "-z",
+        "--numstat",
+        base_sha,
+    ];
+    if let Some(head) = head_sha {
+        raw_args.push(head);
+        numstat_args.push(head);
+    }
+    let raw_diff = run_git_bytes(repo_root, &raw_args)
+        .await
+        .context("git diff --raw")?;
+    let numstat_raw = run_git_bytes(repo_root, &numstat_args)
+        .await
+        .context("git diff --numstat")?;
+    Ok(GitRawAndNumstat {
+        entries: parse_git_raw(&raw_diff)?,
+        numstats: parse_git_numstat(&numstat_raw),
+    })
+}
+
+fn is_non_file_mode(mode: &str) -> bool {
+    matches!(mode, "160000" | "120000")
+}
+
+fn assemble_changed_files(
+    entries: Vec<GitDiffEntry>,
+    numstats: &HashMap<String, GitNumstatEntry>,
+    before_omitted: &HashMap<String, String>,
+    repo_omitted: &HashMap<String, String>,
+    untracked_meta: &[UntrackedFileMeta],
+) -> ChangedFilesSummary {
+    let mut changed_files = Vec::with_capacity(entries.len() + untracked_meta.len());
+    let mut seen_changed = HashSet::with_capacity(entries.len());
+    let mut added_lines = 0i32;
+    let mut deleted_lines = 0i32;
+
+    for entry in entries {
+        seen_changed.insert(entry.path.clone());
+        let stat = numstats.get(&entry.path).copied().unwrap_or_default();
+        let omitted_reason =
+            if is_non_file_mode(&entry.old_mode) || is_non_file_mode(&entry.new_mode) {
+                "submodule".to_string()
+            } else if is_review_lockfile(&entry.path) {
+                "lockfile".to_string()
+            } else if stat.binary {
+                "binary".to_string()
+            } else {
+                before_omitted
+                    .get(&entry.path)
+                    .or_else(|| repo_omitted.get(&entry.path))
+                    .cloned()
+                    .unwrap_or_default()
+            };
+        added_lines = added_lines.saturating_add(stat.added);
+        deleted_lines = deleted_lines.saturating_add(stat.deleted);
+        changed_files.push(RevisionChangedFile {
+            path: entry.path,
+            old_path: entry.old_path,
+            change_type: entry.change_type,
+            added_lines: stat.added,
+            deleted_lines: stat.deleted,
+            omitted_reason,
+        });
+    }
+
+    for untracked_info in untracked_meta {
+        if seen_changed.contains(&untracked_info.path) {
+            continue;
+        }
+        added_lines = added_lines.saturating_add(untracked_info.added_lines);
+        changed_files.push(RevisionChangedFile {
+            path: untracked_info.path.clone(),
+            old_path: String::new(),
+            change_type: FileChangeType::Added,
+            added_lines: untracked_info.added_lines,
+            deleted_lines: 0,
+            omitted_reason: untracked_info.omitted_reason.clone(),
+        });
+    }
+
+    ChangedFilesSummary {
+        changed_files,
+        seen_changed,
+        added_lines,
+        deleted_lines,
+    }
+}
+
+async fn collect_delta_changes(inputs: &DeltaInputs<'_>) -> DeltaCollection {
+    if let Some(prior_base) = inputs.prior_base_sha
+        && prior_base != inputs.current_base_sha
+    {
+        eprintln!(
+            "warning: base commit changed from {prior_base} to {} (branch rebased); falling back to full audit",
+            inputs.current_base_sha
+        );
+        return DeltaCollection::default();
+    }
+
+    let prior = inputs.prior_head_sha.trim();
+    if prior.is_empty() || prior.starts_with('-') || !prior.chars().all(|c| c.is_ascii_hexdigit()) {
+        eprintln!("warning: invalid prior revision commit {prior:?}; falling back to full audit");
+        return DeltaCollection::default();
+    }
+
+    let commit_spec = format!("{prior}^{{commit}}");
+    if run_git_trimmed(inputs.repo_root, &["cat-file", "-e", &commit_spec])
+        .await
+        .is_err()
+    {
+        eprintln!(
+            "warning: prior revision commit {prior} is not available locally; falling back to full audit"
+        );
+        return DeltaCollection::default();
+    }
+
+    let Ok(GitRawAndNumstat { entries, numstats }) =
+        run_git_raw_and_numstat(inputs.repo_root, prior, inputs.head_sha).await
+    else {
+        eprintln!("warning: failed to compute delta diff from {prior}; falling back to full audit");
+        return DeltaCollection::default();
+    };
+    let empty_before = HashMap::new();
+    let summary = assemble_changed_files(
+        entries,
+        &numstats,
+        &empty_before,
+        inputs.repo_omitted,
+        inputs.untracked_meta,
+    );
+
+    let patch = match collect_diff_patch(
+        inputs.repo_root,
+        prior,
+        inputs.head_sha,
+        inputs.untracked_patches,
+        &summary.seen_changed,
+    )
+    .await
+    {
+        Ok(patch) => patch,
+        Err(err) => {
+            eprintln!(
+                "warning: failed to build delta.patch from {prior}: {err}; falling back to full audit"
+            );
+            return DeltaCollection::default();
+        }
+    };
+
+    if summary.changed_files.is_empty() && patch.trim().is_empty() {
+        eprintln!(
+            "warning: no changes found since prior revision {prior}; falling back to full audit"
+        );
+        return DeltaCollection::default();
+    }
+
+    DeltaCollection {
+        prior_head_sha: prior.to_string(),
+        changed_files: summary.changed_files,
+        patch: Some(patch),
+    }
+}
+
+fn is_omitted_for_gate(file: &RevisionChangedFile) -> bool {
+    matches!(
+        file.omitted_reason.trim(),
+        "lockfile" | "binary" | "submodule"
+    ) || is_review_lockfile(&file.path)
+}
+
+/// Evaluates tiny-diff, docs-only, touched paths, delta scope, and languages from changed files.
 ///
 /// Omits only `lockfile`, `binary`, and `submodule` entries so `too_large` source files still
 /// count toward diff size thresholds, touched paths, and languages.
-pub(crate) fn evaluate_diff_gate(changed_files: &[RevisionChangedFile]) -> AuditManifestGate {
+pub(crate) fn evaluate_diff_gate(
+    changed_files: &[RevisionChangedFile],
+    delta_changed_files: &[RevisionChangedFile],
+) -> AuditManifestGate {
     let mut touched_paths_set = BTreeSet::new();
     let mut languages_set = BTreeSet::new();
     let mut non_doc_files = 0usize;
     let mut changed_lines = 0usize;
 
     for file in changed_files {
-        if matches!(
-            file.omitted_reason.trim(),
-            "lockfile" | "binary" | "submodule"
-        ) || is_review_lockfile(&file.path)
-        {
+        if is_omitted_for_gate(file) {
             continue;
         }
         let clean_path = file.path.trim().replace('\\', "/");
@@ -315,6 +492,22 @@ pub(crate) fn evaluate_diff_gate(changed_files: &[RevisionChangedFile]) -> Audit
         touched_paths_set.insert(clean_path);
     }
 
+    let mut delta_touched_set = BTreeSet::new();
+    let mut delta_changed_lines = 0usize;
+    for file in delta_changed_files {
+        if is_omitted_for_gate(file) {
+            continue;
+        }
+        let clean_path = file.path.trim().replace('\\', "/");
+        if clean_path.is_empty() {
+            continue;
+        }
+        let added = usize::try_from(file.added_lines.max(0)).unwrap_or(0);
+        let deleted = usize::try_from(file.deleted_lines.max(0)).unwrap_or(0);
+        delta_changed_lines = delta_changed_lines.saturating_add(added.saturating_add(deleted));
+        delta_touched_set.insert(clean_path);
+    }
+
     let total_touched_paths = touched_paths_set.len();
     let has_infra = touched_paths_set.iter().any(|p| is_infra_path(p));
     let has_perf = touched_paths_set.iter().any(|p| is_perf_systems_path(p))
@@ -328,6 +521,12 @@ pub(crate) fn evaluate_diff_gate(changed_files: &[RevisionChangedFile]) -> Audit
         .into_iter()
         .take(MAX_GATE_TOUCHED_PATHS)
         .collect();
+    let has_delta = !delta_touched_set.is_empty();
+    let delta_total_touched_paths = delta_touched_set.len();
+    let delta_touched_paths = delta_touched_set
+        .into_iter()
+        .take(MAX_GATE_TOUCHED_PATHS)
+        .collect();
 
     AuditManifestGate {
         non_doc_files: i32::try_from(non_doc_files).unwrap_or(i32::MAX),
@@ -338,8 +537,11 @@ pub(crate) fn evaluate_diff_gate(changed_files: &[RevisionChangedFile]) -> Audit
         has_perf,
         total_touched_paths,
         touched_paths,
+        has_delta,
+        delta_changed_lines: i32::try_from(delta_changed_lines).unwrap_or(i32::MAX),
+        delta_total_touched_paths,
+        delta_touched_paths,
         languages: languages_set.into_iter().map(str::to_string).collect(),
-        ..Default::default()
     }
 }
 
@@ -371,33 +573,42 @@ mod tests {
     use super::*;
 
     #[test]
-    fn evaluate_diff_gate_counts_too_large_and_skips_lockfiles_and_binaries() {
-        let gate = evaluate_diff_gate(&[
-            RevisionChangedFile {
-                path: "Cargo.lock".to_string(),
+    fn evaluate_diff_gate_counts_too_large_skips_lockfiles_and_tracks_delta() {
+        let gate = evaluate_diff_gate(
+            &[
+                RevisionChangedFile {
+                    path: "Cargo.lock".to_string(),
+                    change_type: FileChangeType::Modified,
+                    added_lines: 500,
+                    deleted_lines: 0,
+                    omitted_reason: "lockfile".to_string(),
+                    ..Default::default()
+                },
+                RevisionChangedFile {
+                    path: "bin.dat".to_string(),
+                    change_type: FileChangeType::Modified,
+                    added_lines: 0,
+                    deleted_lines: 0,
+                    omitted_reason: "binary".to_string(),
+                    ..Default::default()
+                },
+                RevisionChangedFile {
+                    path: "src/huge.rs".to_string(),
+                    change_type: FileChangeType::Modified,
+                    added_lines: 300,
+                    deleted_lines: 100,
+                    omitted_reason: "too_large".to_string(),
+                    ..Default::default()
+                },
+            ],
+            &[RevisionChangedFile {
+                path: "src/fix.rs".to_string(),
                 change_type: FileChangeType::Modified,
-                added_lines: 500,
-                deleted_lines: 0,
-                omitted_reason: "lockfile".to_string(),
+                added_lines: 8,
+                deleted_lines: 2,
                 ..Default::default()
-            },
-            RevisionChangedFile {
-                path: "bin.dat".to_string(),
-                change_type: FileChangeType::Modified,
-                added_lines: 0,
-                deleted_lines: 0,
-                omitted_reason: "binary".to_string(),
-                ..Default::default()
-            },
-            RevisionChangedFile {
-                path: "src/huge.rs".to_string(),
-                change_type: FileChangeType::Modified,
-                added_lines: 300,
-                deleted_lines: 100,
-                omitted_reason: "too_large".to_string(),
-                ..Default::default()
-            },
-        ]);
+            }],
+        );
         assert_eq!(gate.non_doc_files, 1);
         assert_eq!(gate.changed_lines, 400);
         assert!(!gate.tiny_diff);
@@ -405,15 +616,30 @@ mod tests {
         assert!(gate.has_perf);
         assert_eq!(gate.touched_paths, vec!["src/huge.rs"]);
         assert_eq!(gate.languages, vec!["rust"]);
+        assert!(gate.has_delta);
+        assert_eq!(gate.delta_changed_lines, 10);
+        assert_eq!(gate.delta_total_touched_paths, 1);
+        assert_eq!(gate.delta_touched_paths, vec!["src/fix.rs"]);
 
-        let docs = evaluate_diff_gate(&[RevisionChangedFile {
-            path: "README.md".to_string(),
-            change_type: FileChangeType::Modified,
-            added_lines: 120,
-            deleted_lines: 0,
-            ..Default::default()
-        }]);
+        let docs = evaluate_diff_gate(
+            &[RevisionChangedFile {
+                path: "README.md".to_string(),
+                change_type: FileChangeType::Modified,
+                added_lines: 120,
+                deleted_lines: 0,
+                ..Default::default()
+            }],
+            &[RevisionChangedFile {
+                path: "Cargo.lock".to_string(),
+                change_type: FileChangeType::Modified,
+                added_lines: 50,
+                deleted_lines: 0,
+                omitted_reason: "lockfile".to_string(),
+                ..Default::default()
+            }],
+        );
         assert!(docs.docs_only);
         assert!(!docs.tiny_diff);
+        assert!(!docs.has_delta);
     }
 }

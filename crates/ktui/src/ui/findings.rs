@@ -9,23 +9,23 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, List, ListItem, Padding, Paragraph, Wrap};
 
 use crate::state::{
-    AppState, ConfirmedSendCounts, DetailState, FindingsPane, is_audit_findings_cleared,
-    is_finding_visible_by_default, send_confirmed_block_reason,
+    ActionableSendCounts, AppState, DetailState, FindingsPane, is_audit_findings_cleared,
+    is_finding_visible_by_default, send_queue_block_reason,
 };
 use krakozhia_protocol::audit::{ReviewAuditDetailResponse, ReviewAuditStatus};
 use krakozhia_protocol::finding::{
-    ReviewFinding, ReviewFindingCategory, ReviewFindingHumanDecision, ReviewFindingTriageStatus,
+    FindingVerificationStatus, ReviewFinding, ReviewFindingCategory, ReviewFindingHumanDecision,
 };
 
 use super::RenderCache;
 use super::highlight::{CodeCardSpec, render_code_card};
 use super::markdown::{markdown_plain_excerpt, render_markdown_with_lang};
 use super::theme::{
-    BG_PANEL, Badge, FG_ACCENT, FG_PURPLE, FG_SUCCESS, FG_TEXT, FG_WARNING, active_pill_style,
-    border_style, decision_badge, focused_border_style, list_scroll_offset, muted_style,
-    render_scrolled_lines, render_vertical_scrollbar, sanitize_terminal_text, scroll_title_suffix,
-    selected_style, severity_badge, triage_badge, truncate_chars, truncate_display_width,
-    wrap_styled_lines,
+    BG_PANEL, Badge, FG_ACCENT, FG_ERROR, FG_PURPLE, FG_SUCCESS, FG_TEXT, FG_WARNING,
+    active_pill_style, border_style, decision_badge, focused_border_style, list_scroll_offset,
+    muted_style, render_scrolled_lines, render_vertical_scrollbar, sanitize_terminal_text,
+    scroll_title_suffix, selected_style, severity_badge, truncate_chars, truncate_display_width,
+    verification_badge, wrap_styled_lines,
 };
 
 pub(super) fn render_findings(
@@ -136,10 +136,9 @@ pub(super) fn render_findings(
         cache,
     );
 
-    let counts = detail_state.confirmed_send_counts();
+    let counts = detail_state.actionable_send_counts();
     let interactive =
-        send_confirmed_block_reason(detail.review.status, audit.audit.status, counts.confirmed)
-            .is_none();
+        send_queue_block_reason(detail.review.status, audit.audit.status, counts.total).is_none();
     render_queue_bar(frame, chunks[2], counts, audit_sent, interactive);
 }
 
@@ -149,11 +148,11 @@ fn render_summary_strip(
     detail_state: &DetailState,
     audit: &ReviewAuditDetailResponse,
 ) {
-    let triage_summary_md = &audit.audit.triage_summary_md;
-    let summary = if triage_summary_md.trim().is_empty() {
-        "No triage summary yet.".to_string()
+    let summary_md = &audit.audit.triage_summary_md;
+    let summary = if summary_md.trim().is_empty() {
+        "No audit summary yet.".to_string()
     } else {
-        markdown_plain_excerpt(triage_summary_md, area.width.saturating_sub(4) as usize)
+        markdown_plain_excerpt(summary_md, area.width.saturating_sub(4) as usize)
     };
     let mut visible_total = 0usize;
     let mut node_counts: BTreeMap<String, usize> = BTreeMap::new();
@@ -282,7 +281,7 @@ fn render_findings_list(
             let mut spans = vec![
                 severity_badge(finding.severity).bold_span(),
                 Span::raw(" "),
-                triage_badge(finding.triage_status).span(),
+                verification_badge(finding.verification_status).span(),
                 Span::raw(" "),
             ];
             if finding.human_decision != ReviewFindingHumanDecision::Pending {
@@ -325,12 +324,15 @@ fn section_rule(title: &'static str, color: Color, width: u16) -> Line<'static> 
     ])
 }
 
-const fn readable_triage_badge(status: ReviewFindingTriageStatus) -> Badge {
-    let color = triage_badge(status).color;
+const fn readable_verification_badge(status: FindingVerificationStatus) -> Badge {
+    let color = verification_badge(status).color;
     let label = match status {
-        ReviewFindingTriageStatus::Confirmed => "triage:CONFIRMED",
-        ReviewFindingTriageStatus::Dismissed => "triage:DISMISSED",
-        ReviewFindingTriageStatus::Pending => "triage:PENDING",
+        FindingVerificationStatus::Verified => "VERIFIED",
+        FindingVerificationStatus::Unverified => "UNVERIFIED",
+        FindingVerificationStatus::Disputed => "DISPUTED",
+        FindingVerificationStatus::VerifierDismissed => "VERIFIER DISMISSED",
+        FindingVerificationStatus::HumanDismissed => "HUMAN DISMISSED",
+        FindingVerificationStatus::Pending => "PENDING",
     };
     Badge::new(label, color)
 }
@@ -363,11 +365,17 @@ fn build_finding_detail_lines(
 ) -> Vec<Line<'static>> {
     let clean_path = sanitize_terminal_text(&finding.file_path);
 
-    let mut badge_spans = vec![
-        severity_badge(finding.severity).bold_span(),
-        Span::raw("  "),
-        readable_triage_badge(finding.triage_status).bold_span(),
-    ];
+    let mut badge_spans = vec![severity_badge(finding.severity).bold_span()];
+    if let Some(orig) = finding.original_severity
+        && orig != finding.severity
+    {
+        badge_spans.push(Span::styled(
+            format!(" (was {})", severity_badge(orig).label),
+            muted_style(),
+        ));
+    }
+    badge_spans.push(Span::raw("  "));
+    badge_spans.push(readable_verification_badge(finding.verification_status).bold_span());
     if let Some(dec) = readable_decision_badge(finding.human_decision, audit_sent) {
         badge_spans.push(Span::raw("  "));
         badge_spans.push(dec.bold_span());
@@ -508,10 +516,11 @@ fn build_finding_detail_lines(
     }
     push_md_section(
         &mut lines,
-        "Triage Note",
+        "Verifier Note",
         FG_PURPLE,
-        &finding.main_agent_note,
+        &finding.verifier_note,
     );
+    push_md_section(&mut lines, "Dispute Proof", FG_ERROR, &finding.dispute_note);
 
     wrap_styled_lines(lines, width)
 }
@@ -529,7 +538,11 @@ fn finding_content_hash(finding: &ReviewFinding, audit_sent: bool) -> u64 {
     let mut hasher = DefaultHasher::new();
     finding.title.hash(&mut hasher);
     severity_badge(finding.severity).label.hash(&mut hasher);
-    readable_triage_badge(finding.triage_status)
+    finding
+        .original_severity
+        .map(|orig| severity_badge(orig).label)
+        .hash(&mut hasher);
+    readable_verification_badge(finding.verification_status)
         .label
         .hash(&mut hasher);
     audit_sent.hash(&mut hasher);
@@ -550,7 +563,8 @@ fn finding_content_hash(finding: &ReviewFinding, audit_sent: bool) -> u64 {
     finding.code_snippet.hash(&mut hasher);
     finding.trigger_md.hash(&mut hasher);
     finding.suggested_fix_md.hash(&mut hasher);
-    finding.main_agent_note.hash(&mut hasher);
+    finding.verifier_note.hash(&mut hasher);
+    finding.dispute_note.hash(&mut hasher);
     finding.references.len().hash(&mut hasher);
     for r in &finding.references {
         r.file_path.hash(&mut hasher);
@@ -610,7 +624,7 @@ fn render_finding_detail(
 fn render_queue_bar(
     frame: &mut Frame<'_>,
     area: Rect,
-    counts: ConfirmedSendCounts,
+    counts: ActionableSendCounts,
     sent: bool,
     interactive: bool,
 ) {
@@ -619,22 +633,74 @@ fn render_queue_bar(
         (false, true) => "ready",
         (false, false) => "read-only",
     };
-    let line1 = Line::from(vec![
-        Span::styled(
-            format!(" Confirmed: {}  ", counts.confirmed),
-            Style::new().fg(FG_TEXT).add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(format!("({mode_note})"), muted_style()),
-    ]);
+    let compact = area.width < 46;
+    let mut line1_spans = vec![Span::styled(
+        if compact {
+            format!(" Q:{} ", counts.total)
+        } else {
+            format!(" Actionable: {} ", counts.total)
+        },
+        Style::new().fg(FG_TEXT).add_modifier(Modifier::BOLD),
+    )];
+    if counts.verified > 0 {
+        line1_spans.push(Span::styled(
+            if compact {
+                format!("v:{} ", counts.verified)
+            } else {
+                format!("ver:{} ", counts.verified)
+            },
+            Style::new().fg(FG_SUCCESS),
+        ));
+    }
+    if counts.unverified > 0 {
+        line1_spans.push(Span::styled(
+            if compact {
+                format!("u:{} ", counts.unverified)
+            } else {
+                format!("unver:{} ", counts.unverified)
+            },
+            Style::new().fg(FG_WARNING),
+        ));
+    }
+    if counts.disputed > 0 {
+        line1_spans.push(Span::styled(
+            if compact {
+                format!("d:{} ", counts.disputed)
+            } else {
+                format!("disp:{} ", counts.disputed)
+            },
+            Style::new().fg(FG_ERROR),
+        ));
+    }
+    line1_spans.push(Span::styled(format!("({mode_note})"), muted_style()));
+    let max_w = usize::from(area.width);
+    let mut bounded_line1 = Vec::with_capacity(line1_spans.len());
+    let mut used_w = 0usize;
+    for span in line1_spans {
+        let w = span.width();
+        if used_w + w <= max_w {
+            used_w += w;
+            bounded_line1.push(span);
+        } else {
+            let rem = max_w.saturating_sub(used_w);
+            if rem > 0 {
+                bounded_line1.push(Span::styled(
+                    truncate_display_width(span.content.as_ref(), rem),
+                    span.style,
+                ));
+            }
+            break;
+        }
+    }
     let line2 = Line::from(Span::styled(
         truncate_chars(
-            " Tab:Pane  S:Send Confirmed  h:Hidden  c:Clear",
-            area.width as usize,
+            " Tab:Pane  S:Send Queue  d:Dismiss  h:Hidden  c:Clear",
+            max_w,
         ),
         muted_style(),
     ));
     frame.render_widget(
-        Paragraph::new(vec![line1, line2]).style(Style::new().bg(BG_PANEL)),
+        Paragraph::new(vec![Line::from(bounded_line1), line2]).style(Style::new().bg(BG_PANEL)),
         area,
     );
 }
@@ -644,17 +710,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn finding_content_hash_changes_when_audit_sent_flips() {
-        let finding = ReviewFinding {
+    fn finding_content_hash_changes_when_audit_sent_or_notes_flip() {
+        let mut finding = ReviewFinding {
             id: 1,
             node_key: "general".to_string(),
-            triage_status: ReviewFindingTriageStatus::Confirmed,
+            verification_status: FindingVerificationStatus::Verified,
             human_decision: ReviewFindingHumanDecision::Approved,
             ..Default::default()
         };
-        assert_ne!(
-            finding_content_hash(&finding, false),
-            finding_content_hash(&finding, true)
-        );
+        let base = finding_content_hash(&finding, false);
+        assert_ne!(base, finding_content_hash(&finding, true));
+        finding.verifier_note = "Confirmed at src/lib.rs:10".to_string();
+        assert_ne!(base, finding_content_hash(&finding, false));
+        let with_ver = finding_content_hash(&finding, false);
+        finding.dispute_note = "Test proves lock is released".to_string();
+        assert_ne!(with_ver, finding_content_hash(&finding, false));
     }
 }

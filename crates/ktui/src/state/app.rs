@@ -38,20 +38,31 @@ pub struct ToastState {
     pub message: String,
 }
 
-/// Snapshot payload that `ConfirmSendConfirmed` displays and validates.
+/// Snapshot payload that `ConfirmSendQueue` displays and validates.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ConfirmSendConfirmedModal {
+pub struct ConfirmSendQueueModal {
     pub review_id: String,
     pub audit_id: String,
     pub finding_ids: Vec<i64>,
-    pub pending_count: usize,
+    pub unverified_count: usize,
+    pub disputed_count: usize,
+}
+
+/// Snapshot payload that `ConfirmDismissFinding` displays and validates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfirmDismissFindingModal {
+    pub review_id: String,
+    pub audit_id: String,
+    pub finding_id: i64,
+    pub finding_title: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModalState {
     Help,
     Search { query: String },
-    ConfirmSendConfirmed(Box<ConfirmSendConfirmedModal>),
+    ConfirmSendQueue(Box<ConfirmSendQueueModal>),
+    ConfirmDismissFinding(Box<ConfirmDismissFindingModal>),
 }
 
 /// Adaptive animation clock driving active node spinners.
@@ -555,7 +566,7 @@ mod tests {
             "rev_appr",
             ReviewStatus::Approved,
             Some(ReviewAuditSummary {
-                status: ReviewAuditStatus::AwaitingTriage,
+                status: ReviewAuditStatus::Reviewing,
                 total_reviewers: 3,
                 done_reviewers: 3,
                 ..Default::default()
@@ -572,7 +583,7 @@ mod tests {
 
         inbox_app.apply_review_detail(detail_with_audit(
             ReviewStatus::Approved,
-            Some(ReviewAuditStatus::AwaitingTriage),
+            Some(ReviewAuditStatus::Reviewing),
             vec![make_run(ReviewAuditRunStatus::Completed)],
         ));
         assert!(!inbox_app.has_active_audit());

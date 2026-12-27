@@ -1,13 +1,14 @@
 use std::time::Instant;
 
+use krakozhia_protocol::audit::ReviewAuditStatus;
 use krakozhia_protocol::temporal::{CancelAuditInput, SubmitFixPlanInput, UpdateReviewStatusInput};
 use krakozhia_protocol::temporal_client::{
     ReviewListScope, ReviewTemporalClient, TemporalClientError,
 };
 use ktui::rex::format_osc_7501;
 use ktui::state::{
-    AppState, DetailState, DetailTab, Route, SendConfirmedBlock, ToastLevel,
-    send_confirmed_block_reason, sorted_confirmed_finding_ids,
+    AppState, DetailState, DetailTab, Route, SendQueueBlock, ToastLevel, is_dismissable_finding,
+    send_queue_block_reason, sorted_actionable_finding_ids,
 };
 use ktui::ui::sanitize_terminal_text;
 
@@ -19,6 +20,8 @@ use super::{
 
 const FINDINGS_CHANGED_MSG: &str =
     "Findings changed while dialog was open. Review and press S again.";
+const DISMISS_CHANGED_MSG: &str =
+    "Findings changed while dialog was open. Review and press d again.";
 const OFFLINE_ACTION_MSG: &str = "Offline: reconnecting to Temporal.";
 
 pub(super) fn sync_toast_expiry(state: &AppState, ctx: &mut RuntimeContext) {
@@ -251,68 +254,132 @@ pub(super) fn dispatch_effects(
                         .await;
                 });
             }
-            RuntimeEffect::SendConfirmed {
+            RuntimeEffect::SendQueue {
                 review_id,
                 audit_id,
-                mut finding_ids,
-            } => {
-                finding_ids.sort_unstable();
-                let Some(detail) = state.detail.as_ref().and_then(|d| d.detail.as_ref()) else {
-                    state.set_toast(ToastLevel::Warning, FINDINGS_CHANGED_MSG);
-                    continue;
-                };
-                let Some(audit) = detail.latest_audit.as_ref().filter(|a| {
-                    detail.review.id == review_id
-                        && a.audit.id == audit_id
-                        && a.audit.review_id == review_id
-                        && a.audit.revision == detail.review.current_revision
-                }) else {
-                    state.set_toast(ToastLevel::Warning, FINDINGS_CHANGED_MSG);
-                    continue;
-                };
-                let live_confirmed_ids = sorted_confirmed_finding_ids(&audit.findings);
-                if let Some(block) = send_confirmed_block_reason(
-                    detail.review.status,
-                    audit.audit.status,
-                    live_confirmed_ids.len(),
-                ) {
-                    let (SendConfirmedBlock::Info(message) | SendConfirmedBlock::Warning(message)) =
-                        block;
-                    state.set_toast(ToastLevel::Warning, message);
-                    continue;
-                }
-                if live_confirmed_ids != finding_ids {
-                    state.set_toast(ToastLevel::Warning, FINDINGS_CHANGED_MSG);
-                    continue;
-                }
-                let Some(client) = require_client(state, ctx) else {
-                    continue;
-                };
-                let tx = ctx.action_tx.clone();
-                tokio::spawn(async move {
-                    let result = client
-                        .submit_fix_plan(
-                            &review_id,
-                            &SubmitFixPlanInput {
-                                audit_id,
-                                approved_finding_ids: live_confirmed_ids,
-                                ..Default::default()
-                            },
-                        )
-                        .await
-                        .map(Box::new)
-                        .map_err(|e| e.to_string());
-                    let _ = tx
-                        .send(ActionResult::UpdatedState {
-                            message: "Confirmed findings sent.",
-                            result,
-                        })
-                        .await;
-                });
-            }
+                finding_ids,
+            } => handle_send_queue(review_id, audit_id, finding_ids, state, ctx),
+            RuntimeEffect::DismissFinding {
+                review_id,
+                audit_id,
+                finding_id,
+            } => handle_dismiss_finding(review_id, audit_id, finding_id, state, ctx),
         }
     }
     should_quit
+}
+
+fn handle_send_queue(
+    review_id: String,
+    audit_id: String,
+    mut finding_ids: Vec<i64>,
+    state: &mut AppState,
+    ctx: &mut RuntimeContext,
+) {
+    finding_ids.sort_unstable();
+    let Some(detail) = state.detail.as_ref().and_then(|d| d.detail.as_ref()) else {
+        state.set_toast(ToastLevel::Warning, FINDINGS_CHANGED_MSG);
+        return;
+    };
+    let Some(audit) = detail.latest_audit.as_ref().filter(|a| {
+        detail.review.id == review_id
+            && a.audit.id == audit_id
+            && a.audit.review_id == review_id
+            && a.audit.revision == detail.review.current_revision
+    }) else {
+        state.set_toast(ToastLevel::Warning, FINDINGS_CHANGED_MSG);
+        return;
+    };
+    let live_actionable_ids = sorted_actionable_finding_ids(&audit.findings);
+    if let Some(block) = send_queue_block_reason(
+        detail.review.status,
+        audit.audit.status,
+        live_actionable_ids.len(),
+    ) {
+        let (SendQueueBlock::Info(message) | SendQueueBlock::Warning(message)) = block;
+        state.set_toast(ToastLevel::Warning, message);
+        return;
+    }
+    if live_actionable_ids != finding_ids {
+        state.set_toast(ToastLevel::Warning, FINDINGS_CHANGED_MSG);
+        return;
+    }
+    let Some(client) = require_client(state, ctx) else {
+        return;
+    };
+    let tx = ctx.action_tx.clone();
+    tokio::spawn(async move {
+        let result = client
+            .submit_fix_plan(
+                &review_id,
+                &SubmitFixPlanInput {
+                    audit_id,
+                    approved_finding_ids: live_actionable_ids,
+                    dismissed_finding_ids: Vec::new(),
+                },
+            )
+            .await
+            .map(Box::new)
+            .map_err(|e| e.to_string());
+        let _ = tx
+            .send(ActionResult::UpdatedState {
+                message: "Fix queue sent.",
+                result,
+            })
+            .await;
+    });
+}
+
+fn handle_dismiss_finding(
+    review_id: String,
+    audit_id: String,
+    finding_id: i64,
+    state: &mut AppState,
+    ctx: &mut RuntimeContext,
+) {
+    let Some(detail) = state.detail.as_ref().and_then(|d| d.detail.as_ref()) else {
+        state.set_toast(ToastLevel::Warning, DISMISS_CHANGED_MSG);
+        return;
+    };
+    let valid = detail.latest_audit.as_ref().is_some_and(|a| {
+        detail.review.id == review_id
+            && !detail.review.status.is_closed()
+            && a.audit.id == audit_id
+            && a.audit.review_id == review_id
+            && a.audit.revision == detail.review.current_revision
+            && a.audit.status == ReviewAuditStatus::AwaitingHuman
+            && a.findings
+                .iter()
+                .any(|f| f.id == finding_id && is_dismissable_finding(f))
+    });
+    if !valid {
+        state.set_toast(ToastLevel::Warning, DISMISS_CHANGED_MSG);
+        return;
+    }
+    let Some(client) = require_client(state, ctx) else {
+        return;
+    };
+    let tx = ctx.action_tx.clone();
+    tokio::spawn(async move {
+        let result = client
+            .submit_fix_plan(
+                &review_id,
+                &SubmitFixPlanInput {
+                    audit_id,
+                    approved_finding_ids: Vec::new(),
+                    dismissed_finding_ids: vec![finding_id],
+                },
+            )
+            .await
+            .map(Box::new)
+            .map_err(|e| e.to_string());
+        let _ = tx
+            .send(ActionResult::UpdatedState {
+                message: "Finding dismissed.",
+                result,
+            })
+            .await;
+    });
 }
 
 pub(super) fn apply_action_result(

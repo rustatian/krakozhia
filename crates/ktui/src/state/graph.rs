@@ -27,7 +27,7 @@ pub struct GraphNodeView {
     pub finished_at: Option<i64>,
 }
 
-/// Deterministic 3-stage column layout and summary counts for a Review Graph audit.
+/// Deterministic 4-stage column layout and summary counts for a Review Graph audit.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GraphLayout {
     pub columns: Vec<GraphColumn>,
@@ -70,7 +70,10 @@ fn run_display_label(run: &ReviewAuditRun) -> &str {
 }
 
 fn effective_raw_finding_count(run: &ReviewAuditRun, audit: &ReviewAuditDetailResponse) -> i32 {
-    if run.node_kind == ReviewAuditNodeKind::Synthesizer {
+    if matches!(
+        run.node_kind,
+        ReviewAuditNodeKind::Deduplicator | ReviewAuditNodeKind::Synthesizer
+    ) {
         return if run.status == ReviewAuditRunStatus::Completed {
             audit
                 .findings
@@ -108,7 +111,8 @@ fn node_status_note(run: &ReviewAuditRun) -> Option<String> {
 fn column_label(bucket_idx: usize, nodes: &[GraphNodeView]) -> &'static str {
     match bucket_idx {
         0 => "Planner",
-        2 => "Synthesizer",
+        2 => "Deduplicator",
+        3 => "Verifiers",
         _ if nodes
             .iter()
             .all(|n| n.node_kind == ReviewAuditNodeKind::Specialist) =>
@@ -119,13 +123,13 @@ fn column_label(bucket_idx: usize, nodes: &[GraphNodeView]) -> &'static str {
     }
 }
 
-/// Groups audit runs into Planner, Reviewers or Specialists, and Synthesizer columns.
+/// Groups audit runs into Planner, Reviewers or Specialists, Deduplicator, and Verifiers columns.
 pub fn build_review_graph_layout(audit: &ReviewAuditDetailResponse) -> GraphLayout {
     if audit.runs.is_empty() {
         return GraphLayout::default();
     }
 
-    let mut buckets: [Vec<&ReviewAuditRun>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    let mut buckets: [Vec<&ReviewAuditRun>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
     for run in &audit.runs {
         buckets[stage_bucket(run.node_kind)].push(run);
     }
@@ -205,19 +209,26 @@ mod tests {
     }
 
     #[test]
-    fn groups_runs_into_three_deterministic_stage_columns() {
+    fn groups_runs_into_four_deterministic_stage_columns() {
         let mut sec = make_run(
             "correctness-security",
             ReviewAuditNodeKind::Specialist,
             ReviewAuditRunStatus::Completed,
         );
         sec.raw_finding_count = 3;
+        let mut ver = make_run(
+            "verifier-1",
+            ReviewAuditNodeKind::Verifier,
+            ReviewAuditRunStatus::Completed,
+        );
+        ver.raw_finding_count = 2;
 
         let audit = ReviewAuditDetailResponse {
             runs: vec![
+                ver,
                 make_run(
-                    "synthesizer",
-                    ReviewAuditNodeKind::Synthesizer,
+                    "deduplicator",
+                    ReviewAuditNodeKind::Deduplicator,
                     ReviewAuditRunStatus::Completed,
                 ),
                 sec,
@@ -255,15 +266,18 @@ mod tests {
             vec![
                 vec!["planner"],
                 vec!["correctness-security", "performance-systems"],
-                vec!["synthesizer"],
+                vec!["deduplicator"],
+                vec!["verifier-1"],
             ]
         );
         assert_eq!(layout.columns[0].label, "Planner");
         assert_eq!(layout.columns[1].label, "Specialists");
-        assert_eq!(layout.columns[2].label, "Synthesizer");
+        assert_eq!(layout.columns[2].label, "Deduplicator");
+        assert_eq!(layout.columns[3].label, "Verifiers");
         assert_eq!(layout.columns[1].nodes[0].raw_finding_count, 3);
         assert_eq!(layout.columns[1].nodes[1].raw_finding_count, 2);
         assert_eq!(layout.columns[2].nodes[0].raw_finding_count, 1);
+        assert_eq!(layout.columns[3].nodes[0].raw_finding_count, 2);
         assert_eq!(layout.raw_findings, 5);
     }
 
@@ -282,8 +296,8 @@ mod tests {
                     ReviewAuditRunStatus::Completed,
                 ),
                 make_run(
-                    "synthesizer",
-                    ReviewAuditNodeKind::Synthesizer,
+                    "verifier-1",
+                    ReviewAuditNodeKind::Verifier,
                     ReviewAuditRunStatus::Completed,
                 ),
             ],
@@ -292,8 +306,9 @@ mod tests {
         let layout = build_review_graph_layout(&audit);
         assert_eq!(
             column_keys(&layout),
-            vec![vec!["general"], vec!["synthesizer"]]
+            vec![vec!["general"], vec!["verifier-1"]]
         );
         assert_eq!(layout.columns[0].label, "Reviewers");
+        assert_eq!(layout.columns[1].label, "Verifiers");
     }
 }

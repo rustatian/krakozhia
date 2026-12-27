@@ -14,7 +14,9 @@ use krakozhia_artifacts::{
 };
 use krakozhia_protocol::skill::is_review_lockfile;
 
-use super::files::{BatchBudget, RepoFilesCollection, UntrackedFileMeta, is_binary_review_data};
+use super::files::{
+    BatchBudget, RepoFilesCollection, UntrackedDiffPatch, UntrackedFileMeta, is_binary_review_data,
+};
 use super::parse::parse_git_null_list;
 use super::refs::run_git_bytes;
 
@@ -68,7 +70,8 @@ pub(super) async fn collect_working_tree_repo_files(
         let mut skipped = 0usize;
         let mut omitted_by_path = HashMap::new();
         let mut untracked_meta = Vec::with_capacity(untracked_cap);
-        let mut untracked_diff_patch = String::new();
+        let mut untracked_patches = Vec::with_capacity(untracked_cap);
+        let mut untracked_patch_bytes = 0usize;
 
         for target in targets {
             let skip_reason = if is_review_lockfile(&target.rel_path) {
@@ -95,16 +98,19 @@ pub(super) async fn collect_working_tree_repo_files(
                         if target.is_untracked {
                             let text = std::str::from_utf8(&content).unwrap_or("");
                             let line_count = count_lines(text);
-                            append_added_unified_diff(
-                                &mut untracked_diff_patch,
-                                &target.rel_path,
-                                text,
-                                line_count,
-                            );
-                            if untracked_diff_patch.len() > MAX_SNAPSHOT_METADATA_BYTES {
+                            let mut patch = String::new();
+                            append_added_unified_diff(&mut patch, &target.rel_path, text, line_count);
+                            untracked_patch_bytes = untracked_patch_bytes.saturating_add(patch.len());
+                            if untracked_patch_bytes > MAX_SNAPSHOT_METADATA_BYTES {
                                 bail!(
                                     "synthesized untracked diff exceeds {MAX_SNAPSHOT_METADATA_BYTES} bytes limit"
                                 );
+                            }
+                            if !patch.is_empty() {
+                                untracked_patches.push(UntrackedDiffPatch {
+                                    path: target.rel_path.clone(),
+                                    patch,
+                                });
                             }
                             untracked_meta.push(UntrackedFileMeta {
                                 path: target.rel_path.clone(),
@@ -137,7 +143,7 @@ pub(super) async fn collect_working_tree_repo_files(
             skipped_count: skipped,
             omitted_by_path,
             untracked_meta,
-            untracked_diff_patch,
+            untracked_patches,
         })
     })
     .await?

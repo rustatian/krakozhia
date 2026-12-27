@@ -8,8 +8,8 @@ use crate::state::{AppState, InboxStatusFilter, can_approve_summary, is_blocking
 use krakozhia_protocol::review::{ReviewStatus, ReviewSummary};
 
 use super::theme::{
-    FG_ACCENT, FG_MUTED, FG_SUCCESS, FG_WARNING, active_pill_style, audit_status_badge, bar_pad,
-    border_style, focused_border_style, list_scroll_offset, muted_style, panel_style,
+    FG_ACCENT, FG_ERROR, FG_MUTED, FG_SUCCESS, FG_WARNING, active_pill_style, audit_status_badge,
+    bar_pad, border_style, focused_border_style, list_scroll_offset, muted_style, panel_style,
     review_status_badge, sanitize_terminal_text, selected_style, truncate_display_width,
     truncate_sanitized_display_width,
 };
@@ -403,27 +403,52 @@ fn render_review_row<'a>(
         truncate_display_width(&raw, usize::from(cols.title_w))
     };
     let branch = truncate_display_width(&summary.review.branch, usize::from(cols.branch_w));
-    let confirmed_count = summary
+    let actionable_count = summary.audit_summary.as_ref().map_or(0, |a| {
+        a.confirmed_count
+            .max(0)
+            .saturating_add(a.unverified_count.max(0))
+            .saturating_add(a.disputed_count.max(0))
+    });
+    let disputed_count = summary
         .audit_summary
         .as_ref()
-        .map_or(0, |a| a.confirmed_count.max(0));
+        .map_or(0, |a| a.disputed_count.max(0));
+    let info_budget = usize::from(cols.info_w());
     let mut info_parts = Vec::new();
-    if confirmed_count > 0 {
+    let mut info_used = 0usize;
+    if actionable_count > 0 {
         let count_style = if dim_approved {
             dim_style
         } else {
             Style::new().fg(FG_ACCENT).add_modifier(Modifier::BOLD)
         };
-        info_parts.push(Span::styled(format!("f:{confirmed_count}"), count_style));
+        let label = format!("f:{actionable_count}");
+        info_used += label.len();
+        info_parts.push(Span::styled(label, count_style));
+    }
+    if disputed_count > 0 && !dim_approved {
+        let disp_label = format!("!{disputed_count}");
+        let sep = usize::from(!info_parts.is_empty());
+        if info_used + sep + disp_label.len() <= info_budget {
+            if sep > 0 {
+                info_parts.push(Span::raw(" "));
+            }
+            info_used += sep + disp_label.len();
+            info_parts.push(Span::styled(
+                disp_label,
+                Style::new().fg(FG_ERROR).add_modifier(Modifier::BOLD),
+            ));
+        }
     }
     if !cols.wide && (summary.added_lines > 0 || summary.deleted_lines > 0) {
-        if !info_parts.is_empty() {
-            info_parts.push(Span::raw(" "));
+        let diff_label = format!("+{}", summary.added_lines);
+        let sep = usize::from(!info_parts.is_empty());
+        if info_used + sep + diff_label.len() <= info_budget {
+            if sep > 0 {
+                info_parts.push(Span::raw(" "));
+            }
+            info_parts.push(Span::styled(diff_label, secondary_style));
         }
-        info_parts.push(Span::styled(
-            format!("+{}", summary.added_lines),
-            secondary_style,
-        ));
     }
 
     let status_badge = review_status_badge(summary.review.status);

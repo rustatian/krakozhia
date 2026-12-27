@@ -1,14 +1,9 @@
 use krakozhia_protocol::audit::ReviewAuditStatus;
-use krakozhia_protocol::finding::{
-    ReviewFinding, ReviewFindingHumanDecision, ReviewFindingTriageStatus,
-};
+use krakozhia_protocol::finding::{ReviewFinding, ReviewFindingHumanDecision};
 use krakozhia_protocol::review::{ReviewDetail, ReviewStatus, ReviewSummary};
 
 pub fn is_blocking_audit_status(status: ReviewAuditStatus) -> bool {
-    matches!(
-        status,
-        ReviewAuditStatus::Reviewing | ReviewAuditStatus::AwaitingTriage
-    )
+    status == ReviewAuditStatus::Reviewing
 }
 
 pub(super) fn finding_matches_node_filter(finding: &ReviewFinding, filter_node_key: &str) -> bool {
@@ -22,16 +17,39 @@ pub(super) fn finding_matches_node_filter(finding: &ReviewFinding, filter_node_k
 pub(super) fn is_actionable_finding(finding: &ReviewFinding) -> bool {
     finding.duplicate_of_id.is_none()
         && finding.fixed_in_revision == 0
-        && (finding.triage_status != ReviewFindingTriageStatus::Dismissed
+        && (finding.verification_status.is_actionable()
             || finding.human_decision == ReviewFindingHumanDecision::Approved)
 }
 
-pub fn sorted_confirmed_finding_ids(findings: &[ReviewFinding]) -> Vec<i64> {
+pub fn is_dismissable_finding(finding: &ReviewFinding) -> bool {
+    dismiss_finding_disabled_reason(finding).is_none()
+}
+
+pub fn dismiss_finding_disabled_reason(finding: &ReviewFinding) -> Option<&'static str> {
+    if finding.duplicate_of_id.is_some() {
+        return Some("Cannot dismiss a duplicate finding; dismiss its primary finding.");
+    }
+    if finding.fixed_in_revision > 0 {
+        return Some("Finding is already marked fixed.");
+    }
+    match finding.verification_status {
+        krakozhia_protocol::finding::FindingVerificationStatus::Verified
+        | krakozhia_protocol::finding::FindingVerificationStatus::Unverified
+        | krakozhia_protocol::finding::FindingVerificationStatus::Disputed => None,
+        krakozhia_protocol::finding::FindingVerificationStatus::VerifierDismissed
+        | krakozhia_protocol::finding::FindingVerificationStatus::HumanDismissed => {
+            Some("Selected finding is already dismissed.")
+        }
+        krakozhia_protocol::finding::FindingVerificationStatus::Pending => {
+            Some("Cannot dismiss a pending unverified finding.")
+        }
+    }
+}
+
+pub fn sorted_actionable_finding_ids(findings: &[ReviewFinding]) -> Vec<i64> {
     let mut ids: Vec<i64> = findings
         .iter()
-        .filter(|f| {
-            is_actionable_finding(f) && f.triage_status == ReviewFindingTriageStatus::Confirmed
-        })
+        .filter(|f| is_dismissable_finding(f))
         .map(|f| f.id)
         .collect();
     ids.sort_unstable();
@@ -53,36 +71,34 @@ pub(crate) fn is_finding_visible_by_default(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SendConfirmedBlock {
+pub enum SendQueueBlock {
     Info(&'static str),
     Warning(&'static str),
 }
 
-pub fn send_confirmed_block_reason(
+pub fn send_queue_block_reason(
     review_status: ReviewStatus,
     audit_status: ReviewAuditStatus,
-    confirmed_count: usize,
-) -> Option<SendConfirmedBlock> {
+    actionable_count: usize,
+) -> Option<SendQueueBlock> {
     if is_audit_findings_cleared(audit_status) {
-        return Some(SendConfirmedBlock::Info("Fix plan already sent."));
+        return Some(SendQueueBlock::Info("Fix queue already sent."));
     }
     if is_blocking_audit_status(audit_status) {
-        return Some(SendConfirmedBlock::Warning(
-            "Wait for audit triage before sending.",
+        return Some(SendQueueBlock::Warning(
+            "Wait for the running audit before sending.",
         ));
     }
     if review_status.is_closed() {
-        return Some(SendConfirmedBlock::Warning(
+        return Some(SendQueueBlock::Warning(
             "Cannot send findings for a closed review.",
         ));
     }
     if audit_status != ReviewAuditStatus::AwaitingHuman {
-        return Some(SendConfirmedBlock::Info(
-            "Audit is not ready to send findings.",
-        ));
+        return Some(SendQueueBlock::Info("Audit is not ready to send findings."));
     }
-    if confirmed_count == 0 {
-        return Some(SendConfirmedBlock::Info("No confirmed findings to send."));
+    if actionable_count == 0 {
+        return Some(SendQueueBlock::Info("No actionable findings to send."));
     }
     None
 }
@@ -140,18 +156,19 @@ pub(crate) fn can_approve_summary(summary: &ReviewSummary) -> bool {
 mod tests {
     use super::*;
     use krakozhia_protocol::audit::{ReviewAudit, ReviewAuditDetailResponse, ReviewAuditSummary};
+    use krakozhia_protocol::finding::FindingVerificationStatus;
     use krakozhia_protocol::review::Review;
 
     fn make_finding(
         id: i64,
-        triage_status: ReviewFindingTriageStatus,
+        verification_status: FindingVerificationStatus,
         human_decision: ReviewFindingHumanDecision,
         duplicate_of_id: Option<i64>,
         fixed_in_revision: i32,
     ) -> ReviewFinding {
         ReviewFinding {
             id,
-            triage_status,
+            verification_status,
             human_decision,
             duplicate_of_id,
             fixed_in_revision,
@@ -160,60 +177,70 @@ mod tests {
     }
 
     #[test]
-    fn sorted_confirmed_finding_ids_and_actionable_visibility() {
+    fn sorted_actionable_finding_ids_and_visibility() {
         let findings = [
             make_finding(
                 15,
-                ReviewFindingTriageStatus::Confirmed,
+                FindingVerificationStatus::Verified,
                 ReviewFindingHumanDecision::Pending,
                 None,
                 0,
             ),
             make_finding(
                 3,
-                ReviewFindingTriageStatus::Pending,
+                FindingVerificationStatus::Unverified,
                 ReviewFindingHumanDecision::Pending,
                 None,
                 0,
             ),
             make_finding(
                 4,
-                ReviewFindingTriageStatus::Dismissed,
+                FindingVerificationStatus::VerifierDismissed,
                 ReviewFindingHumanDecision::Pending,
                 None,
                 0,
             ),
             make_finding(
                 5,
-                ReviewFindingTriageStatus::Confirmed,
+                FindingVerificationStatus::Verified,
                 ReviewFindingHumanDecision::Pending,
                 Some(15),
                 0,
             ),
             make_finding(
                 6,
-                ReviewFindingTriageStatus::Confirmed,
+                FindingVerificationStatus::Verified,
                 ReviewFindingHumanDecision::Pending,
                 None,
                 2,
             ),
             make_finding(
                 10,
-                ReviewFindingTriageStatus::Confirmed,
+                FindingVerificationStatus::Disputed,
                 ReviewFindingHumanDecision::Pending,
                 None,
                 0,
             ),
             make_finding(
                 12,
-                ReviewFindingTriageStatus::Dismissed,
+                FindingVerificationStatus::HumanDismissed,
                 ReviewFindingHumanDecision::Approved,
                 None,
                 0,
             ),
+            make_finding(
+                14,
+                FindingVerificationStatus::Pending,
+                ReviewFindingHumanDecision::Pending,
+                None,
+                0,
+            ),
         ];
-        assert_eq!(sorted_confirmed_finding_ids(&findings), vec![10, 15]);
+        assert_eq!(sorted_actionable_finding_ids(&findings), vec![3, 10, 15]);
         assert!(is_actionable_finding(&findings[6]));
+        assert!(!is_dismissable_finding(&findings[6]));
+        assert!(!is_actionable_finding(&findings[2]));
+        assert!(!is_actionable_finding(&findings[7]));
         assert!(is_finding_visible_by_default(
             ReviewAuditStatus::AwaitingHuman,
             &findings[0]
@@ -229,24 +256,24 @@ mod tests {
     }
 
     #[test]
-    fn send_confirmed_block_reason_precedence() {
+    fn send_queue_block_reason_precedence() {
         let cases = [
             (
                 "reviewing",
                 ReviewStatus::Open,
                 ReviewAuditStatus::Reviewing,
                 1,
-                Some(SendConfirmedBlock::Warning(
-                    "Wait for audit triage before sending.",
+                Some(SendQueueBlock::Warning(
+                    "Wait for the running audit before sending.",
                 )),
             ),
             (
-                "awaiting triage beats closed",
+                "reviewing beats closed",
                 ReviewStatus::Approved,
-                ReviewAuditStatus::AwaitingTriage,
+                ReviewAuditStatus::Reviewing,
                 1,
-                Some(SendConfirmedBlock::Warning(
-                    "Wait for audit triage before sending.",
+                Some(SendQueueBlock::Warning(
+                    "Wait for the running audit before sending.",
                 )),
             ),
             (
@@ -257,25 +284,25 @@ mod tests {
                 None,
             ),
             (
-                "zero confirmed",
+                "zero actionable",
                 ReviewStatus::Open,
                 ReviewAuditStatus::AwaitingHuman,
                 0,
-                Some(SendConfirmedBlock::Info("No confirmed findings to send.")),
+                Some(SendQueueBlock::Info("No actionable findings to send.")),
             ),
             (
                 "fixes approved beats closed",
                 ReviewStatus::Approved,
                 ReviewAuditStatus::FixesApproved,
                 1,
-                Some(SendConfirmedBlock::Info("Fix plan already sent.")),
+                Some(SendQueueBlock::Info("Fix queue already sent.")),
             ),
             (
                 "closed beats failed",
                 ReviewStatus::Approved,
                 ReviewAuditStatus::Failed,
                 1,
-                Some(SendConfirmedBlock::Warning(
+                Some(SendQueueBlock::Warning(
                     "Cannot send findings for a closed review.",
                 )),
             ),
@@ -284,14 +311,12 @@ mod tests {
                 ReviewStatus::Open,
                 ReviewAuditStatus::Failed,
                 1,
-                Some(SendConfirmedBlock::Info(
-                    "Audit is not ready to send findings.",
-                )),
+                Some(SendQueueBlock::Info("Audit is not ready to send findings.")),
             ),
         ];
-        for (name, review_status, audit_status, confirmed, expected) in cases {
+        for (name, review_status, audit_status, count, expected) in cases {
             assert_eq!(
-                send_confirmed_block_reason(review_status, audit_status, confirmed),
+                send_queue_block_reason(review_status, audit_status, count),
                 expected,
                 "{name}"
             );
@@ -337,7 +362,7 @@ mod tests {
                 "blocking audit on current rev blocks approve",
                 ReviewStatus::Open,
                 2,
-                Some((2, ReviewAuditStatus::AwaitingTriage)),
+                Some((2, ReviewAuditStatus::Reviewing)),
                 Some("Wait for the running audit before approving."),
                 false,
             ),

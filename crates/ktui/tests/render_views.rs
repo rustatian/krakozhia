@@ -4,15 +4,15 @@ use krakozhia_protocol::audit::{
     ReviewAuditRunStatus, ReviewAuditStatus, ReviewAuditSummary,
 };
 use krakozhia_protocol::finding::{
-    ReviewFinding, ReviewFindingCategory, ReviewFindingHumanDecision, ReviewFindingLikelihood,
-    ReviewFindingReference, ReviewFindingSeverity, ReviewFindingTriageStatus,
+    FindingVerificationStatus, ReviewFinding, ReviewFindingCategory, ReviewFindingHumanDecision,
+    ReviewFindingLikelihood, ReviewFindingReference, ReviewFindingSeverity,
 };
 use krakozhia_protocol::review::{
     Review, ReviewDetail, ReviewRevision, ReviewStatus, ReviewSummary,
 };
 use ktui::state::{
-    AppState, ConfirmSendConfirmedModal, DetailState, DetailTab, FindingsPane, InboxStatusFilter,
-    ModalState, Route, SPINNER_FRAMES,
+    AppState, ConfirmDismissFindingModal, ConfirmSendQueueModal, DetailState, DetailTab,
+    FindingsPane, InboxStatusFilter, ModalState, Route, SPINNER_FRAMES,
 };
 use ktui::ui::{UiLayout, render};
 use ratatui::Terminal;
@@ -194,9 +194,17 @@ fn sample_detail_state() -> AppState {
                     ..Default::default()
                 },
                 ReviewAuditRun {
-                    node_key: "synthesizer".to_string(),
-                    node_kind: ReviewAuditNodeKind::Synthesizer,
-                    label: "Synthesizer".to_string(),
+                    node_key: "deduplicator".to_string(),
+                    node_kind: ReviewAuditNodeKind::Deduplicator,
+                    label: "Deduplicator".to_string(),
+                    status: ReviewAuditRunStatus::Completed,
+                    ..Default::default()
+                },
+                ReviewAuditRun {
+                    node_key: "verifier-1".to_string(),
+                    node_kind: ReviewAuditNodeKind::Verifier,
+                    label: "Verifier #1".to_string(),
+                    raw_finding_count: 1,
                     status: ReviewAuditRunStatus::Queued,
                     ..Default::default()
                 },
@@ -210,7 +218,8 @@ fn sample_detail_state() -> AppState {
                     node_key: "correctness-security".to_string(),
                     found_by_nodes: vec!["correctness-security".to_string()],
                     anchor_verified: Some(true),
-                    severity: ReviewFindingSeverity::Critical,
+                    severity: ReviewFindingSeverity::High,
+                    original_severity: Some(ReviewFindingSeverity::Critical),
                     likelihood: ReviewFindingLikelihood::High,
                     category: ReviewFindingCategory::Security,
                     file_path: "crates/ktui/src/auth/token.rs".to_string(),
@@ -228,7 +237,9 @@ fn sample_detail_state() -> AppState {
                         end_line: 3,
                         snippet: String::new(),
                     }],
-                    triage_status: ReviewFindingTriageStatus::Confirmed,
+                    verification_status: FindingVerificationStatus::Verified,
+                    verifier_note: "Confirmed unchecked empty token at token.rs:2.".to_string(),
+                    dispute_note: "Caller trims token before calling check().".to_string(),
                     human_decision: ReviewFindingHumanDecision::Approved,
                     ..Default::default()
                 },
@@ -240,7 +251,7 @@ fn sample_detail_state() -> AppState {
                     node_key: "correctness-security".to_string(),
                     duplicate_of_id: Some(11),
                     title: "Duplicate token warning".to_string(),
-                    triage_status: ReviewFindingTriageStatus::Dismissed,
+                    verification_status: FindingVerificationStatus::VerifierDismissed,
                     ..Default::default()
                 },
             ],
@@ -555,7 +566,7 @@ fn inbox_project_column_edge_cases() {
 }
 
 #[test]
-fn graph_renders_three_stages_and_surfaces_failed_audit_error() {
+fn graph_renders_four_stages_and_surfaces_failed_audit_error() {
     let mut state = sample_detail_state();
     if let Some(detail) = state.detail.as_mut() {
         detail.selected_graph_node_index = 1;
@@ -563,7 +574,8 @@ fn graph_renders_three_stages_and_surfaces_failed_audit_error() {
     let text = buffer_text(&render_frame(&state, 160, 45).buf);
     assert!(text.contains("Planner"));
     assert!(text.contains("Specialists"));
-    assert!(text.contains("Synthesizer"));
+    assert!(text.contains("Deduplicator"));
+    assert!(text.contains("Verifiers"));
     assert!(text.contains("7s"));
     assert!(text.contains("skills:code-security,rust-c-rules"));
     assert!(text.contains(SPINNER_FRAMES[0]));
@@ -607,14 +619,29 @@ fn findings_and_overview_render_markdown_scroll_and_hidden_toggle() {
         "correctness-security:2",
         "Missing empty token guard",
         "Duplicate token warning",
+        "HIGH (was CRIT)",
+        "VERIFIED",
         "Root Cause",
         "── ▍ Trigger ─",
         "── ▍ Suggested Fix ─",
+        "── ▍ Verifier Note ─",
         "crates/ktui/src/auth/token.rs:2-3 (check)",
-        "S:Send Confirmed",
+        "S:Send Queue",
+        "d:Dismiss",
     ] {
         assert!(text.contains(expected), "missing '{expected}':\n{text}");
     }
+
+    if let Some(detail) = state.detail.as_mut() {
+        detail.detail_scroll = usize::MAX;
+    }
+    let scrolled_detail = buffer_text(&render_frame(&state, 140, 40).buf);
+    assert!(
+        scrolled_detail.contains("── ▍ Dispute Proof ─"),
+        "missing Dispute Proof when scrolled:\n{scrolled_detail}"
+    );
+    assert!(scrolled_detail.contains("Caller trims token before calling check()."));
+    assert!(scrolled_detail.contains("[100%]"));
 
     // Overview renders summary and step summary without Design Doc or Wheel hints.
     if let Some(detail) = state.detail.as_mut() {
@@ -649,14 +676,25 @@ fn modals_and_escape_sanitization_render_cleanly() {
     let cases = [
         ("help", ModalState::Help, "Keybindings"),
         (
-            "send confirmed",
-            ModalState::ConfirmSendConfirmed(Box::new(ConfirmSendConfirmedModal {
+            "send queue",
+            ModalState::ConfirmSendQueue(Box::new(ConfirmSendQueueModal {
                 review_id: "rev_1".to_string(),
                 audit_id: "aud_1".to_string(),
                 finding_ids: vec![1, 2],
-                pending_count: 1,
+                unverified_count: 1,
+                disputed_count: 1,
             })),
-            "Send 2 confirmed finding(s) to the agent?",
+            "Send 2 finding(s) to the agent?",
+        ),
+        (
+            "dismiss finding",
+            ModalState::ConfirmDismissFinding(Box::new(ConfirmDismissFindingModal {
+                review_id: "rev_1".to_string(),
+                audit_id: "aud_1".to_string(),
+                finding_id: 11,
+                finding_title: "Missing empty token guard".to_string(),
+            })),
+            "Dismiss finding #11?",
         ),
     ];
     for (name, modal, expected) in cases {
