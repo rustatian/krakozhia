@@ -39,6 +39,7 @@ pub async fn run_synthesize_findings<R: ActivityRuntime>(
         JobSetup {
             ctx: &input.ctx,
             step: ReviewStep::Synthesizer,
+            node_key_override: None,
             initial_stage: "Synthesizing findings",
             schema_filename: "synthesizer_schema.json",
             schema_json: synthesizer_output_schema_json(),
@@ -48,6 +49,7 @@ pub async fn run_synthesize_findings<R: ActivityRuntime>(
             }),
             default_max_attempts: DEFAULT_SYNTH_MAX_ATTEMPTS,
             skill_filter: None,
+            use_delta_skill_scope: false,
         },
     )
     .await?;

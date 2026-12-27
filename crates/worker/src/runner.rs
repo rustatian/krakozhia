@@ -38,12 +38,14 @@ pub struct ExtraJobFile {
 pub struct JobSetup<'a> {
     pub ctx: &'a ReviewActivityContext,
     pub step: ReviewStep,
+    pub node_key_override: Option<&'a str>,
     pub initial_stage: &'a str,
     pub schema_filename: &'a str,
     pub schema_json: &'a str,
     pub extra_file: Option<ExtraJobFile>,
     pub default_max_attempts: u32,
     pub skill_filter: Option<&'a [String]>,
+    pub use_delta_skill_scope: bool,
 }
 
 /// Activity start and finish timestamps for one CLI execution.
@@ -101,7 +103,15 @@ impl<R: ActivityRuntime> CliJobHandle<R> {
             base_sha: self.ctx.base_sha.clone(),
             revision: self.ctx.revision,
             base_revision,
+            depth: self.ctx.depth,
             snapshot_dir: self.ws.repo_dir.display().to_string(),
+            delta_patch_path: self
+                .ws
+                .delta_patch_path
+                .as_ref()
+                .filter(|_| base_revision > 0)
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
             review_json_path: self.ws.review_json_path.display().to_string(),
             base_snapshot_dir: self
                 .ws
@@ -110,9 +120,9 @@ impl<R: ActivityRuntime> CliJobHandle<R> {
                 .filter(|_| base_revision > 0)
                 .map(|p| p.display().to_string())
                 .unwrap_or_default(),
-            prior_triage_path: self
+            prior_decisions_path: self
                 .ws
-                .prior_triage_path
+                .prior_decisions_path
                 .as_ref()
                 .map(|p| p.display().to_string())
                 .unwrap_or_default(),
@@ -246,6 +256,7 @@ pub async fn prepare_cli_job<R: ActivityRuntime>(
     };
 
     let lens_slug = setup.step.lens().map(|lens| lens.as_str());
+    let node_key = setup.node_key_override.unwrap_or(setup.step.node_key());
     let ws = match materialize_repo_job(MaterializeJobRequest {
         work_root: &state.config.work_root,
         artifacts: &state.artifacts,
@@ -253,9 +264,10 @@ pub async fn prepare_cli_job<R: ActivityRuntime>(
         bundle_manifest: &bundle.manifest,
         bundle_lease: bundle.lease,
         ctx: setup.ctx,
-        node_key: setup.step.node_key(),
+        node_key,
         skill_filter: setup.skill_filter,
         lens_slug,
+        use_delta_skill_scope: setup.use_delta_skill_scope,
     })
     .await
     {

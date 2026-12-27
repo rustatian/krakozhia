@@ -25,12 +25,14 @@ pub async fn run_general_review<R: ActivityRuntime>(
         JobSetup {
             ctx: &input.ctx,
             step: ReviewStep::General,
+            node_key_override: None,
             initial_stage: "Running general review",
             schema_filename: "review_schema.json",
             schema_json: review_audit_output_schema_json(),
             extra_file: None,
             default_max_attempts: DEFAULT_REVIEW_MAX_ATTEMPTS,
             skill_filter: None,
+            use_delta_skill_scope: true,
         },
     )
     .await?;
@@ -54,12 +56,14 @@ pub async fn run_specialist_review<R: ActivityRuntime>(
         JobSetup {
             ctx: &input.ctx,
             step,
+            node_key_override: None,
             initial_stage: &initial_stage,
             schema_filename: "review_schema.json",
             schema_json: review_audit_output_schema_json(),
             extra_file: None,
             default_max_attempts: DEFAULT_REVIEW_MAX_ATTEMPTS,
             skill_filter: Some(&input.assigned_skills),
+            use_delta_skill_scope: true,
         },
     )
     .await?;

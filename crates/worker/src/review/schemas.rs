@@ -3,7 +3,9 @@
 use std::collections::BTreeSet;
 use std::sync::LazyLock;
 
-use krakozhia_protocol::audit::{AuditPlan, SynthesizerOutput};
+use krakozhia_protocol::audit::{
+    AuditPlan, DeduplicatorOutput, SynthesizerOutput, VerifierBatchOutput,
+};
 use krakozhia_protocol::finding::RawFindingInput;
 use schemars::{JsonSchema, schema_for};
 use serde::Deserialize;
@@ -23,6 +25,10 @@ static REVIEW_SCHEMA_JSON: LazyLock<String> =
     LazyLock::new(|| build_strict_schema_json(schema_for!(RawReviewOutput).to_value()));
 static PLANNER_SCHEMA_JSON: LazyLock<String> =
     LazyLock::new(|| build_strict_schema_json(schema_for!(AuditPlan).to_value()));
+static DEDUPLICATOR_SCHEMA_JSON: LazyLock<String> =
+    LazyLock::new(|| build_strict_schema_json(schema_for!(DeduplicatorOutput).to_value()));
+static VERIFIER_SCHEMA_JSON: LazyLock<String> =
+    LazyLock::new(|| build_strict_schema_json(schema_for!(VerifierBatchOutput).to_value()));
 static SYNTHESIZER_SCHEMA_JSON: LazyLock<String> =
     LazyLock::new(|| build_strict_schema_json(schema_for!(SynthesizerOutput).to_value()));
 
@@ -34,6 +40,16 @@ pub fn review_audit_output_schema_json() -> &'static str {
 /// Returns the strict inline JSON Schema string for Stage 1 Planner output.
 pub fn planner_output_schema_json() -> &'static str {
     PLANNER_SCHEMA_JSON.as_str()
+}
+
+/// Returns the strict inline JSON Schema string for Stage 2 Deduplicator output.
+pub fn deduplicator_output_schema_json() -> &'static str {
+    DEDUPLICATOR_SCHEMA_JSON.as_str()
+}
+
+/// Returns the strict inline JSON Schema string for Stage 3 Verifier batch output.
+pub fn verifier_batch_output_schema_json() -> &'static str {
+    VERIFIER_SCHEMA_JSON.as_str()
 }
 
 /// Returns the strict inline JSON Schema string for Stage 2 Synthesizer output.
@@ -181,11 +197,24 @@ mod tests {
         for raw in [
             review_audit_output_schema_json(),
             planner_output_schema_json(),
+            deduplicator_output_schema_json(),
+            verifier_batch_output_schema_json(),
             synthesizer_output_schema_json(),
         ] {
             let parsed: Value = serde_json::from_str(raw).unwrap();
             assert_strict_inline_object(&parsed);
         }
+        let verifier: Value = serde_json::from_str(verifier_batch_output_schema_json()).unwrap();
+        let verdict_props = &verifier["properties"]["verdicts"]["items"]["properties"];
+        assert_eq!(
+            enum_values(&verdict_props["verdict"]),
+            vec!["verified", "dismissed"]
+        );
+        assert_eq!(enum_values(&verdict_props["calibrated_severity"]).len(), 4);
+        assert_eq!(
+            enum_values(&verdict_props["calibrated_likelihood"]).len(),
+            3
+        );
         let review: Value = serde_json::from_str(review_audit_output_schema_json()).unwrap();
         let finding_props = &review["properties"]["findings"]["items"]["properties"];
         assert_eq!(enum_values(&finding_props["severity"]).len(), 4);

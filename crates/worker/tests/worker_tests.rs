@@ -8,18 +8,21 @@ use krakozhia_artifacts::{
     ArtifactKey, ArtifactStore, RepoSnapshotInput, SkillBundleInput, SnapshotFileEntry,
     pack_repo_snapshot_tar_zst, pack_skills_bundle_tar_zst,
 };
-use krakozhia_protocol::audit::{ReviewAuditMode, ReviewStep, SpecialistLens};
-use krakozhia_protocol::finding::ReviewFinding;
+use krakozhia_protocol::audit::{ReviewAuditMode, ReviewStep, SpecialistLens, VerifierVerdictKind};
+use krakozhia_protocol::finding::{ReviewFinding, ReviewFindingLikelihood, ReviewFindingSeverity};
 use krakozhia_protocol::review::{RevisionChangedFile, RevisionSnapshotMeta};
 use krakozhia_protocol::skill::{ReviewSkillFilePayload, SkillsBundleEntry};
 use krakozhia_protocol::temporal::{
-    AuditManifestGate, GeneralReviewInput, PlanReviewInput, REVIEW_WORKER_QUEUE,
-    ReviewActivityContext, SpecialistReviewInput, StepOutcome, SynthesisOutcome, SynthesizeInput,
+    AuditManifestGate, DeduplicateInput, DeduplicateOutcome, GeneralReviewInput, PlanReviewInput,
+    REVIEW_WORKER_QUEUE, ReviewActivityContext, SpecialistReviewInput, StepOutcome,
+    SynthesisOutcome, SynthesizeInput, VerifyBatchInput, VerifyBatchOutcome,
 };
 use krakozhia_worker::activities::WorkerState;
+use krakozhia_worker::activities::deduplicator::run_deduplicate_findings;
 use krakozhia_worker::activities::planner::run_plan_review;
 use krakozhia_worker::activities::specialist::{run_general_review, run_specialist_review};
 use krakozhia_worker::activities::synthesizer::run_synthesize_findings;
+use krakozhia_worker::activities::verifier::run_verify_findings;
 use krakozhia_worker::cli::{MAX_REVIEWER_JSONL_LINE_BYTES, ReviewerRunOptions, run_reviewer_cli};
 use krakozhia_worker::config::WorkerConfig;
 use krakozhia_worker::job_workspace::{MaterializeJobRequest, materialize_repo_job};
@@ -92,6 +95,10 @@ async fn seed_context_and_bundle(artifacts: &ArtifactStore) -> ReviewActivityCon
         diff_patch:
             "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-pub fn old() {}\n+pub fn ok() {}\n"
                 .to_string(),
+        delta_patch: Some(
+            "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-pub fn rev1() {}\n+pub fn ok() {}\n"
+                .to_string(),
+        ),
         repo_files: vec![SnapshotFileEntry {
             rel_path: "src/lib.rs".to_string(),
             content: b"pub fn ok() {}\n".to_vec(),
@@ -100,7 +107,6 @@ async fn seed_context_and_bundle(artifacts: &ArtifactStore) -> ReviewActivityCon
             rel_path: "src/lib.rs".to_string(),
             content: b"pub fn old() {}\n".to_vec(),
         }],
-        ..Default::default()
     })
     .unwrap();
     artifacts.put_bytes(&snap_key, snap_bytes).await.unwrap();
@@ -190,12 +196,18 @@ async fn skills_cache_handles_missing_etag_cold_start_corrupt_and_delta_workspac
         node_key: "general",
         skill_filter: None,
         lens_slug: None,
+        use_delta_skill_scope: true,
     })
     .await
     .unwrap();
     assert!(ws.repo_dir.join("src/lib.rs").exists());
     assert!(ws.job_dir.join("before/src/lib.rs").exists());
     assert!(ws.job_dir.join("diff.patch").exists());
+    assert!(
+        ws.delta_patch_path
+            .as_ref()
+            .is_some_and(|p| p.exists() && p.ends_with("delta.patch"))
+    );
     let base_repo = ws
         .base_repo_dir
         .as_ref()
@@ -221,6 +233,7 @@ async fn skills_cache_handles_missing_etag_cold_start_corrupt_and_delta_workspac
             node_key: "missing-base",
             skill_filter: None,
             lens_slug: None,
+            use_delta_skill_scope: false,
         })
         .await
         .is_err()
@@ -423,7 +436,7 @@ async fn typed_worker_activities_cover_planner_fast_fail_retry_fallback_review_a
     let input_findings = vec![make_finding(10, "A"), make_finding(11, "B")];
     let synth_out = run_synthesize_findings(
         &make_state(synth_ok_bin),
-        rt_attempt_1,
+        rt_attempt_1.clone(),
         SynthesizeInput {
             ctx: ctx.clone(),
             findings: input_findings.clone(),
@@ -440,10 +453,10 @@ async fn typed_worker_activities_cover_planner_fast_fail_retry_fallback_review_a
     // Unknown finding ID in synthesizer output fails cleanly on final attempt.
     let bad_out = run_synthesize_findings(
         &make_state(synth_bad_id_bin),
-        rt_final,
+        rt_final.clone(),
         SynthesizeInput {
-            ctx,
-            findings: input_findings,
+            ctx: ctx.clone(),
+            findings: input_findings.clone(),
         },
     )
     .await
@@ -451,5 +464,113 @@ async fn typed_worker_activities_cover_planner_fast_fail_retry_fallback_review_a
     assert!(matches!(
         bad_out,
         SynthesisOutcome::Failed { error, .. } if error.contains("unknown canonical_finding_id 999")
+    ));
+
+    // Stage 2 Deduplicator: < 2 findings skips without invoking CLI; 2+ findings flattens clusters.
+    let dedup_skip = run_deduplicate_findings(
+        &review_state,
+        rt_attempt_1.clone(),
+        DeduplicateInput {
+            ctx: ctx.clone(),
+            findings: vec![input_findings[0].clone()],
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(dedup_skip, DeduplicateOutcome::Skipped { .. }));
+
+    let dedup_ok_bin = write_exec_script(
+        tmp.path(),
+        "mock-dedup-ok.sh",
+        r#"#!/bin/sh
+echo '{"type":"result","result":"{\"summary_md\":\"Merged 1 duplicate\",\"clusters\":[{\"canonical_finding_id\":10,\"duplicate_ids\":[11],\"found_by_nodes\":[\"correctness-security\",\"standards-simplification\"]}],\"broken_anchor_dismissals\":[]}"}'
+"#,
+    );
+    let dedup_out = run_deduplicate_findings(
+        &make_state(dedup_ok_bin),
+        rt_attempt_1.clone(),
+        DeduplicateInput {
+            ctx: ctx.clone(),
+            findings: input_findings.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    let DeduplicateOutcome::Succeeded {
+        output: dedup_parsed,
+        ..
+    } = dedup_out
+    else {
+        panic!("expected deduplicator Succeeded");
+    };
+    assert_eq!(dedup_parsed.clusters.len(), 1);
+    assert_eq!(dedup_parsed.clusters[0].canonical_finding_id, 10);
+    assert_eq!(dedup_parsed.clusters[0].duplicate_ids, vec![11]);
+
+    // Stage 3 Verifier: returns calibrated verdicts per finding and rejects omitted IDs.
+    let verify_ok_bin = write_exec_script(
+        tmp.path(),
+        "mock-verify-ok.sh",
+        r#"#!/bin/sh
+echo '{"type":"result","result":"{\"summary_md\":\"1 verified, 1 dismissed\",\"verdicts\":[{\"finding_id\":10,\"verdict\":\"verified\",\"calibrated_severity\":\"high\",\"calibrated_likelihood\":\"high\",\"verifier_note\":\"Confirmed at src/lib.rs:1\"},{\"finding_id\":11,\"verdict\":\"dismissed\",\"calibrated_severity\":\"low\",\"calibrated_likelihood\":\"low\",\"verifier_note\":\"Guarded by caller at src/lib.rs:1\"}]}"}'
+"#,
+    );
+    let verify_out = run_verify_findings(
+        &make_state(verify_ok_bin),
+        rt_attempt_1,
+        VerifyBatchInput {
+            ctx: ctx.clone(),
+            batch_index: 1,
+            findings: input_findings.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    let VerifyBatchOutcome::Succeeded {
+        batch_index,
+        output: verified,
+        ..
+    } = verify_out
+    else {
+        panic!("expected verifier Succeeded");
+    };
+    assert_eq!(batch_index, 1);
+    assert_eq!(verified.verdicts.len(), 2);
+    assert_eq!(verified.verdicts[0].verdict, VerifierVerdictKind::Verified);
+    assert_eq!(
+        verified.verdicts[0].calibrated_severity,
+        ReviewFindingSeverity::High
+    );
+    assert_eq!(
+        verified.verdicts[0].calibrated_likelihood,
+        ReviewFindingLikelihood::High
+    );
+    assert_eq!(verified.verdicts[1].verdict, VerifierVerdictKind::Dismissed);
+
+    let verify_missing_bin = write_exec_script(
+        tmp.path(),
+        "mock-verify-missing.sh",
+        r#"#!/bin/sh
+echo '{"type":"result","result":"{\"summary_md\":\"partial\",\"verdicts\":[{\"finding_id\":10,\"verdict\":\"verified\",\"calibrated_severity\":\"medium\",\"calibrated_likelihood\":\"medium\",\"verifier_note\":\"ok\"}]}"}'
+"#,
+    );
+    let missing_out = run_verify_findings(
+        &make_state(verify_missing_bin),
+        rt_final,
+        VerifyBatchInput {
+            ctx,
+            batch_index: 2,
+            findings: input_findings,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        missing_out,
+        VerifyBatchOutcome::Failed {
+            batch_index: 2,
+            error,
+            ..
+        } if error.contains("omitted verdicts for finding_id(s): [11]")
     ));
 }
