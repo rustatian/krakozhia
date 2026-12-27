@@ -247,6 +247,7 @@ impl ReviewWorkflow {
                 dismissed_count,
                 approved_fix_count,
                 fixed_count,
+                ..Default::default()
             }
         });
 
@@ -280,6 +281,7 @@ impl ReviewWorkflow {
             error_message: String::new(),
             created_at: now,
             updated_at: now,
+            ..Default::default()
         };
         self.detail.latest_audit = Some(ReviewAuditDetailResponse {
             audit,
@@ -306,6 +308,7 @@ impl ReviewWorkflow {
             prior_triage_md: req.prior_triage_md,
             gate: req.gate,
             models: self.models.clone(),
+            ..Default::default()
         };
         self.pending_audit = Some(AuditPassWorkflowInput {
             ctx,
@@ -366,6 +369,7 @@ impl ReviewWorkflow {
             step_summary_md: input.step_summary_md.clone(),
             snapshot_origin: input.snapshot_origin,
             created_at: now,
+            ..Default::default()
         };
         self.detail.revisions.push(ReviewRevisionInfo {
             revision: next_rev,

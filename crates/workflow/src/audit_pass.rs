@@ -740,6 +740,7 @@ fn build_findings(
                 fixed_in_revision: 0,
                 created_at: now,
                 updated_at: now,
+                ..Default::default()
             });
         }
     }

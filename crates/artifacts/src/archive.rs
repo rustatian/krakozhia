@@ -46,8 +46,10 @@ pub struct SnapshotFileEntry {
 pub struct RepoSnapshotInput {
     /// Snapshot metadata written to `meta.json`.
     pub meta: RevisionSnapshotMeta,
-    /// Unified diff written to `diff.patch`.
+    /// Unified branch diff written to `diff.patch`.
     pub diff_patch: String,
+    /// Optional unified delta diff (`prior_head_sha..head_sha`) written to `delta.patch`.
+    pub delta_patch: Option<String>,
     /// Full tracked repository files written to `repo/<path>`.
     pub repo_files: Vec<SnapshotFileEntry>,
     /// Pre-change contents of changed or deleted files written to `before/<path>`.
@@ -75,7 +77,7 @@ struct ExtractedEntry {
     bytes: Vec<u8>,
 }
 
-/// Packs a full-repo snapshot (`meta.json`, `diff.patch`, `repo/`, `before/`) into `.tar.zst`.
+/// Packs a full-repo snapshot (`meta.json`, `diff.patch`, optional `delta.patch`, `repo/`, `before/`) into `.tar.zst`.
 pub fn pack_repo_snapshot_tar_zst(input: &RepoSnapshotInput) -> Result<Bytes, ArtifactError> {
     let encoder = zstd::stream::Encoder::new(Vec::new(), ZSTD_LEVEL)?;
     let mut builder = Builder::new(encoder);
@@ -100,7 +102,20 @@ pub fn pack_repo_snapshot_tar_zst(input: &RepoSnapshotInput) -> Result<Bytes, Ar
     total_bytes = add_bounded(total_bytes, diff_bytes.len(), MAX_SNAPSHOT_TOTAL_BYTES)?;
     append_tar_bytes(&mut builder, "diff.patch", diff_bytes, 0o400)?;
 
-    const HEADER_ENTRIES: usize = 2;
+    let mut header_entries: usize = 2;
+    if let Some(delta_patch) = input.delta_patch.as_deref()
+        && !delta_patch.is_empty()
+    {
+        let delta_bytes = delta_patch.as_bytes();
+        if delta_bytes.len() > MAX_SNAPSHOT_METADATA_BYTES {
+            return Err(ArtifactError::ArchiveLimit(
+                "delta.patch exceeds limit".to_string(),
+            ));
+        }
+        total_bytes = add_bounded(total_bytes, delta_bytes.len(), MAX_SNAPSHOT_TOTAL_BYTES)?;
+        append_tar_bytes(&mut builder, "delta.patch", delta_bytes, 0o400)?;
+        header_entries += 1;
+    }
 
     for (prefix, entries) in [("repo", &input.repo_files), ("before", &input.before_files)] {
         for entry in entries {
@@ -114,7 +129,7 @@ pub fn pack_repo_snapshot_tar_zst(input: &RepoSnapshotInput) -> Result<Bytes, Ar
             if seen.contains(&tar_path) {
                 continue;
             }
-            if seen.len() + 1 + HEADER_ENTRIES > MAX_SNAPSHOT_ENTRIES {
+            if seen.len() + 1 + header_entries > MAX_SNAPSHOT_ENTRIES {
                 return Err(ArtifactError::ArchiveLimit(format!(
                     "snapshot exceeds {MAX_SNAPSHOT_ENTRIES} entries"
                 )));
@@ -173,7 +188,7 @@ fn extract_repo_snapshot_with_limits(
                 let parsed: RevisionSnapshotMeta = serde_json::from_slice(&entry.bytes)?;
                 meta = Some(parsed);
             }
-            "diff.patch" => {}
+            "diff.patch" | "delta.patch" => {}
             path if path.starts_with("repo/") || path.starts_with("before/") => {
                 if entry.bytes.len() > max_file_bytes {
                     return Err(ArtifactError::ArchiveLimit(format!(
@@ -465,6 +480,7 @@ mod tests {
                 ..Default::default()
             },
             diff_patch: "--- a/src/lib.rs\n+++ b/src/lib.rs\n".to_string(),
+            delta_patch: Some("--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n".to_string()),
             repo_files: vec![SnapshotFileEntry {
                 rel_path: "src/lib.rs".to_string(),
                 content: b"pub fn ok() {}\n".to_vec(),
@@ -491,6 +507,20 @@ mod tests {
                 .unwrap()
                 .contains("+++ b/src/lib.rs")
         );
+        assert!(
+            fs::read_to_string(tmp.path().join("delta.patch"))
+                .unwrap()
+                .contains("@@ -1 +1 @@")
+        );
+
+        let no_delta = RepoSnapshotInput {
+            delta_patch: None,
+            ..input.clone()
+        };
+        let packed_no_delta = pack_repo_snapshot_tar_zst(&no_delta).unwrap();
+        let tmp_no_delta = TempDir::new().unwrap();
+        extract_repo_snapshot(&packed_no_delta, tmp_no_delta.path()).unwrap();
+        assert!(!tmp_no_delta.path().join("delta.patch").exists());
 
         let mut bad = input;
         bad.repo_files.push(SnapshotFileEntry {
@@ -773,6 +803,24 @@ mod tests {
         let tmp_entry_cap = TempDir::new().unwrap();
         assert!(matches!(
             extract_repo_snapshot_with_limits(&big_diff, tmp_entry_cap.path(), &entry_cap, 1024),
+            Err(ArtifactError::ArchiveLimit(_))
+        ));
+
+        let big_delta = build_raw_tar_zst(&[
+            RawTarEntry {
+                path: "meta.json",
+                kind: EntryType::Regular,
+                data: &valid_meta,
+            },
+            RawTarEntry {
+                path: "delta.patch",
+                kind: EntryType::Regular,
+                data: &[b'y'; 200],
+            },
+        ]);
+        let tmp_delta_cap = TempDir::new().unwrap();
+        assert!(matches!(
+            extract_repo_snapshot_with_limits(&big_delta, tmp_delta_cap.path(), &entry_cap, 1024),
             Err(ArtifactError::ArchiveLimit(_))
         ));
 

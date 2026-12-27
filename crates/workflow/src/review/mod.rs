@@ -220,6 +220,7 @@ impl ReviewWorkflow {
             step_summary_md: String::new(),
             snapshot_origin: input.snapshot_origin,
             created_at: now,
+            ..Default::default()
         };
         let review = Review {
             id: review_id,
@@ -233,6 +234,7 @@ impl ReviewWorkflow {
             current_revision: 1,
             created_at: now,
             updated_at: now,
+            ..Default::default()
         };
 
         let mut wf = Self {

@@ -55,7 +55,8 @@ const fn stage_bucket(kind: ReviewAuditNodeKind) -> usize {
     match kind {
         ReviewAuditNodeKind::Planner => 0,
         ReviewAuditNodeKind::Specialist | ReviewAuditNodeKind::Reviewer => 1,
-        ReviewAuditNodeKind::Synthesizer => 2,
+        ReviewAuditNodeKind::Deduplicator | ReviewAuditNodeKind::Synthesizer => 2,
+        ReviewAuditNodeKind::Verifier => 3,
     }
 }
 

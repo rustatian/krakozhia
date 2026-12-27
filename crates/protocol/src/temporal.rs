@@ -4,8 +4,9 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::audit::{
-    PlannedSpecialist, ReviewAuditMode, ReviewAuditRun, ReviewModelConfig, ReviewStep,
-    SkippedSpecialist, SynthesizerOutput, TriageDecisionInput,
+    DeduplicatorOutput, DisputeDecisionInput, PlannedSpecialist, ReviewAuditMode, ReviewAuditRun,
+    ReviewDepth, ReviewModelConfig, ReviewStep, SkippedSpecialist, SynthesizerOutput,
+    TriageDecisionInput, VerifierBatchOutput,
 };
 use crate::finding::{
     ReviewFinding, ReviewFindingCategory, ReviewFindingLikelihood, ReviewFindingReference,
@@ -29,6 +30,8 @@ pub const SIGNAL_AUDIT_PROGRESS: &str = "audit_progress";
 pub const UPDATE_PUSH_REVISION: &str = "push_revision";
 /// Temporal update recording main-agent triage verdicts.
 pub const UPDATE_SUBMIT_TRIAGE: &str = "submit_triage";
+/// Temporal update recording coding-agent disputes with runtime or test proof.
+pub const UPDATE_SUBMIT_DISPUTE: &str = "submit_dispute";
 /// Temporal update recording human fix-queue decisions.
 pub const UPDATE_SUBMIT_FIX_PLAN: &str = "submit_fix_plan";
 /// Temporal update transitioning review lifecycle status.
@@ -38,6 +41,8 @@ pub const UPDATE_CANCEL_AUDIT: &str = "cancel_audit";
 
 /// Temporal workflow task queue watched by the always-on workflow pod.
 pub const WORKFLOW_QUEUE: &str = "krakozhia-review-workflow";
+/// Trusted activity task queue hosted by `krakozhia-workflow` for KB history sync.
+pub const WORKFLOW_KB_SYNC_QUEUE: &str = "krakozhia-kb-sync";
 /// Temporal activity task queue watched by reviewer worker pods and KEDA.
 pub const REVIEW_WORKER_QUEUE: &str = "krakozhia-review-worker";
 
@@ -55,8 +60,14 @@ pub const ACTIVITY_REVIEW_TESTS_VERIFICATION: &str = "review_tests_verification"
 pub const ACTIVITY_REVIEW_PERFORMANCE_SYSTEMS: &str = "review_performance_systems";
 /// Activity name for infrastructure and operations specialist review.
 pub const ACTIVITY_REVIEW_INFRA_OPS: &str = "review_infra_ops";
+/// Activity name for Stage 2 finding deduplication.
+pub const ACTIVITY_DEDUPLICATE_FINDINGS: &str = "deduplicate_findings";
+/// Activity name for Stage 3 adversarial verification batches.
+pub const ACTIVITY_VERIFY_FINDINGS: &str = "verify_findings";
 /// Activity name for Stage 2 finding synthesis.
 pub const ACTIVITY_SYNTHESIZE_FINDINGS: &str = "synthesize_findings";
+/// Trusted activity name for syncing structured review history to `krakozhia-kb`.
+pub const ACTIVITY_SYNC_REVIEW_TO_KB: &str = "sync_review_to_kb";
 
 /// Maximum changed paths carried inline inside `AuditManifestGate` for Temporal payload safety.
 pub const MAX_GATE_TOUCHED_PATHS: usize = 80;
@@ -166,6 +177,18 @@ pub struct AuditManifestGate {
     /// Sorted unique touched repository-relative paths capped at `MAX_GATE_TOUCHED_PATHS`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub touched_paths: Vec<String>,
+    /// True when the snapshot carries a `delta.patch` since the previous revision.
+    #[serde(default)]
+    pub has_delta: bool,
+    /// Changed lines inside `delta.patch` for delta revisions.
+    #[serde(default)]
+    pub delta_changed_lines: i32,
+    /// Total count of non-omitted paths changed in `delta.patch`.
+    #[serde(default)]
+    pub delta_total_touched_paths: usize,
+    /// Sorted unique paths changed in `delta.patch` capped at `MAX_GATE_TOUCHED_PATHS`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub delta_touched_paths: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub languages: Vec<String>,
 }
@@ -187,6 +210,8 @@ pub struct ReviewActivityContext {
     pub base_sha: String,
     pub revision: i32,
     pub mode: ReviewAuditMode,
+    #[serde(default)]
+    pub depth: ReviewDepth,
     #[serde(default, skip_serializing_if = "is_zero_i32")]
     pub base_revision: i32,
     pub snapshot_key: String,
@@ -258,6 +283,24 @@ pub struct SpecialistReviewInput {
     pub assigned_skills: Vec<String>,
 }
 
+/// Input payload for `deduplicate_findings`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeduplicateInput {
+    pub ctx: ReviewActivityContext,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub findings: Vec<ReviewFinding>,
+}
+
+/// Input payload for one `verify_findings` batch activity.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifyBatchInput {
+    pub ctx: ReviewActivityContext,
+    /// Stable batch index (`1..=6`) used for worker logging and node keys.
+    pub batch_index: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub findings: Vec<ReviewFinding>,
+}
+
 /// Input payload for `synthesize_findings`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SynthesizeInput {
@@ -300,6 +343,51 @@ pub enum StepOutcome {
     },
     Failed {
         step: ReviewStep,
+        error: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        started_at: Option<DateTime<Utc>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        finished_at: Option<DateTime<Utc>>,
+    },
+}
+
+/// Outcome returned inline by `deduplicate_findings`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum DeduplicateOutcome {
+    Succeeded {
+        output: DeduplicatorOutput,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        started_at: Option<DateTime<Utc>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        finished_at: Option<DateTime<Utc>>,
+    },
+    Failed {
+        error: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        started_at: Option<DateTime<Utc>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        finished_at: Option<DateTime<Utc>>,
+    },
+    Skipped {
+        reason: String,
+    },
+}
+
+/// Outcome returned inline by one `verify_findings` batch activity.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum VerifyBatchOutcome {
+    Succeeded {
+        batch_index: u32,
+        output: VerifierBatchOutput,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        started_at: Option<DateTime<Utc>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        finished_at: Option<DateTime<Utc>>,
+    },
+    Failed {
+        batch_index: u32,
         error: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         started_at: Option<DateTime<Utc>>,
@@ -393,6 +481,8 @@ pub struct ReviewWorkflowInput {
     #[serde(default)]
     pub gate: AuditManifestGate,
     #[serde(default)]
+    pub depth: ReviewDepth,
+    #[serde(default)]
     pub added_lines: i32,
     #[serde(default)]
     pub deleted_lines: i32,
@@ -423,6 +513,11 @@ pub struct PushRevisionInput {
     pub snapshot_key: String,
     #[serde(default)]
     pub gate: AuditManifestGate,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub depth: Option<ReviewDepth>,
+    /// Forces a full-branch audit pass instead of delta mode.
+    #[serde(default)]
+    pub force_full: bool,
     #[serde(default)]
     pub added_lines: i32,
     #[serde(default)]
@@ -444,12 +539,22 @@ pub struct SubmitTriageInput {
     pub decisions: Vec<TriageDecisionInput>,
 }
 
+/// Update input for `submit_dispute`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubmitDisputeInput {
+    pub audit_id: String,
+    #[serde(default)]
+    pub disputes: Vec<DisputeDecisionInput>,
+}
+
 /// Update input for `submit_fix_plan`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubmitFixPlanInput {
     pub audit_id: String,
     #[serde(default)]
     pub approved_finding_ids: Vec<i64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dismissed_finding_ids: Vec<i64>,
 }
 
 /// Update input for `update_status`.

@@ -70,6 +70,7 @@ async fn seed_context_and_bundle(artifacts: &ArtifactStore) -> ReviewActivityCon
             content: b"pub fn rev1() {}\n".to_vec(),
         }],
         before_files: Vec::new(),
+        ..Default::default()
     })
     .unwrap();
     artifacts.put_bytes(&base_key, base_bytes).await.unwrap();
@@ -99,6 +100,7 @@ async fn seed_context_and_bundle(artifacts: &ArtifactStore) -> ReviewActivityCon
             rel_path: "src/lib.rs".to_string(),
             content: b"pub fn old() {}\n".to_vec(),
         }],
+        ..Default::default()
     })
     .unwrap();
     artifacts.put_bytes(&snap_key, snap_bytes).await.unwrap();

@@ -255,8 +255,10 @@ pub async fn collect_review_snapshot(opts: &ReviewOptions) -> Result<ReviewSnaps
             changed_files,
             tracked_file_count,
             skipped_repo_files,
+            ..Default::default()
         },
         diff_patch,
+        delta_patch: None,
         repo_files: repo_collection.files,
         before_files: before_result.files,
     };
@@ -337,6 +339,7 @@ pub(crate) fn evaluate_diff_gate(changed_files: &[RevisionChangedFile]) -> Audit
         total_touched_paths,
         touched_paths,
         languages: languages_set.into_iter().map(str::to_string).collect(),
+        ..Default::default()
     }
 }
 
