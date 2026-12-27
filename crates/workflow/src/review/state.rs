@@ -1,24 +1,33 @@
-//! State transitions, audit progress updates, phase derivation, and memo summaries.
+//! State transitions, audit progress updates, phase derivation, memo summaries, and KB sync payload assembly.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Utc};
 use krakozhia_protocol::audit::{
     ReviewAudit, ReviewAuditDetailResponse, ReviewAuditMode, ReviewAuditRunStatus,
-    ReviewAuditStatus, ReviewAuditSummary,
+    ReviewAuditStatus, ReviewAuditSummary, ReviewDepth,
 };
-use krakozhia_protocol::finding::{ReviewFindingHumanDecision, ReviewFindingTriageStatus};
+use krakozhia_protocol::finding::{
+    FindingVerificationStatus, ReviewFindingHumanDecision, ReviewFindingTriageStatus,
+};
+use krakozhia_protocol::kb::KbReviewSyncPayload;
 use krakozhia_protocol::review::{ReviewRevision, ReviewRevisionInfo, ReviewStatus, ReviewSummary};
 use krakozhia_protocol::temporal::{
     AuditManifestGate, AuditPassWorkflowInput, AuditPassWorkflowOutput, AuditProgress,
     CancelAuditInput, PushRevisionInput, REVIEW_MEMO_KEY, ReviewActivityContext, ReviewPhase,
-    ReviewWorkflowState, SubmitFixPlanInput, SubmitTriageInput, UpdateReviewStatusInput,
+    ReviewWorkflowState, SubmitDisputeInput, SubmitFixPlanInput, UpdateReviewStatusInput,
 };
+use krakozhia_protocol::truncate_utf8;
 use temporalio_common::MemoValue;
 use temporalio_sdk::SyncWorkflowContext;
 
 use super::ReviewWorkflow;
-use super::render::render_prior_triage_summary;
+use super::render::render_prior_decisions_summary;
+
+/// Soft payload ceiling keeping Temporal KB-sync activity inputs safely under Temporal's 2 MiB limit.
+const MAX_KB_SYNC_PAYLOAD_BYTES: usize = 1_500_000;
+const TRIMMED_SNIPPET_BYTES: usize = 512;
+const TRIMMED_PROSE_BYTES: usize = 1024;
 
 /// Cleanly audited revision baseline used as the `base/` snapshot for the next Delta pass.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,8 +40,9 @@ pub(crate) struct AuditedSnapshotBaseline {
 pub(crate) struct EnqueueAuditRequest {
     pub snapshot_key: String,
     pub base: Option<AuditedSnapshotBaseline>,
-    pub prior_triage_md: String,
+    pub prior_decisions_md: String,
     pub gate: AuditManifestGate,
+    pub depth: ReviewDepth,
 }
 
 impl ReviewWorkflow {
@@ -80,7 +90,9 @@ impl ReviewWorkflow {
             if !output.runs.is_empty() {
                 latest.runs = output.runs;
             }
-            latest.findings = output.findings;
+            if !is_cancelled {
+                latest.findings = output.findings;
+            }
             if !output.summary_md.trim().is_empty() {
                 latest.audit.triage_summary_md = output.summary_md;
             }
@@ -91,7 +103,7 @@ impl ReviewWorkflow {
                 } else {
                     "audit cancelled"
                 };
-                terminate_audit(latest, AuditStop::Cancelled, reason, now);
+                cancel_audit_runs(latest, reason, now);
             } else if output.any_failed && !output.any_succeeded {
                 latest.audit.status = ReviewAuditStatus::Failed;
                 latest.audit.error_message = if output.error_message.trim().is_empty() {
@@ -99,11 +111,6 @@ impl ReviewWorkflow {
                 } else {
                     output.error_message
                 };
-            } else if latest.findings.iter().any(|f| {
-                f.duplicate_of_id.is_none() && f.triage_status == ReviewFindingTriageStatus::Pending
-            }) {
-                latest.audit.status = ReviewAuditStatus::AwaitingTriage;
-                latest.audit.error_message = output.error_message;
             } else {
                 latest.audit.status = ReviewAuditStatus::AwaitingHuman;
                 latest.audit.error_message = output.error_message;
@@ -120,13 +127,7 @@ impl ReviewWorkflow {
             });
         }
         self.detail.review.updated_at = now;
-    }
-
-    pub(crate) fn finalize_audit_error(&mut self, error: &str, now: DateTime<Utc>) {
-        if let Some(latest) = &mut self.detail.latest_audit {
-            terminate_audit(latest, AuditStop::Failed, error, now);
-        }
-        self.detail.review.updated_at = now;
+        self.kb_sync_needed = true;
     }
 
     fn cancel_active_or_pending_audit(&mut self, reason: &str, now: DateTime<Utc>) -> bool {
@@ -139,7 +140,7 @@ impl ReviewWorkflow {
         if let Some(latest) = &mut self.detail.latest_audit
             && !latest.audit.status.is_terminal()
         {
-            terminate_audit(latest, AuditStop::Cancelled, reason, now);
+            cancel_audit_runs(latest, reason, now);
             return true;
         }
         false
@@ -152,6 +153,7 @@ impl ReviewWorkflow {
     ) {
         self.detail.review.status = input.status;
         self.detail.review.updated_at = now;
+        self.kb_sync_needed = true;
     }
 
     pub(crate) fn apply_cancel_audit(&mut self, now: DateTime<Utc>, input: CancelAuditInput) {
@@ -163,6 +165,7 @@ impl ReviewWorkflow {
         };
         if self.cancel_active_or_pending_audit(reason, now) {
             self.detail.review.updated_at = now;
+            self.kb_sync_needed = true;
         }
     }
 
@@ -176,11 +179,11 @@ impl ReviewWorkflow {
         }
         match self.detail.latest_audit.as_ref().map(|a| a.audit.status) {
             Some(ReviewAuditStatus::Reviewing) => ReviewPhase::Reviewing,
-            Some(ReviewAuditStatus::AwaitingTriage) => ReviewPhase::AwaitingTriage,
             Some(ReviewAuditStatus::FixesApproved) => ReviewPhase::FixesApproved,
             Some(ReviewAuditStatus::Failed) => ReviewPhase::Failed,
             Some(
                 ReviewAuditStatus::AwaitingHuman
+                | ReviewAuditStatus::AwaitingTriage
                 | ReviewAuditStatus::Completed
                 | ReviewAuditStatus::Cancelled,
             )
@@ -218,6 +221,8 @@ impl ReviewWorkflow {
             let mut total_findings = 0i32;
             let mut confirmed_count = 0i32;
             let mut dismissed_count = 0i32;
+            let mut unverified_count = 0i32;
+            let mut disputed_count = 0i32;
             let mut approved_fix_count = 0i32;
             let mut fixed_count = 0i32;
             for f in &detail.findings {
@@ -225,10 +230,13 @@ impl ReviewWorkflow {
                     continue;
                 }
                 total_findings += 1;
-                match f.triage_status {
-                    ReviewFindingTriageStatus::Confirmed => confirmed_count += 1,
-                    ReviewFindingTriageStatus::Dismissed => dismissed_count += 1,
-                    ReviewFindingTriageStatus::Pending => {}
+                match f.verification_status {
+                    FindingVerificationStatus::Verified => confirmed_count += 1,
+                    FindingVerificationStatus::VerifierDismissed
+                    | FindingVerificationStatus::HumanDismissed => dismissed_count += 1,
+                    FindingVerificationStatus::Unverified => unverified_count += 1,
+                    FindingVerificationStatus::Disputed => disputed_count += 1,
+                    FindingVerificationStatus::Pending => {}
                 }
                 if f.human_decision == ReviewFindingHumanDecision::Approved {
                     approved_fix_count += 1;
@@ -247,9 +255,10 @@ impl ReviewWorkflow {
                 total_findings,
                 confirmed_count,
                 dismissed_count,
+                unverified_count,
+                disputed_count,
                 approved_fix_count,
                 fixed_count,
-                ..Default::default()
             }
         });
 
@@ -261,6 +270,48 @@ impl ReviewWorkflow {
             audit_summary,
             has_warnings: false,
         }
+    }
+
+    pub(crate) fn build_kb_sync_payload(&self) -> KbReviewSyncPayload {
+        let mut audits = self.audit_history.clone();
+        if let Some(latest) = &self.detail.latest_audit {
+            audits.push(latest.clone());
+        }
+        let mut payload = KbReviewSyncPayload {
+            review: self.detail.review.clone(),
+            file_count: self.file_count,
+            added_lines: self.added_lines,
+            deleted_lines: self.deleted_lines,
+            revisions: self.revision_history.clone(),
+            audits,
+        };
+        if exceeds_kb_payload_limit(&payload) {
+            for audit in &mut payload.audits {
+                for finding in &mut audit.findings {
+                    trim_field(&mut finding.code_snippet, TRIMMED_SNIPPET_BYTES);
+                    finding.references.clear();
+                }
+            }
+        }
+        if exceeds_kb_payload_limit(&payload) {
+            for audit in &mut payload.audits {
+                for finding in &mut audit.findings {
+                    trim_field(&mut finding.body_md, TRIMMED_PROSE_BYTES);
+                    trim_field(&mut finding.trigger_md, TRIMMED_PROSE_BYTES);
+                    trim_field(&mut finding.suggested_fix_md, TRIMMED_PROSE_BYTES);
+                    trim_field(&mut finding.verifier_note, TRIMMED_PROSE_BYTES);
+                    trim_field(&mut finding.dispute_note, TRIMMED_PROSE_BYTES);
+                    trim_field(&mut finding.main_agent_note, TRIMMED_PROSE_BYTES);
+                }
+            }
+        }
+        if exceeds_kb_payload_limit(&payload) && payload.audits.len() > 1 {
+            // Prior audits are already stored idempotently in krakozhia-kb; keep only the latest audit.
+            if let Some(last) = payload.audits.pop() {
+                payload.audits = vec![last];
+            }
+        }
+        payload
     }
 
     pub(crate) fn enqueue_audit(&mut self, now: DateTime<Utc>, req: EnqueueAuditRequest) {
@@ -278,13 +329,13 @@ impl ReviewWorkflow {
             review_id: self.detail.review.id.clone(),
             revision: self.detail.review.current_revision,
             mode,
+            depth: req.depth,
             base_revision,
             status: ReviewAuditStatus::Reviewing,
             triage_summary_md: String::new(),
             error_message: String::new(),
             created_at: now,
             updated_at: now,
-            ..Default::default()
         };
         self.detail.latest_audit = Some(ReviewAuditDetailResponse {
             audit,
@@ -303,15 +354,15 @@ impl ReviewWorkflow {
             base_sha: self.detail.revision.base_sha.clone(),
             revision: self.detail.review.current_revision,
             mode,
+            depth: req.depth,
             base_revision,
             snapshot_key: req.snapshot_key,
             base_snapshot_key,
             summary_md: self.detail.revision.summary_md.clone(),
             step_summary_md: self.detail.revision.step_summary_md.clone(),
-            prior_triage_md: req.prior_triage_md,
+            prior_triage_md: req.prior_decisions_md,
             gate: req.gate,
             models: self.models.clone(),
-            ..Default::default()
         };
         self.pending_audit = Some(AuditPassWorkflowInput {
             ctx,
@@ -329,25 +380,21 @@ impl ReviewWorkflow {
                 ReviewAuditStatus::Failed | ReviewAuditStatus::Cancelled
             )
         {
-            self.prior_audit = Some(latest);
+            self.audit_history.push(latest);
         }
-        if let Some(prior) = &mut self.prior_audit
-            && !fixed_set.is_empty()
-        {
-            for finding in &mut prior.findings {
-                if fixed_set.contains(&finding.id) {
-                    finding.fixed_in_revision = next_rev;
-                    finding.updated_at = now;
+        if !fixed_set.is_empty() {
+            for prior in &mut self.audit_history {
+                for finding in &mut prior.findings {
+                    if fixed_set.contains(&finding.id) && finding.fixed_in_revision == 0 {
+                        finding.fixed_in_revision = next_rev;
+                        finding.updated_at = now;
+                    }
                 }
             }
         }
 
-        let prior_triage_md = self
-            .prior_audit
-            .as_ref()
-            .map(render_prior_triage_summary)
-            .unwrap_or_default();
-        let base_revision = self.prior_audit.as_ref().map_or(0, |a| a.audit.revision);
+        let prior_decisions_md = render_prior_decisions_summary(&self.audit_history);
+        let latest_prior_rev = self.audit_history.last().map_or(0, |a| a.audit.revision);
 
         let title = input.title.trim();
         if !title.is_empty() {
@@ -356,6 +403,8 @@ impl ReviewWorkflow {
         if let Some(models) = input.models {
             self.models = models;
         }
+        let depth = input.depth.unwrap_or(self.detail.review.depth);
+        self.detail.review.depth = depth;
         self.detail.review.current_revision = next_rev;
         self.detail.review.status = ReviewStatus::Open;
         self.detail.review.updated_at = now;
@@ -371,8 +420,8 @@ impl ReviewWorkflow {
             summary_md: input.summary_md,
             step_summary_md: input.step_summary_md.clone(),
             snapshot_origin: input.snapshot_origin,
+            depth,
             created_at: now,
-            ..Default::default()
         };
         self.detail.revisions.push(ReviewRevisionInfo {
             revision: next_rev,
@@ -380,138 +429,139 @@ impl ReviewWorkflow {
             step_summary_md: input.step_summary_md,
             created_at: now,
         });
+        self.revision_history.push(revision.clone());
         self.detail.revision = revision;
 
-        let base = self
-            .last_audited_baseline
-            .as_ref()
-            .filter(|b| b.revision == base_revision && b.revision > 0 && b.revision < next_rev)
-            .cloned();
+        let base = if input.force_full || !input.gate.has_delta {
+            None
+        } else {
+            self.last_audited_baseline
+                .as_ref()
+                .filter(|b| {
+                    b.revision == latest_prior_rev && b.revision > 0 && b.revision < next_rev
+                })
+                .cloned()
+        };
         self.enqueue_audit(
             now,
             EnqueueAuditRequest {
                 snapshot_key: input.snapshot_key,
                 base,
-                prior_triage_md,
+                prior_decisions_md,
                 gate: input.gate,
+                depth,
             },
         );
     }
 
-    pub(crate) fn apply_submit_triage(&mut self, now: DateTime<Utc>, input: SubmitTriageInput) {
+    pub(crate) fn apply_submit_dispute(&mut self, now: DateTime<Utc>, input: SubmitDisputeInput) {
         let Some(latest) = &mut self.detail.latest_audit else {
             return;
         };
-        let decision_map: BTreeMap<i64, _> = input
-            .decisions
+        let dispute_map: BTreeMap<i64, String> = input
+            .disputes
             .into_iter()
-            .map(|d| (d.finding_id, d))
+            .map(|d| (d.finding_id, d.note.trim().to_string()))
             .collect();
         for finding in &mut latest.findings {
-            let Some(dec) = decision_map.get(&finding.id) else {
+            let Some(note) = dispute_map.get(&finding.id) else {
                 continue;
             };
-            finding.triage_status = dec.triage_status;
-            if let Some(likelihood) = dec.likelihood {
-                finding.likelihood = likelihood;
-            }
-            finding.duplicate_of_id = dec.duplicate_of_id;
-            let note = dec.main_agent_note.trim();
-            if !note.is_empty() {
-                finding.main_agent_note = note.to_string();
-            }
+            finding.verification_status = FindingVerificationStatus::Disputed;
+            finding.dispute_note = note.clone();
+            finding.human_decision = ReviewFindingHumanDecision::Pending;
+            finding.triage_status = ReviewFindingTriageStatus::Pending;
             finding.updated_at = now;
         }
-        let dismissed_canonicals: BTreeSet<i64> = latest
-            .findings
-            .iter()
-            .filter(|f| f.triage_status == ReviewFindingTriageStatus::Dismissed)
-            .map(|f| f.id)
-            .collect();
-        for finding in &mut latest.findings {
-            if !decision_map.contains_key(&finding.id)
-                && finding.triage_status == ReviewFindingTriageStatus::Pending
-                && finding
-                    .duplicate_of_id
-                    .is_some_and(|target| dismissed_canonicals.contains(&target))
-            {
-                finding.triage_status = ReviewFindingTriageStatus::Dismissed;
-                finding.updated_at = now;
-            }
-        }
-        latest.audit.triage_summary_md = input.summary_md.trim().to_string();
         latest.audit.status = ReviewAuditStatus::AwaitingHuman;
         latest.audit.updated_at = now;
         self.detail.review.updated_at = now;
+        self.kb_sync_needed = true;
     }
 
     pub(crate) fn apply_submit_fix_plan(&mut self, now: DateTime<Utc>, input: SubmitFixPlanInput) {
         let Some(latest) = &mut self.detail.latest_audit else {
             return;
         };
-        let approved: BTreeSet<i64> = input.approved_finding_ids.into_iter().collect();
-        let mut any_approved = false;
+        let approved_set: BTreeSet<i64> = input.approved_finding_ids.into_iter().collect();
+        let dismissed_set: BTreeSet<i64> = input.dismissed_finding_ids.into_iter().collect();
+
         for finding in &mut latest.findings {
-            if finding.triage_status != ReviewFindingTriageStatus::Confirmed
-                || finding.duplicate_of_id.is_some()
-            {
+            if finding.duplicate_of_id.is_some() {
                 continue;
             }
-            if approved.contains(&finding.id) {
-                finding.human_decision = ReviewFindingHumanDecision::Approved;
-                any_approved = true;
-            } else {
+            if dismissed_set.contains(&finding.id) {
+                finding.verification_status = FindingVerificationStatus::HumanDismissed;
+                finding.triage_status = ReviewFindingTriageStatus::Dismissed;
                 finding.human_decision = ReviewFindingHumanDecision::Rejected;
+                finding.updated_at = now;
+                continue;
             }
-            finding.updated_at = now;
+            if !finding.verification_status.is_actionable() {
+                continue;
+            }
+            if approved_set.contains(&finding.id) {
+                if finding.verification_status == FindingVerificationStatus::Disputed {
+                    finding.verification_status = FindingVerificationStatus::Verified;
+                }
+                finding.triage_status = ReviewFindingTriageStatus::Confirmed;
+                finding.human_decision = ReviewFindingHumanDecision::Approved;
+                finding.updated_at = now;
+            } else if !approved_set.is_empty() {
+                finding.human_decision = ReviewFindingHumanDecision::Rejected;
+                finding.updated_at = now;
+            }
         }
-        latest.audit.status = if any_approved {
-            ReviewAuditStatus::FixesApproved
+
+        if !dismissed_set.is_empty() {
+            for finding in &mut latest.findings {
+                if let Some(canon) = finding.duplicate_of_id
+                    && dismissed_set.contains(&canon)
+                {
+                    finding.verification_status = FindingVerificationStatus::HumanDismissed;
+                    finding.triage_status = ReviewFindingTriageStatus::Dismissed;
+                    finding.updated_at = now;
+                }
+            }
+        }
+
+        latest.audit.status = if approved_set.is_empty() {
+            ReviewAuditStatus::AwaitingHuman
         } else {
-            ReviewAuditStatus::Completed
+            ReviewAuditStatus::FixesApproved
         };
         latest.audit.updated_at = now;
         self.detail.review.updated_at = now;
+        self.kb_sync_needed = true;
     }
 }
 
-enum AuditStop {
-    Failed,
-    Cancelled,
+fn exceeds_kb_payload_limit(payload: &KbReviewSyncPayload) -> bool {
+    serde_json::to_vec(payload).is_ok_and(|buf| buf.len() > MAX_KB_SYNC_PAYLOAD_BYTES)
 }
 
-fn terminate_audit(
-    latest: &mut ReviewAuditDetailResponse,
-    stop: AuditStop,
-    reason: &str,
-    now: DateTime<Utc>,
-) {
-    let run_status = match stop {
-        AuditStop::Failed => ReviewAuditRunStatus::Failed,
-        AuditStop::Cancelled => ReviewAuditRunStatus::Cancelled,
-    };
-    let stage = match stop {
-        AuditStop::Failed => "Failed",
-        AuditStop::Cancelled => "Cancelled",
-    };
+fn trim_field(value: &mut String, max_bytes: usize) {
+    if value.len() > max_bytes {
+        *value = truncate_utf8(value, max_bytes).to_string();
+    }
+}
+
+fn cancel_audit_runs(latest: &mut ReviewAuditDetailResponse, reason: &str, now: DateTime<Utc>) {
+    latest.audit.status = ReviewAuditStatus::Cancelled;
+    latest.audit.error_message = reason.to_string();
+    latest.audit.updated_at = now;
     for run in &mut latest.runs {
         if matches!(
             run.status,
             ReviewAuditRunStatus::Queued | ReviewAuditRunStatus::Running
         ) {
-            run.status = run_status;
-            run.stage_message = stage.to_string();
-            if matches!(stop, AuditStop::Failed) {
+            run.status = ReviewAuditRunStatus::Cancelled;
+            run.stage_message = "Cancelled".to_string();
+            if run.error_message.is_empty() {
                 run.error_message = reason.to_string();
             }
-            run.finished_at = Some(now);
+            run.finished_at.get_or_insert(now);
             run.updated_at = now;
         }
     }
-    latest.audit.status = match stop {
-        AuditStop::Failed => ReviewAuditStatus::Failed,
-        AuditStop::Cancelled => ReviewAuditStatus::Cancelled,
-    };
-    latest.audit.error_message = reason.to_string();
-    latest.audit.updated_at = now;
 }

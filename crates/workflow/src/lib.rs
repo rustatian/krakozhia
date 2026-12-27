@@ -1,7 +1,8 @@
-//! Temporal workflow definitions for `ReviewWorkflow` and `AuditPassWorkflow`.
+//! Temporal workflow host for `ReviewWorkflow` and trusted KB review history sync.
 
 mod activities;
 pub mod audit_pass;
+pub mod kb_sync;
 pub mod review;
 
 use std::time::{SystemTime, UNIX_EPOCH};

@@ -1,11 +1,12 @@
 //! Remote reviewer activity stubs for `REVIEW_WORKER_QUEUE`.
 
 use krakozhia_protocol::temporal::{
-    ACTIVITY_PLAN_REVIEW, ACTIVITY_REVIEW_CORRECTNESS_SECURITY, ACTIVITY_REVIEW_GENERAL,
-    ACTIVITY_REVIEW_INFRA_OPS, ACTIVITY_REVIEW_PERFORMANCE_SYSTEMS,
+    ACTIVITY_DEDUPLICATE_FINDINGS, ACTIVITY_PLAN_REVIEW, ACTIVITY_REVIEW_CORRECTNESS_SECURITY,
+    ACTIVITY_REVIEW_GENERAL, ACTIVITY_REVIEW_INFRA_OPS, ACTIVITY_REVIEW_PERFORMANCE_SYSTEMS,
     ACTIVITY_REVIEW_STANDARDS_SIMPLIFICATION, ACTIVITY_REVIEW_TESTS_VERIFICATION,
-    ACTIVITY_SYNTHESIZE_FINDINGS, GeneralReviewInput, PlanOutcome, PlanReviewInput,
-    SpecialistReviewInput, StepOutcome, SynthesisOutcome, SynthesizeInput,
+    ACTIVITY_VERIFY_FINDINGS, DeduplicateInput, DeduplicateOutcome, GeneralReviewInput,
+    PlanOutcome, PlanReviewInput, SpecialistReviewInput, StepOutcome, VerifyBatchInput,
+    VerifyBatchOutcome,
 };
 use temporalio_macros::activity_definitions;
 use temporalio_sdk::activities::ActivityError;
@@ -57,8 +58,15 @@ impl RemoteReviewActivities {
         unimplemented!()
     }
 
-    #[activity(name = ACTIVITY_SYNTHESIZE_FINDINGS)]
-    pub fn synthesize_findings(_input: SynthesizeInput) -> Result<SynthesisOutcome, ActivityError> {
+    #[activity(name = ACTIVITY_DEDUPLICATE_FINDINGS)]
+    pub fn deduplicate_findings(
+        _input: DeduplicateInput,
+    ) -> Result<DeduplicateOutcome, ActivityError> {
+        unimplemented!()
+    }
+
+    #[activity(name = ACTIVITY_VERIFY_FINDINGS)]
+    pub fn verify_findings(_input: VerifyBatchInput) -> Result<VerifyBatchOutcome, ActivityError> {
         unimplemented!()
     }
 }

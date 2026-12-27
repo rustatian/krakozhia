@@ -1,66 +1,87 @@
-//! Focused unit tests for `ReviewWorkflow`, `AuditPassWorkflow`, triage rules, and delta baselines.
+//! Deterministic unit tests for inlined `ReviewWorkflow` audit passes, fan-out verification, disputes, and KB sync.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 use krakozhia_protocol::audit::{
-    PlannedSpecialist, ReviewAuditMode, ReviewAuditRunStatus, ReviewAuditStatus, ReviewModelConfig,
-    ReviewStep, SkippedSpecialist, SpecialistLens, SynthesizerCluster, SynthesizerDismissal,
-    SynthesizerOutput, TriageDecisionInput,
+    DeduplicatorOutput, DisputeDecisionInput, DuplicateCluster, PlannedSpecialist, ReviewAuditMode,
+    ReviewAuditRunStatus, ReviewAuditStatus, ReviewDepth, ReviewModelConfig, ReviewStep,
+    SpecialistLens, SynthesizerDismissal, VerifierBatchOutput, VerifierFindingVerdict,
+    VerifierVerdictKind,
 };
 use krakozhia_protocol::finding::{
-    ReviewFindingCategory, ReviewFindingHumanDecision, ReviewFindingLikelihood,
-    ReviewFindingSeverity, ReviewFindingSide, ReviewFindingTriageStatus,
+    FindingVerificationStatus, ReviewFinding, ReviewFindingCategory, ReviewFindingLikelihood,
+    ReviewFindingSeverity, ReviewFindingSide,
 };
 use krakozhia_protocol::review::{ReviewStatus, SnapshotOrigin};
 use krakozhia_protocol::temporal::{
-    AuditManifestGate, AuditPassWorkflowOutput, AuditProgress, CancelAuditInput,
+    AuditManifestGate, AuditProgress, CancelAuditInput, DeduplicateInput, DeduplicateOutcome,
     GeneralReviewInput, PlanOutcome, PlanReviewInput, PushRevisionInput, ReviewPhase,
-    ReviewWorkflowInput, SpecialistReviewInput, StepOutcome, SubmitFixPlanInput, SubmitTriageInput,
-    SynthesisOutcome, SynthesizeInput, UpdateReviewStatusInput, VerifiedFinding,
+    ReviewWorkflowInput, SpecialistReviewInput, StepOutcome, SubmitDisputeInput,
+    SubmitFixPlanInput, UpdateReviewStatusInput, VerifiedFinding, VerifyBatchInput,
+    VerifyBatchOutcome,
 };
 
 use super::ReviewWorkflow;
-use super::render::render_prior_triage_summary;
-use super::state::AuditedSnapshotBaseline;
-use crate::audit_pass::{AuditOpError, AuditOps, execute_audit_pass};
+use crate::audit_pass::{
+    AuditOpError, AuditOps, MAX_PARALLEL_VERIFIERS, MAX_VERIFIER_BATCH_SIZE,
+    build_verifier_batches, execute_audit_pass,
+};
 
 struct FakeAuditOps {
     wf: RefCell<ReviewWorkflow>,
-    now: DateTime<Utc>,
-    memo_updates: RefCell<usize>,
-    total_signals: RefCell<usize>,
-    synth_calls: RefCell<usize>,
-    cancelled: bool,
-    empty_plan: bool,
-    plan_error: Option<AuditOpError>,
-    specialist_fail: Option<SpecialistLens>,
-    specialist_cancel: Option<SpecialistLens>,
-    findings_to_emit: Vec<VerifiedFinding>,
-    synth_output: Option<SynthesizerOutput>,
-    synth_error: Option<AuditOpError>,
+    now: Cell<DateTime<Utc>>,
+    cancelled: Cell<bool>,
+    plan: RefCell<Result<PlanOutcome, AuditOpError>>,
+    general: RefCell<Result<StepOutcome, AuditOpError>>,
+    specialists: RefCell<BTreeMap<SpecialistLens, Result<StepOutcome, AuditOpError>>>,
+    dedup: RefCell<Result<DeduplicateOutcome, AuditOpError>>,
+    verifiers: RefCell<BTreeMap<u32, Result<VerifyBatchOutcome, AuditOpError>>>,
+    plan_calls: Cell<usize>,
+    general_calls: Cell<usize>,
+    dedup_calls: Cell<usize>,
+    verify_calls: Cell<usize>,
+    cancel_after_specialist: Cell<bool>,
 }
 
 impl FakeAuditOps {
     fn new(wf: ReviewWorkflow, now: DateTime<Utc>) -> Self {
         Self {
             wf: RefCell::new(wf),
-            now,
-            memo_updates: RefCell::new(0),
-            total_signals: RefCell::new(0),
-            synth_calls: RefCell::new(0),
-            cancelled: false,
-            empty_plan: false,
-            plan_error: None,
-            specialist_fail: None,
-            specialist_cancel: None,
-            findings_to_emit: Vec::new(),
-            synth_output: None,
-            synth_error: None,
+            now: Cell::new(now),
+            cancelled: Cell::new(false),
+            plan: RefCell::new(Ok(PlanOutcome {
+                summary: "plan ok".to_string(),
+                steps: vec![PlannedSpecialist {
+                    lens: SpecialistLens::CorrectnessSecurity,
+                    focus_bullets: vec!["Check locks".to_string()],
+                    assigned_skills: vec!["rust-c-rules".to_string()],
+                }],
+                ..Default::default()
+            })),
+            general: RefCell::new(Ok(StepOutcome::Succeeded {
+                step: ReviewStep::General,
+                findings: Vec::new(),
+                started_at: Some(now),
+                finished_at: Some(now),
+            })),
+            specialists: RefCell::new(BTreeMap::new()),
+            dedup: RefCell::new(Ok(DeduplicateOutcome::Succeeded {
+                output: DeduplicatorOutput::default(),
+                started_at: Some(now),
+                finished_at: Some(now),
+            })),
+            verifiers: RefCell::new(BTreeMap::new()),
+            plan_calls: Cell::new(0),
+            general_calls: Cell::new(0),
+            dedup_calls: Cell::new(0),
+            verify_calls: Cell::new(0),
+            cancel_after_specialist: Cell::new(false),
         }
     }
 
-    async fn run_pending(&self) -> AuditPassWorkflowOutput {
+    async fn run_pending_audit(&self) {
         let input = self
             .wf
             .borrow_mut()
@@ -69,61 +90,25 @@ impl FakeAuditOps {
             .expect("pending audit must exist");
         let snapshot_key = input.ctx.snapshot_key.clone();
         let output = execute_audit_pass(self, &input).await;
+        let now = self.now.get();
         self.wf
             .borrow_mut()
-            .finalize_audit_results(&snapshot_key, output.clone(), self.now);
-        output
+            .finalize_audit_results(&snapshot_key, output, now);
     }
 }
 
 impl AuditOps for FakeAuditOps {
     async fn plan_review(&self, _input: PlanReviewInput) -> Result<PlanOutcome, AuditOpError> {
-        if let Some(err) = &self.plan_error {
-            return Err(err.clone());
-        }
-        if self.empty_plan {
-            return Ok(PlanOutcome {
-                summary: "empty plan".to_string(),
-                started_at: Some(self.now),
-                finished_at: Some(self.now),
-                ..Default::default()
-            });
-        }
-        Ok(PlanOutcome {
-            summary: "plan ok".to_string(),
-            used_fallback: false,
-            error_message: String::new(),
-            steps: vec![
-                PlannedSpecialist {
-                    lens: SpecialistLens::CorrectnessSecurity,
-                    focus_bullets: vec!["Check invariants".to_string()],
-                    assigned_skills: vec!["rust-c-rules".to_string()],
-                },
-                PlannedSpecialist {
-                    lens: SpecialistLens::StandardsSimplification,
-                    focus_bullets: vec!["Check dead code".to_string()],
-                    assigned_skills: Vec::new(),
-                },
-            ],
-            skipped: vec![SkippedSpecialist {
-                lens: SpecialistLens::InfraOps,
-                reason: "no infra changes".to_string(),
-            }],
-            started_at: Some(self.now),
-            finished_at: Some(self.now),
-        })
+        self.plan_calls.set(self.plan_calls.get() + 1);
+        self.plan.borrow().clone()
     }
 
     async fn review_general(
         &self,
         _input: GeneralReviewInput,
     ) -> Result<StepOutcome, AuditOpError> {
-        Ok(StepOutcome::Succeeded {
-            step: ReviewStep::General,
-            findings: self.findings_to_emit.clone(),
-            started_at: Some(self.now),
-            finished_at: Some(self.now),
-        })
+        self.general_calls.set(self.general_calls.get() + 1);
+        self.general.borrow().clone()
     }
 
     async fn review_specialist(
@@ -131,76 +116,99 @@ impl AuditOps for FakeAuditOps {
         lens: SpecialistLens,
         _input: SpecialistReviewInput,
     ) -> Result<StepOutcome, AuditOpError> {
-        if self.specialist_cancel == Some(lens) {
+        if self.cancel_after_specialist.get() {
+            self.cancelled.set(true);
             return Err(AuditOpError::Cancelled);
         }
-        if self.specialist_fail == Some(lens) {
-            return Err(AuditOpError::Failed("specialist crashed".to_string()));
-        }
-        let findings = if lens == SpecialistLens::CorrectnessSecurity {
-            self.findings_to_emit.clone()
-        } else {
-            Vec::new()
-        };
-        Ok(StepOutcome::Succeeded {
-            step: lens.to_step(),
-            findings,
-            started_at: Some(self.now),
-            finished_at: Some(self.now),
-        })
+        self.specialists
+            .borrow()
+            .get(&lens)
+            .cloned()
+            .unwrap_or_else(|| {
+                Ok(StepOutcome::Succeeded {
+                    step: lens.to_step(),
+                    findings: Vec::new(),
+                    started_at: Some(self.now.get()),
+                    finished_at: Some(self.now.get()),
+                })
+            })
     }
 
-    async fn synthesize_findings(
+    async fn deduplicate_findings(
         &self,
-        _input: SynthesizeInput,
-    ) -> Result<SynthesisOutcome, AuditOpError> {
-        *self.synth_calls.borrow_mut() += 1;
-        if let Some(err) = &self.synth_error {
-            return Err(err.clone());
+        _input: DeduplicateInput,
+    ) -> Result<DeduplicateOutcome, AuditOpError> {
+        self.dedup_calls.set(self.dedup_calls.get() + 1);
+        self.dedup.borrow().clone()
+    }
+
+    async fn verify_findings(
+        &self,
+        input: VerifyBatchInput,
+    ) -> Result<VerifyBatchOutcome, AuditOpError> {
+        self.verify_calls.set(self.verify_calls.get() + 1);
+        if let Some(res) = self.verifiers.borrow().get(&input.batch_index) {
+            return res.clone();
         }
-        Ok(SynthesisOutcome::Succeeded {
-            output: self.synth_output.clone().unwrap_or_default(),
-            started_at: Some(self.now),
-            finished_at: Some(self.now),
+        let verdicts = input
+            .findings
+            .iter()
+            .map(|f| VerifierFindingVerdict {
+                finding_id: f.id,
+                verdict: VerifierVerdictKind::Verified,
+                calibrated_severity: f.severity,
+                calibrated_likelihood: f.likelihood,
+                verifier_note: format!("Verified at {}:{}", f.file_path, f.start_line),
+            })
+            .collect();
+        Ok(VerifyBatchOutcome::Succeeded {
+            batch_index: input.batch_index,
+            output: VerifierBatchOutput {
+                summary_md: "verified".to_string(),
+                verdicts,
+            },
+            started_at: Some(self.now.get()),
+            finished_at: Some(self.now.get()),
         })
     }
 
-    async fn emit_progress(&self, progress: AuditProgress) {
-        *self.total_signals.borrow_mut() += 1;
-        if self.wf.borrow_mut().apply_audit_progress(progress) {
-            *self.memo_updates.borrow_mut() += 1;
-        }
+    fn emit_progress(&self, progress: AuditProgress) {
+        self.wf.borrow_mut().apply_audit_progress(progress);
     }
 
     fn is_cancelled(&self) -> bool {
-        self.cancelled
+        self.cancelled.get()
     }
 
     fn now(&self) -> DateTime<Utc> {
-        self.now
+        self.now.get()
     }
 }
 
-fn sample_finding(title: &str) -> VerifiedFinding {
+fn sample_finding(
+    title: &str,
+    file_path: &str,
+    severity: ReviewFindingSeverity,
+) -> VerifiedFinding {
     VerifiedFinding {
         title: title.to_string(),
-        severity: ReviewFindingSeverity::High,
+        severity,
         likelihood: ReviewFindingLikelihood::High,
         category: ReviewFindingCategory::Bug,
-        file_path: "src/lib.rs".to_string(),
+        file_path: file_path.to_string(),
         side: ReviewFindingSide::After,
         start_line: 10,
-        end_line: 12,
+        end_line: 14,
         code_snippet: "let x = 1;".to_string(),
         anchor_verified: true,
-        body_md: "body".to_string(),
-        trigger_md: "trigger".to_string(),
-        suggested_fix_md: "fix".to_string(),
+        body_md: "Detailed finding body".to_string(),
+        trigger_md: "Call trigger()".to_string(),
+        suggested_fix_md: "Fix it".to_string(),
         references: Vec::new(),
     }
 }
 
-fn base_wf(now: DateTime<Utc>, tiny_diff: bool) -> ReviewWorkflow {
+fn base_wf(now: DateTime<Utc>, tiny_diff: bool, depth: ReviewDepth) -> ReviewWorkflow {
     ReviewWorkflow::from_input(
         now,
         ReviewWorkflowInput {
@@ -219,494 +227,598 @@ fn base_wf(now: DateTime<Utc>, tiny_diff: bool) -> ReviewWorkflow {
                 tiny_diff,
                 ..Default::default()
             },
+            depth,
             added_lines: 10,
             deleted_lines: 2,
             file_count: 1,
             models: ReviewModelConfig::default(),
-            ..Default::default()
         },
     )
 }
 
-#[tokio::test]
-async fn full_lifecycle_triage_validators_memo_gating_and_delta_push() {
-    let now = Utc::now();
-    let mut ops = FakeAuditOps::new(base_wf(now, false), now);
-    let mut injected = sample_finding("Race\n## Injected Heading");
-    injected.file_path = "src/a.rs`\n# Fake Heading".to_string();
-    ops.findings_to_emit = vec![
-        injected,
-        sample_finding("Duplicate race"),
-        sample_finding("Noisy finding"),
+#[test]
+fn verifier_batches_group_by_file_and_cap_at_six_parallel_workers() {
+    let make =
+        |id: i64, file: &str, status: FindingVerificationStatus, dup: Option<i64>| ReviewFinding {
+            id,
+            file_path: file.to_string(),
+            verification_status: status,
+            duplicate_of_id: dup,
+            ..Default::default()
+        };
+
+    assert!(build_verifier_batches(&[]).is_empty());
+
+    // Eligible primary findings group by file up to 3 per batch; dismissed and duplicates are skipped.
+    let mixed = vec![
+        make(1, "src/b.rs", FindingVerificationStatus::Pending, None),
+        make(2, "src/a.rs", FindingVerificationStatus::Pending, None),
+        make(3, "src/a.rs", FindingVerificationStatus::Pending, None),
+        make(4, "src/a.rs", FindingVerificationStatus::Pending, None),
+        make(
+            5,
+            "src/c.rs",
+            FindingVerificationStatus::VerifierDismissed,
+            None,
+        ),
+        make(6, "src/a.rs", FindingVerificationStatus::Pending, Some(2)),
     ];
-    ops.synth_output = Some(SynthesizerOutput {
-        summary_md: "Merged duplicates".to_string(),
-        clusters: vec![SynthesizerCluster {
-            canonical_finding_id: 1,
-            duplicate_ids: vec![2],
-            found_by_nodes: vec!["standards-simplification".to_string()],
-        }],
-        dismissals: vec![SynthesizerDismissal {
-            finding_id: 3,
-            reason: "already guarded".to_string(),
-        }],
-    });
+    let batches = build_verifier_batches(&mixed);
+    assert_eq!(batches.len(), 2);
+    assert_eq!(batches[0].batch_index, 1);
+    assert_eq!(batches[0].finding_ids, vec![2, 3, 4]);
+    assert_eq!(batches[1].batch_index, 2);
+    assert_eq!(batches[1].finding_ids, vec![1]);
 
-    ops.run_pending().await;
-
-    // Running transitions do not force memo writes, while completions do.
-    assert!(*ops.total_signals.borrow() > *ops.memo_updates.borrow());
-    assert!(*ops.memo_updates.borrow() >= 4);
-
-    let wf = ops.wf.borrow();
-    assert_eq!(wf.derive_phase(), ReviewPhase::AwaitingTriage);
-    assert_eq!(
-        wf.last_audited_baseline,
-        Some(AuditedSnapshotBaseline {
-            revision: 1,
-            snapshot_key: "reviews/rev-test1/rev-1-a1.tar.zst".to_string(),
+    // 25 unique files form 9 batches of at most MAX_VERIFIER_BATCH_SIZE (3), executed in waves of <= 6.
+    let many: Vec<ReviewFinding> = (1..=25)
+        .map(|i| {
+            make(
+                i,
+                &format!("src/file_{i:02}.rs"),
+                FindingVerificationStatus::Pending,
+                None,
+            )
         })
+        .collect();
+    let plan = build_verifier_batches(&many);
+    assert_eq!(plan.len(), 9);
+    let total_ids: usize = plan.iter().map(|b| b.finding_ids.len()).sum();
+    assert_eq!(total_ids, 25);
+    assert!(
+        plan.iter()
+            .all(|b| b.finding_ids.len() <= MAX_VERIFIER_BATCH_SIZE)
     );
-    let audit = wf.detail.latest_audit.as_ref().unwrap();
-    assert_eq!(audit.findings.len(), 3);
-    assert_eq!(audit.findings[1].duplicate_of_id, Some(1));
-    assert_eq!(
-        audit.findings[2].triage_status,
-        ReviewFindingTriageStatus::Dismissed
+    assert!(plan.len() > MAX_PARALLEL_VERIFIERS);
+}
+
+#[tokio::test]
+async fn verifier_waves_verify_more_than_six_batches_end_to_end() {
+    let now = Utc::now();
+    let ops = FakeAuditOps::new(base_wf(now, false, ReviewDepth::Standard), now);
+    let many: Vec<VerifiedFinding> = (1..=25)
+        .map(|i| {
+            sample_finding(
+                &format!("Bug {i}"),
+                &format!("src/file_{i:02}.rs"),
+                ReviewFindingSeverity::Medium,
+            )
+        })
+        .collect();
+    ops.specialists.borrow_mut().insert(
+        SpecialistLens::CorrectnessSecurity,
+        Ok(StepOutcome::Succeeded {
+            step: ReviewStep::CorrectnessSecurity,
+            findings: many,
+            started_at: Some(now),
+            finished_at: Some(now),
+        }),
     );
-    let audit_id = audit.audit.id.clone();
 
-    // Triage validator rejects duplicate_of_id targeting an already-dismissed finding (#3).
-    let dup_dismissed = SubmitTriageInput {
-        audit_id: audit_id.clone(),
-        summary_md: "bad".to_string(),
-        decisions: vec![TriageDecisionInput {
-            finding_id: 1,
-            triage_status: ReviewFindingTriageStatus::Confirmed,
-            likelihood: None,
-            duplicate_of_id: Some(3),
-            main_agent_note: "points at dismissed".to_string(),
-        }],
-    };
-    assert!(wf.check_submit_triage(&dup_dismissed).is_err());
+    ops.run_pending_audit().await;
+    assert_eq!(ops.verify_calls.get(), 9);
+    let wf = ops.wf.borrow();
+    assert_eq!(wf.derive_phase(), ReviewPhase::AwaitingHuman);
+    let latest = wf.detail.latest_audit.as_ref().unwrap();
+    assert_eq!(latest.findings.len(), 25);
+    assert!(
+        latest
+            .findings
+            .iter()
+            .all(|f| f.verification_status == FindingVerificationStatus::Verified)
+    );
+}
 
-    // Triage validator also rejects duplicate_of_id targeting a finding dismissed in the same batch.
-    let dup_same_batch_dismissed = SubmitTriageInput {
-        audit_id: audit_id.clone(),
-        summary_md: "bad".to_string(),
-        decisions: vec![
-            TriageDecisionInput {
-                finding_id: 1,
-                triage_status: ReviewFindingTriageStatus::Dismissed,
-                likelihood: None,
-                duplicate_of_id: None,
-                main_agent_note: "dismissed".to_string(),
+#[tokio::test]
+async fn full_lifecycle_dedup_verify_dispute_cumulative_memory_and_kb_sync() {
+    let now = Utc::now();
+    let ops = FakeAuditOps::new(base_wf(now, false, ReviewDepth::Standard), now);
+
+    *ops.plan.borrow_mut() = Ok(PlanOutcome {
+        summary: "2 lenses".to_string(),
+        steps: vec![
+            PlannedSpecialist {
+                lens: SpecialistLens::CorrectnessSecurity,
+                focus_bullets: vec!["Check race".to_string()],
+                assigned_skills: vec!["rust-c-rules".to_string()],
             },
-            TriageDecisionInput {
-                finding_id: 2,
-                triage_status: ReviewFindingTriageStatus::Confirmed,
-                likelihood: None,
-                duplicate_of_id: Some(1),
-                main_agent_note: "dup of newly dismissed".to_string(),
+            PlannedSpecialist {
+                lens: SpecialistLens::StandardsSimplification,
+                focus_bullets: vec!["Check dead helpers".to_string()],
+                assigned_skills: Vec::new(),
             },
         ],
-    };
-    assert!(wf.check_submit_triage(&dup_same_batch_dismissed).is_err());
-
-    // Valid triage for pending primary finding #1 succeeds.
-    let valid_triage = SubmitTriageInput {
-        audit_id: audit_id.clone(),
-        summary_md: "Verified finding 1".to_string(),
-        decisions: vec![TriageDecisionInput {
-            finding_id: 1,
-            triage_status: ReviewFindingTriageStatus::Confirmed,
-            likelihood: Some(ReviewFindingLikelihood::High),
-            duplicate_of_id: None,
-            main_agent_note: "Confirmed race".to_string(),
-        }],
-    };
-    assert!(wf.check_submit_triage(&valid_triage).is_ok());
-    drop(wf);
-
-    ops.wf.borrow_mut().apply_submit_triage(now, valid_triage);
-    assert_eq!(ops.wf.borrow().derive_phase(), ReviewPhase::AwaitingHuman);
-
-    let fix_plan = SubmitFixPlanInput {
-        audit_id,
-        approved_finding_ids: vec![1],
         ..Default::default()
+    });
+    ops.specialists.borrow_mut().insert(
+        SpecialistLens::CorrectnessSecurity,
+        Ok(StepOutcome::Succeeded {
+            step: ReviewStep::CorrectnessSecurity,
+            findings: vec![
+                sample_finding(
+                    "Race\n## Injected",
+                    "src/a.rs",
+                    ReviewFindingSeverity::Critical,
+                ),
+                sample_finding("False alarm", "src/b.rs", ReviewFindingSeverity::High),
+            ],
+            started_at: Some(now),
+            finished_at: Some(now),
+        }),
+    );
+    ops.specialists.borrow_mut().insert(
+        SpecialistLens::StandardsSimplification,
+        Ok(StepOutcome::Succeeded {
+            step: ReviewStep::StandardsSimplification,
+            findings: vec![sample_finding(
+                "Same race duplicate",
+                "src/a.rs",
+                ReviewFindingSeverity::Medium,
+            )],
+            started_at: Some(now),
+            finished_at: Some(now),
+        }),
+    );
+    *ops.dedup.borrow_mut() = Ok(DeduplicateOutcome::Succeeded {
+        output: DeduplicatorOutput {
+            summary_md: "Merged #3 into #1".to_string(),
+            clusters: vec![DuplicateCluster {
+                canonical_finding_id: 1,
+                duplicate_ids: vec![3],
+                found_by_nodes: vec![
+                    "correctness-security".to_string(),
+                    "standards-simplification".to_string(),
+                ],
+            }],
+            broken_anchor_dismissals: vec![SynthesizerDismissal {
+                finding_id: 999,
+                reason: "ignored unknown id".to_string(),
+            }],
+        },
+        started_at: Some(now),
+        finished_at: Some(now),
+    });
+    // Batch 1 packs both primary findings (#1 in src/a.rs, #2 in src/b.rs).
+    ops.verifiers.borrow_mut().insert(
+        1,
+        Ok(VerifyBatchOutcome::Succeeded {
+            batch_index: 1,
+            output: VerifierBatchOutput {
+                summary_md: "1 verified, 1 dismissed".to_string(),
+                verdicts: vec![
+                    VerifierFindingVerdict {
+                        finding_id: 1,
+                        verdict: VerifierVerdictKind::Verified,
+                        calibrated_severity: ReviewFindingSeverity::High,
+                        calibrated_likelihood: ReviewFindingLikelihood::Medium,
+                        verifier_note: "Confirmed race at src/a.rs:10.".to_string(),
+                    },
+                    VerifierFindingVerdict {
+                        finding_id: 2,
+                        verdict: VerifierVerdictKind::Dismissed,
+                        calibrated_severity: ReviewFindingSeverity::Low,
+                        calibrated_likelihood: ReviewFindingLikelihood::Low,
+                        verifier_note: "Already guarded at src/b.rs:5.".to_string(),
+                    },
+                ],
+            },
+            started_at: Some(now),
+            finished_at: Some(now),
+        }),
+    );
+
+    ops.run_pending_audit().await;
+    assert_eq!(ops.dedup_calls.get(), 1);
+    assert_eq!(ops.verify_calls.get(), 1);
+
+    // Verified audit transitions straight to AwaitingHuman (no AwaitingTriage) and marks kb_sync_needed.
+    let audit_id = {
+        let wf = ops.wf.borrow();
+        assert_eq!(wf.derive_phase(), ReviewPhase::AwaitingHuman);
+        assert!(wf.kb_sync_needed);
+        let latest = wf.detail.latest_audit.as_ref().unwrap();
+        assert_eq!(latest.audit.status, ReviewAuditStatus::AwaitingHuman);
+        assert_eq!(latest.findings.len(), 3);
+        // Ranked order: #1 verified first, #2 dismissed second, #3 duplicate last.
+        assert_eq!(latest.findings[0].id, 1);
+        assert_eq!(
+            latest.findings[0].verification_status,
+            FindingVerificationStatus::Verified
+        );
+        assert_eq!(latest.findings[0].severity, ReviewFindingSeverity::High);
+        assert_eq!(
+            latest.findings[0].original_severity,
+            Some(ReviewFindingSeverity::Critical)
+        );
+        assert_eq!(latest.findings[1].id, 2);
+        assert_eq!(
+            latest.findings[1].verification_status,
+            FindingVerificationStatus::VerifierDismissed
+        );
+        assert_eq!(latest.findings[2].id, 3);
+        assert_eq!(latest.findings[2].duplicate_of_id, Some(1));
+        let summary = wf.build_summary();
+        let audit_sum = summary.audit_summary.unwrap();
+        assert_eq!(audit_sum.confirmed_count, 1);
+        assert_eq!(audit_sum.dismissed_count, 1);
+        latest.audit.id.clone()
+    };
+
+    // Empty fix plan (neither approved nor dismissed) must be rejected.
+    let empty_plan = SubmitFixPlanInput {
+        audit_id: audit_id.clone(),
+        approved_finding_ids: Vec::new(),
+        dismissed_finding_ids: Vec::new(),
+    };
+    assert!(ops.wf.borrow().check_submit_fix_plan(&empty_plan).is_err());
+
+    // Human approves finding #1 into Fix Queue -> FixesApproved.
+    let fix_plan = SubmitFixPlanInput {
+        audit_id: audit_id.clone(),
+        approved_finding_ids: vec![1],
+        dismissed_finding_ids: Vec::new(),
     };
     assert!(ops.wf.borrow().check_submit_fix_plan(&fix_plan).is_ok());
     ops.wf.borrow_mut().apply_submit_fix_plan(now, fix_plan);
     assert_eq!(ops.wf.borrow().derive_phase(), ReviewPhase::FixesApproved);
+
+    // Coding agent disputes #1 with runtime proof -> returns to AwaitingHuman.
+    let bad_dispute = SubmitDisputeInput {
+        audit_id: audit_id.clone(),
+        disputes: vec![DisputeDecisionInput {
+            finding_id: 2,
+            note: "already dismissed".to_string(),
+        }],
+    };
+    assert!(ops.wf.borrow().check_submit_dispute(&bad_dispute).is_err());
+
+    let valid_dispute = SubmitDisputeInput {
+        audit_id: audit_id.clone(),
+        disputes: vec![DisputeDecisionInput {
+            finding_id: 1,
+            note: "Unit test proves mutex is not held across await at src/a.rs:10.".to_string(),
+        }],
+    };
+    assert!(ops.wf.borrow().check_submit_dispute(&valid_dispute).is_ok());
+    ops.wf
+        .borrow_mut()
+        .apply_submit_dispute(now + Duration::seconds(5), valid_dispute);
+    assert_eq!(ops.wf.borrow().derive_phase(), ReviewPhase::AwaitingHuman);
     assert_eq!(
         ops.wf
             .borrow()
-            .detail
-            .latest_audit
-            .as_ref()
+            .build_summary()
+            .audit_summary
             .unwrap()
-            .findings[0]
-            .human_decision,
-        ReviewFindingHumanDecision::Approved
+            .disputed_count,
+        1
     );
 
-    // Pushing Revision 2 with fixed finding #1 starts a Delta audit with sanitized PRIOR_TRIAGE.md.
-    let rev2 = PushRevisionInput {
-        expected_revision: Some(2),
-        head_sha: "head2".to_string(),
-        snapshot_key: "reviews/rev-test1/rev-2-a2.tar.zst".to_string(),
-        fixed_finding_ids: vec![1],
-        ..Default::default()
-    };
-    assert!(ops.wf.borrow().check_push_revision(&rev2).is_ok());
-    ops.wf.borrow_mut().apply_push_revision(now, rev2);
-
-    let wf = ops.wf.borrow();
-    let pending = wf.pending_audit.as_ref().unwrap();
-    assert_eq!(pending.ctx.mode, ReviewAuditMode::Delta);
-    assert_eq!(pending.ctx.base_revision, 1);
-    assert_eq!(
-        pending.ctx.base_snapshot_key.as_deref(),
-        Some("reviews/rev-test1/rev-1-a1.tar.zst")
-    );
-    assert!(pending.ctx.prior_triage_md.contains("[fixed in rev 2]"));
-    assert!(pending.ctx.prior_triage_md.contains("correctness-security"));
-    assert!(
-        !pending
-            .ctx
-            .prior_triage_md
-            .contains("\n## Injected Heading")
-    );
-
-    let rendered = render_prior_triage_summary(wf.prior_audit.as_ref().unwrap());
-    assert!(rendered.contains("Race ## Injected Heading"));
-}
-
-#[tokio::test]
-async fn planner_terminal_error_propagates_real_message_without_advancing_baseline() {
-    let now = Utc::now();
-    let mut ops = FakeAuditOps::new(base_wf(now, false), now);
-    ops.plan_error = Some(AuditOpError::Failed(
-        "AuthExpired: agy token expired".to_string(),
-    ));
-
-    ops.run_pending().await;
-
-    let wf = ops.wf.borrow();
-    assert_eq!(wf.derive_phase(), ReviewPhase::Failed);
-    let audit = wf.detail.latest_audit.as_ref().unwrap();
-    assert_eq!(audit.audit.status, ReviewAuditStatus::Failed);
-    assert_eq!(audit.audit.error_message, "AuthExpired: agy token expired");
-    assert_eq!(wf.last_audited_baseline, None);
-    assert!(audit.runs.iter().any(|r| {
-        r.node_key == "planner"
-            && r.status == ReviewAuditRunStatus::Failed
-            && r.error_message == "AuthExpired: agy token expired"
-    }));
-}
-
-#[tokio::test]
-async fn partial_specialist_failure_does_not_advance_last_audited_snapshot_key() {
-    let now = Utc::now();
-    let mut ops = FakeAuditOps::new(base_wf(now, false), now);
-    ops.specialist_fail = Some(SpecialistLens::StandardsSimplification);
-
-    ops.run_pending().await;
-
-    {
-        let wf = ops.wf.borrow();
-        assert_eq!(wf.derive_phase(), ReviewPhase::AwaitingHuman);
-        assert_eq!(
-            wf.last_audited_baseline, None,
-            "partial specialist failure must not advance delta baseline"
-        );
-    }
-
-    // Pushing Revision 2 must fall back to Full mode because no complete snapshot baseline exists.
-    ops.wf.borrow_mut().apply_push_revision(
-        now,
-        PushRevisionInput {
-            expected_revision: Some(2),
-            head_sha: "head2".to_string(),
-            snapshot_key: "reviews/rev-test1/rev-2-a2.tar.zst".to_string(),
-            ..Default::default()
-        },
-    );
-    let wf = ops.wf.borrow();
-    let pending = wf.pending_audit.as_ref().unwrap();
-    assert_eq!(pending.ctx.mode, ReviewAuditMode::Full);
-    assert_eq!(pending.ctx.base_snapshot_key, None);
-}
-
-#[tokio::test]
-async fn tiny_diff_and_cancel_and_status_guards_work() {
-    let now = Utc::now();
-    let ops = FakeAuditOps::new(base_wf(now, true), now);
-
-    // Cannot approve while audit is running.
-    assert!(
-        ops.wf
-            .borrow()
-            .check_update_status(&UpdateReviewStatusInput {
-                status: ReviewStatus::Approved,
-                expected_revision: Some(1),
-            })
-            .is_err()
-    );
-
-    ops.run_pending().await;
-    {
-        let wf = ops.wf.borrow();
-        assert_eq!(wf.derive_phase(), ReviewPhase::AwaitingHuman);
-        assert_eq!(
-            wf.last_audited_baseline,
-            Some(AuditedSnapshotBaseline {
-                revision: 1,
-                snapshot_key: "reviews/rev-test1/rev-1-a1.tar.zst".to_string(),
-            })
-        );
-        let audit = wf.detail.latest_audit.as_ref().unwrap();
-        assert!(audit.runs.iter().any(|r| r.node_key == "general"));
-        assert!(!audit.runs.iter().any(|r| r.node_key == "planner"));
-    }
-
-    // Approve closes workflow cleanly.
-    let approve = UpdateReviewStatusInput {
-        status: ReviewStatus::Approved,
-        expected_revision: Some(1),
-    };
-    assert!(ops.wf.borrow().check_update_status(&approve).is_ok());
-    ops.wf.borrow_mut().apply_update_status(now, approve);
-    assert_eq!(ops.wf.borrow().derive_phase(), ReviewPhase::Approved);
-    assert!(ops.wf.borrow().is_closed());
-
-    // Cancel queued audit marks status Cancelled and clears pending_audit.
-    let mut wf2 = base_wf(now, false);
-    let audit_id = wf2.detail.latest_audit.as_ref().unwrap().audit.id.clone();
-    wf2.apply_cancel_audit(
-        now,
-        CancelAuditInput {
-            audit_id,
-            reason: "stop".to_string(),
-        },
-    );
-    assert!(wf2.pending_audit.is_none());
-    assert_eq!(
-        wf2.detail.latest_audit.as_ref().unwrap().audit.status,
-        ReviewAuditStatus::Cancelled
-    );
-}
-
-#[tokio::test]
-async fn triage_allows_dismissing_deduped_canonical_and_all_dismissed_clusters() {
-    let now = Utc::now();
-    let mut ops = FakeAuditOps::new(base_wf(now, false), now);
-    ops.findings_to_emit = vec![
-        sample_finding("Canonical false positive"),
-        sample_finding("Dup of canonical false positive"),
-        sample_finding("All-dismissed canonical"),
-        sample_finding("All-dismissed dup"),
-        sample_finding("Independent real finding"),
-    ];
-    ops.synth_output = Some(SynthesizerOutput {
-        summary_md: "Two clusters".to_string(),
-        clusters: vec![
-            SynthesizerCluster {
-                canonical_finding_id: 1,
-                duplicate_ids: vec![2],
-                found_by_nodes: Vec::new(),
-            },
-            SynthesizerCluster {
-                canonical_finding_id: 3,
-                duplicate_ids: vec![4],
-                found_by_nodes: Vec::new(),
-            },
-        ],
-        dismissals: vec![
-            SynthesizerDismissal {
-                finding_id: 3,
-                reason: "false positive".to_string(),
-            },
-            SynthesizerDismissal {
-                finding_id: 4,
-                reason: "false positive".to_string(),
-            },
-        ],
-    });
-
-    ops.run_pending().await;
-    let audit_id = ops
-        .wf
-        .borrow()
-        .detail
-        .latest_audit
-        .as_ref()
-        .unwrap()
-        .audit
-        .id
-        .clone();
-
-    // Dismissing canonical #1 with untouched duplicate child #2 and confirming #5 succeeds even with all-dismissed cluster 4->3.
-    let triage = SubmitTriageInput {
+    // Human accepts dispute (#1 dismissed) without adding any approved fixes -> stays AwaitingHuman and cascades to #3.
+    let accept_dispute = SubmitFixPlanInput {
         audit_id,
-        summary_md: "Dismissed #1, confirmed #5".to_string(),
-        decisions: vec![
-            TriageDecisionInput {
-                finding_id: 1,
-                triage_status: ReviewFindingTriageStatus::Dismissed,
-                likelihood: None,
-                duplicate_of_id: None,
-                main_agent_note: "not reproducible".to_string(),
-            },
-            TriageDecisionInput {
-                finding_id: 5,
-                triage_status: ReviewFindingTriageStatus::Confirmed,
-                likelihood: Some(ReviewFindingLikelihood::High),
-                duplicate_of_id: None,
-                main_agent_note: "real bug".to_string(),
-            },
-        ],
+        approved_finding_ids: Vec::new(),
+        dismissed_finding_ids: vec![1],
     };
-    assert!(ops.wf.borrow().check_submit_triage(&triage).is_ok());
-    ops.wf.borrow_mut().apply_submit_triage(now, triage);
-
-    let wf = ops.wf.borrow();
-    let findings = &wf.detail.latest_audit.as_ref().unwrap().findings;
-    assert_eq!(
-        findings[1].triage_status,
-        ReviewFindingTriageStatus::Dismissed,
-        "untouched duplicate child must inherit Dismissed from canonical finding"
-    );
-    assert_eq!(
-        findings[4].triage_status,
-        ReviewFindingTriageStatus::Confirmed
-    );
-}
-
-#[tokio::test]
-async fn partial_failure_on_rev2_falls_back_to_full_on_rev3_instead_of_mismatched_delta() {
-    let now = Utc::now();
-    let mut ops = FakeAuditOps::new(base_wf(now, false), now);
-
-    // Revision 1 completes cleanly and sets the baseline to revision 1.
-    ops.run_pending().await;
-    assert_eq!(
+    assert!(
         ops.wf
             .borrow()
-            .last_audited_baseline
-            .as_ref()
-            .map(|b| b.revision),
-        Some(1)
+            .check_submit_fix_plan(&accept_dispute)
+            .is_ok()
     );
+    ops.wf
+        .borrow_mut()
+        .apply_submit_fix_plan(now + Duration::seconds(10), accept_dispute);
+    {
+        let wf = ops.wf.borrow();
+        assert_eq!(wf.derive_phase(), ReviewPhase::AwaitingHuman);
+        let latest = wf.detail.latest_audit.as_ref().unwrap();
+        assert_eq!(
+            latest.findings[0].verification_status,
+            FindingVerificationStatus::HumanDismissed
+        );
+        assert_eq!(
+            latest.findings[2].verification_status,
+            FindingVerificationStatus::HumanDismissed
+        );
+    }
 
-    // Revision 2 fails one specialist, so prior_audit becomes revision 2 while the baseline stays at revision 1.
+    // Push Revision 2 (Delta with has_delta=true) -> carries Rev 1 cumulative decisions.
+    let t2 = now + Duration::minutes(1);
+    ops.now.set(t2);
     ops.wf.borrow_mut().apply_push_revision(
-        now,
+        t2,
         PushRevisionInput {
             expected_revision: Some(2),
+            base_sha: "base1".to_string(),
             head_sha: "head2".to_string(),
+            step_summary_md: "Applied cleanup".to_string(),
             snapshot_key: "reviews/rev-test1/rev-2-a2.tar.zst".to_string(),
+            gate: AuditManifestGate {
+                has_delta: true,
+                delta_touched_paths: vec!["src/c.rs".to_string()],
+                delta_changed_lines: 5,
+                ..Default::default()
+            },
             ..Default::default()
         },
     );
-    ops.specialist_fail = Some(SpecialistLens::StandardsSimplification);
-    ops.run_pending().await;
-    assert_eq!(
-        ops.wf
-            .borrow()
-            .last_audited_baseline
-            .as_ref()
-            .map(|b| b.revision),
-        Some(1)
-    );
+    {
+        let wf = ops.wf.borrow();
+        let pending = wf.pending_audit.as_ref().unwrap();
+        assert_eq!(pending.ctx.mode, ReviewAuditMode::Delta);
+        assert_eq!(pending.ctx.base_revision, 1);
+        assert!(pending.ctx.prior_triage_md.contains("human_dismissed"));
+        assert!(pending.ctx.prior_triage_md.contains("verifier_dismissed"));
+        assert!(
+            pending
+                .ctx
+                .prior_triage_md
+                .contains("mutex is not held across await")
+        );
+        assert!(!pending.ctx.prior_triage_md.contains("\n## Injected"));
+    }
 
-    // Revision 3 falls back to Full mode because base_revision (2) does not match baseline.revision (1).
+    // Rev 2 emits only 1 finding -> Deduplicator must be skipped (< 2 findings), Verifier runs once.
+    ops.specialists.borrow_mut().clear();
+    ops.verifiers.borrow_mut().clear();
+    ops.specialists.borrow_mut().insert(
+        SpecialistLens::CorrectnessSecurity,
+        Ok(StepOutcome::Succeeded {
+            step: ReviewStep::CorrectnessSecurity,
+            findings: vec![sample_finding(
+                "Minor leak",
+                "src/c.rs",
+                ReviewFindingSeverity::Low,
+            )],
+            started_at: Some(t2),
+            finished_at: Some(t2),
+        }),
+    );
+    ops.run_pending_audit().await;
+    assert_eq!(ops.dedup_calls.get(), 1);
+    assert_eq!(ops.verify_calls.get(), 2);
+
+    // Push Revision 3 with force_full=true -> runs in Full mode but STILL carries Rev 1 AND Rev 2 decisions.
+    let t3 = now + Duration::minutes(2);
+    ops.now.set(t3);
     ops.wf.borrow_mut().apply_push_revision(
-        now,
+        t3,
         PushRevisionInput {
             expected_revision: Some(3),
+            base_sha: "base1".to_string(),
             head_sha: "head3".to_string(),
             snapshot_key: "reviews/rev-test1/rev-3-a3.tar.zst".to_string(),
+            force_full: true,
+            gate: AuditManifestGate {
+                has_delta: true,
+                ..Default::default()
+            },
+            fixed_finding_ids: vec![4],
             ..Default::default()
         },
     );
-    let wf = ops.wf.borrow();
-    let pending = wf.pending_audit.as_ref().unwrap();
-    assert_eq!(pending.ctx.mode, ReviewAuditMode::Full);
-    assert_eq!(pending.ctx.base_revision, 0);
-    assert_eq!(pending.ctx.base_snapshot_key, None);
-    assert!(pending.ctx.prior_triage_md.contains("Prior Revision 2"));
+    {
+        let wf = ops.wf.borrow();
+        let pending = wf.pending_audit.as_ref().unwrap();
+        assert_eq!(pending.ctx.mode, ReviewAuditMode::Full);
+        assert!(pending.ctx.prior_triage_md.contains("## Revision 2"));
+        assert!(pending.ctx.prior_triage_md.contains("## Revision 1"));
+        assert!(pending.ctx.prior_triage_md.contains("[fixed in rev 3]"));
+    }
+
+    // Verify KB sync payload carries complete multi-revision history.
+    ops.specialists.borrow_mut().clear();
+    ops.run_pending_audit().await;
+    ops.wf.borrow_mut().apply_update_status(
+        t3,
+        UpdateReviewStatusInput {
+            status: ReviewStatus::Approved,
+            expected_revision: Some(3),
+        },
+    );
+    let sync = ops.wf.borrow().build_kb_sync_payload();
+    assert_eq!(sync.review.status, ReviewStatus::Approved);
+    assert_eq!(sync.revisions.len(), 3);
+    assert_eq!(sync.audits.len(), 3);
+    assert_eq!(sync.audits[1].findings[0].fixed_in_revision, 3);
 }
 
 #[tokio::test]
-async fn audit_pass_handles_empty_plan_cancellation_and_synth_failure() {
+async fn dedup_failure_falls_back_and_partial_vs_total_verifier_failure_handled() {
     let now = Utc::now();
+    let ops = FakeAuditOps::new(base_wf(now, false, ReviewDepth::Standard), now);
 
-    // 1. Empty plan falls back to general reviewer and advances baseline.
-    let mut empty_ops = FakeAuditOps::new(base_wf(now, false), now);
-    empty_ops.empty_plan = true;
-    empty_ops.run_pending().await;
+    // 4 findings in 2 files produce 2 verifier batches (batch 1: 3 findings in src/a.rs, batch 2: 1 in src/b.rs).
+    ops.specialists.borrow_mut().insert(
+        SpecialistLens::CorrectnessSecurity,
+        Ok(StepOutcome::Succeeded {
+            step: ReviewStep::CorrectnessSecurity,
+            findings: vec![
+                sample_finding("A1", "src/a.rs", ReviewFindingSeverity::High),
+                sample_finding("A2", "src/a.rs", ReviewFindingSeverity::Medium),
+                sample_finding("A3", "src/a.rs", ReviewFindingSeverity::Low),
+                sample_finding("B1", "src/b.rs", ReviewFindingSeverity::High),
+            ],
+            started_at: Some(now),
+            finished_at: Some(now),
+        }),
+    );
+    // Deduplicator fails -> must NOT abort verification.
+    *ops.dedup.borrow_mut() = Err(AuditOpError::Failed("dedup timeout".to_string()));
+    // Batch 2 fails while Batch 1 succeeds -> Batch 2 finding marked Unverified, audit still succeeds.
+    ops.verifiers.borrow_mut().insert(
+        2,
+        Ok(VerifyBatchOutcome::Failed {
+            batch_index: 2,
+            error: "rate limited".to_string(),
+            started_at: Some(now),
+            finished_at: Some(now),
+        }),
+    );
+
+    ops.run_pending_audit().await;
     {
-        let wf = empty_ops.wf.borrow();
-        let audit = wf.detail.latest_audit.as_ref().unwrap();
-        assert_eq!(audit.audit.status, ReviewAuditStatus::AwaitingHuman);
-        assert!(audit.runs.iter().any(|r| r.node_key == "general"));
+        let wf = ops.wf.borrow();
+        assert_eq!(wf.derive_phase(), ReviewPhase::AwaitingHuman);
+        let latest = wf.detail.latest_audit.as_ref().unwrap();
+        let b1 = latest.findings.iter().find(|f| f.title == "B1").unwrap();
         assert_eq!(
-            wf.last_audited_baseline.as_ref().map(|b| b.revision),
-            Some(1)
+            b1.verification_status,
+            FindingVerificationStatus::Unverified
+        );
+        let a1 = latest.findings.iter().find(|f| f.title == "A1").unwrap();
+        assert_eq!(a1.verification_status, FindingVerificationStatus::Verified);
+        assert_eq!(
+            wf.build_summary().audit_summary.unwrap().unverified_count,
+            1
         );
     }
 
-    // 2a. Specialist cancellation alone marks audit Cancelled, skips synthesis, and leaves baseline unset.
-    let mut spec_cancel_ops = FakeAuditOps::new(base_wf(now, false), now);
-    spec_cancel_ops.specialist_cancel = Some(SpecialistLens::StandardsSimplification);
-    spec_cancel_ops.findings_to_emit = vec![sample_finding("Unsynthesized on specialist cancel")];
-    let spec_cancel_out = spec_cancel_ops.run_pending().await;
-    assert!(spec_cancel_out.cancelled);
-    assert_eq!(*spec_cancel_ops.synth_calls.borrow(), 0);
-    {
-        let wf = spec_cancel_ops.wf.borrow();
-        let audit = wf.detail.latest_audit.as_ref().unwrap();
-        assert_eq!(audit.audit.status, ReviewAuditStatus::Cancelled);
-        assert_eq!(wf.last_audited_baseline, None);
-        assert!(audit.runs.iter().any(|r| {
-            r.node_key == "standards-simplification" && r.status == ReviewAuditRunStatus::Cancelled
-        }));
-        assert!(!audit.runs.iter().any(|r| r.node_key == "synthesizer"));
-    }
+    // If ALL verifier batches fail, the audit must fail terminally.
+    let ops_all_fail = FakeAuditOps::new(base_wf(now, false, ReviewDepth::Standard), now);
+    ops_all_fail.specialists.borrow_mut().insert(
+        SpecialistLens::CorrectnessSecurity,
+        Ok(StepOutcome::Succeeded {
+            step: ReviewStep::CorrectnessSecurity,
+            findings: vec![sample_finding(
+                "Only",
+                "src/a.rs",
+                ReviewFindingSeverity::High,
+            )],
+            started_at: Some(now),
+            finished_at: Some(now),
+        }),
+    );
+    ops_all_fail.verifiers.borrow_mut().insert(
+        1,
+        Ok(VerifyBatchOutcome::Failed {
+            batch_index: 1,
+            error: "verifier crash".to_string(),
+            started_at: Some(now),
+            finished_at: Some(now),
+        }),
+    );
+    ops_all_fail.run_pending_audit().await;
+    assert_eq!(ops_all_fail.wf.borrow().derive_phase(), ReviewPhase::Failed);
+}
 
-    // 2b. Workflow cancellation flag alone marks audit Cancelled with cancel_reason, skips synthesis, and leaves baseline unset.
-    let mut wf_cancel_ops = FakeAuditOps::new(base_wf(now, false), now);
-    wf_cancel_ops.wf.borrow_mut().cancel_reason = "operator stop".to_string();
-    wf_cancel_ops.cancelled = true;
-    wf_cancel_ops.findings_to_emit = vec![sample_finding("Unsynthesized on workflow cancel")];
-    let wf_cancel_out = wf_cancel_ops.run_pending().await;
-    assert!(wf_cancel_out.cancelled);
-    assert_eq!(*wf_cancel_ops.synth_calls.borrow(), 0);
-    {
-        let wf = wf_cancel_ops.wf.borrow();
-        let audit = wf.detail.latest_audit.as_ref().unwrap();
-        assert_eq!(audit.audit.status, ReviewAuditStatus::Cancelled);
-        assert_eq!(audit.audit.error_message, "operator stop");
-        assert_eq!(wf.last_audited_baseline, None);
-        assert!(!audit.runs.iter().any(|r| r.node_key == "synthesizer"));
-    }
+#[tokio::test]
+async fn depth_fast_paths_and_cancellation_behave_deterministically() {
+    let now = Utc::now();
 
-    // 3. Synthesizer failure preserves specialist findings and marks synthesizer run Failed.
-    let mut synth_ops = FakeAuditOps::new(base_wf(now, false), now);
-    synth_ops.findings_to_emit = vec![sample_finding("Survives synth crash")];
-    synth_ops.synth_error = Some(AuditOpError::Failed("synth timeout".to_string()));
-    synth_ops.run_pending().await;
-    {
-        let wf = synth_ops.wf.borrow();
-        let audit = wf.detail.latest_audit.as_ref().unwrap();
-        assert_eq!(audit.audit.status, ReviewAuditStatus::AwaitingTriage);
-        assert_eq!(audit.findings.len(), 1);
-        assert!(audit.runs.iter().any(|r| {
-            r.node_key == "synthesizer"
-                && r.status == ReviewAuditRunStatus::Failed
-                && r.error_message == "synth timeout"
-        }));
+    // Quick depth skips Planner even on non-tiny diff.
+    let quick_ops = FakeAuditOps::new(base_wf(now, false, ReviewDepth::Quick), now);
+    quick_ops.run_pending_audit().await;
+    assert_eq!(quick_ops.plan_calls.get(), 0);
+    assert_eq!(quick_ops.general_calls.get(), 1);
+
+    // Deep depth runs Planner even on tiny diff.
+    let deep_ops = FakeAuditOps::new(base_wf(now, true, ReviewDepth::Deep), now);
+    deep_ops.run_pending_audit().await;
+    assert_eq!(deep_ops.plan_calls.get(), 1);
+    assert_eq!(deep_ops.general_calls.get(), 0);
+
+    // Cancellation during specialist skips Deduplicator and Verifiers and marks audit Cancelled.
+    let cancel_ops = FakeAuditOps::new(base_wf(now, false, ReviewDepth::Standard), now);
+    cancel_ops.cancel_after_specialist.set(true);
+    cancel_ops.wf.borrow_mut().apply_cancel_audit(
+        now,
+        CancelAuditInput {
+            audit_id: "rev-test1-a1".to_string(),
+            reason: "operator cancel".to_string(),
+        },
+    );
+    // Re-enqueue and simulate mid-specialist cancellation.
+    let cancel_mid = FakeAuditOps::new(base_wf(now, false, ReviewDepth::Standard), now);
+    cancel_mid.cancel_after_specialist.set(true);
+    cancel_mid.wf.borrow_mut().cancel_reason = "operator stop".to_string();
+    cancel_mid.run_pending_audit().await;
+    assert_eq!(cancel_mid.dedup_calls.get(), 0);
+    assert_eq!(cancel_mid.verify_calls.get(), 0);
+    let latest = cancel_mid.wf.borrow().detail.latest_audit.clone().unwrap();
+    assert_eq!(latest.audit.status, ReviewAuditStatus::Cancelled);
+    assert_eq!(latest.audit.error_message, "operator stop");
+    assert!(
+        latest
+            .runs
+            .iter()
+            .all(|r| r.status != ReviewAuditRunStatus::Running)
+    );
+}
+
+#[test]
+fn kb_sync_payload_trims_oversized_snippets_safely() {
+    let now = Utc::now();
+    let mut wf = base_wf(now, true, ReviewDepth::Standard);
+    let huge_snippet = "x".repeat(400_000);
+    let latest = wf.detail.latest_audit.as_mut().unwrap();
+    for id in 1..=5 {
+        latest.findings.push(ReviewFinding {
+            id,
+            audit_id: latest.audit.id.clone(),
+            review_id: wf.detail.review.id.clone(),
+            revision: 1,
+            code_snippet: huge_snippet.clone(),
+            title: format!("Finding {id}"),
+            ..Default::default()
+        });
     }
+    let payload = wf.build_kb_sync_payload();
+    let encoded = serde_json::to_vec(&payload).unwrap();
+    assert!(
+        encoded.len() < 100_000,
+        "oversized payload must be trimmed safely, got {} bytes",
+        encoded.len()
+    );
+
+    // Huge prose across multiple audits triggers prose trimming and latest-audit fallback under 1.5 MiB.
+    let huge_body = "p".repeat(300_000);
+    let mut multi = base_wf(now, true, ReviewDepth::Standard);
+    for rev in 1..=2 {
+        let audit = multi.detail.latest_audit.as_mut().unwrap();
+        for id in 1..=10 {
+            audit.findings.push(ReviewFinding {
+                id: rev * 100 + id,
+                audit_id: audit.audit.id.clone(),
+                review_id: multi.detail.review.id.clone(),
+                revision: rev as i32,
+                body_md: huge_body.clone(),
+                verifier_note: huge_body.clone(),
+                title: format!("Large {rev}-{id}"),
+                ..Default::default()
+            });
+        }
+        if rev == 1 {
+            let prior = multi.detail.latest_audit.clone().unwrap();
+            multi.audit_history.push(prior);
+        }
+    }
+    let multi_payload = multi.build_kb_sync_payload();
+    let multi_encoded = serde_json::to_vec(&multi_payload).unwrap();
+    assert!(
+        multi_encoded.len() < 1_500_000,
+        "multi-audit prose payload must stay under 1.5 MiB, got {} bytes",
+        multi_encoded.len()
+    );
 }

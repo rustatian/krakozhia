@@ -1913,6 +1913,8 @@ dependencies = [
  "chrono",
  "futures",
  "krakozhia-protocol",
+ "reqwest",
+ "serde_json",
  "temporalio-common",
  "temporalio-macros",
  "temporalio-sdk",
