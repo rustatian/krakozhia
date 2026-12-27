@@ -13,22 +13,24 @@ Self-hosted Temporal code review system and hybrid knowledge base written in Rus
 | :--- | :--- |
 | `crates/protocol` | Shared DTOs and Temporal workflow contracts |
 | `crates/artifacts` | RustFS S3 client and `tar.zst` archive codecs |
-| `crates/kb` (`krakozhia-kb`) | Knowledge base HTTP and MCP server (PostgreSQL) |
-| `crates/workflow` (`krakozhia-workflow`) | Temporal host for `ReviewWorkflow` and `AuditPassWorkflow` |
-| `crates/worker` (`krakozhia-worker`) | Isolated Temporal worker that runs review activities |
-| `crates/cli` (`krakozhia`) | CLI for code reviews and review skills uploads |
+| `crates/kb` (`krakozhia-kb`) | Knowledge base HTTP and MCP server (PostgreSQL, 11 tools) |
+| `crates/workflow` (`krakozhia-workflow`) | Temporal host for `ReviewWorkflow` and trusted KB review sync |
+| `crates/worker` (`krakozhia-worker`) | Isolated Temporal worker that runs find, deduplicate, and verify activities |
+| `crates/cli` (`krakozhia`) | CLI for code reviews, disputes, and review skills uploads |
 | `crates/ktui` (`ktui`) | Terminal UI that connects directly to Temporal gRPC |
 
 ## Code Reviews
 
-1. Push a repository snapshot from a feature branch with `krakozhia review push`.
-2. `ReviewWorkflow` runs `AuditPassWorkflow` on `krakozhia-worker` pods against the full snapshot stored in RustFS.
-3. Verify each finding against the source code. Submit triage verdicts with `krakozhia review triage <id> --file triage.json`.
-4. Confirm fixes or approve the review in `ktui`. Apply the approved fixes. Push the next revision with `krakozhia review push --review <id> --fixed <ids>`.
+1. Push a repository snapshot from a feature branch with `krakozhia review push [--depth quick|standard|deep]`.
+2. `ReviewWorkflow` executes an in-process 4-stage audit pass across isolated `krakozhia-worker` pods: Find (general or up to 5 specialist lenses), Deduplicate, fan-out Adversarial Verify (batches of at most 3 findings in parallel waves of at most 6 pods), and deterministic Rank.
+3. Verified findings transition straight to `awaiting_human` in `ktui` with verifier proof notes and calibrated severities. Dismiss false positives or low-priority items with `d`, send approved findings to the Fix Queue with `S`, or approve with `a`.
+4. If an approved finding is a false positive, submit source or test proof with `krakozhia review dispute <id> --finding <fid> --note "<proof>"` to return the review to `awaiting_human`.
+5. Apply approved fixes and push Revision N+1 with `krakozhia review push --review <id> --fixed <ids>`. Revision 2+ packs `delta.patch` automatically (use `--full` to force a full-branch re-audit) and carries cumulative prior decisions across revisions.
+6. `krakozhia-workflow` syncs complete structured review history to `krakozhia-kb` over internal HTTP (`POST /internal/reviews/sync`) while keeping reviewer worker pods isolated from the database.
 
 ## Knowledge Base and Skills
 
-`krakozhia-kb` serves 8 stateless MCP tools at `/mcp` for projects, documents, hybrid search, and benchmarks, plus `/healthz` and `/metrics`. Hybrid search combines `pgvector` embeddings (`gemini-embedding-2`), PostgreSQL full-text search, and `pg_trgm`. When `GEMINI_API_KEY` is unset, search uses lexical matching only.
+`krakozhia-kb` serves 11 stateless MCP tools at `/mcp` for projects, documents, hybrid search, benchmarks, and review history (`kb_get_review`, `kb_search_reviews`, `kb_review_stats`), plus `/internal/reviews/sync`, `/healthz`, and `/metrics`. Hybrid search combines `pgvector` embeddings (`gemini-embedding-2`), PostgreSQL full-text search, and `pg_trgm`. When `GEMINI_API_KEY` is unset, search uses lexical matching only.
 
 The `kb/` directory stores Git-tracked rules (`kb/AGENTS.md`, `kb/rules/`), hooks (`kb/hooks/`), and domain skills (`kb/skills/`). Run `make sync-skills` to upload the packaged review skills bundle (`kb/review-skills.json`) to RustFS.
 
@@ -42,9 +44,9 @@ make install
 
 Run `krakozhia help` or `ktui --help` for all options:
 
-- `krakozhia review push`: upload a snapshot to RustFS, start or update a review, and wait for audit results.
-- `krakozhia review triage <id> --file triage.json`: submit triage verdicts and wait for the review decision.
-- `krakozhia review watch <id>`: wait for the next phase or status change.
+- `krakozhia review push`: upload a snapshot (with `delta.patch` on revision 2+) to RustFS, start or update a review, and wait for verified results.
+- `krakozhia review dispute <id> --finding <fid> --note "<proof>"`: dispute one or more approved findings with proof and wait for the human decision.
+- `krakozhia review watch <id>`: wait for the next actionable phase or status change.
 - `krakozhia review list`: list reviews from Temporal.
 - `krakozhia skills upload`: validate and upload `skills/bundle.tar.zst` to RustFS.
 - `ktui [review_id]`: open the terminal UI.
