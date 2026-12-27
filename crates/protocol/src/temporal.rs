@@ -4,9 +4,8 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::audit::{
-    DeduplicatorOutput, DisputeDecisionInput, PlannedSpecialist, ReviewAuditMode, ReviewAuditRun,
-    ReviewDepth, ReviewModelConfig, ReviewStep, SkippedSpecialist, SynthesizerOutput,
-    TriageDecisionInput, VerifierBatchOutput,
+    DeduplicatorOutput, DisputeDecisionInput, PlannedSpecialist, ReviewAuditMode, ReviewDepth,
+    ReviewModelConfig, ReviewStep, SkippedSpecialist, VerifierBatchOutput,
 };
 use crate::finding::{
     ReviewFinding, ReviewFindingCategory, ReviewFindingLikelihood, ReviewFindingReference,
@@ -17,19 +16,13 @@ use crate::review::{ReviewDetail, ReviewStatus, SnapshotOrigin};
 
 /// Temporal entity workflow type name registered by `krakozhia-workflow`.
 pub const WORKFLOW_REVIEW: &str = "ReviewWorkflow";
-/// Temporal child workflow type name executing one deterministic audit pass.
-pub const WORKFLOW_AUDIT_PASS: &str = "AuditPassWorkflow";
 /// Memo key holding the compact `ReviewSummary` used by `ktui` and CLI list calls.
 pub const REVIEW_MEMO_KEY: &str = "summary";
 
 /// Temporal query returning the complete `ReviewWorkflowState`.
 pub const QUERY_GET_STATE: &str = "get_state";
-/// Temporal signal delivered by `AuditPassWorkflow` to report live step progress.
-pub const SIGNAL_AUDIT_PROGRESS: &str = "audit_progress";
 /// Temporal update appending a new revision and starting a delta audit.
 pub const UPDATE_PUSH_REVISION: &str = "push_revision";
-/// Temporal update recording main-agent triage verdicts.
-pub const UPDATE_SUBMIT_TRIAGE: &str = "submit_triage";
 /// Temporal update recording coding-agent disputes with runtime or test proof.
 pub const UPDATE_SUBMIT_DISPUTE: &str = "submit_dispute";
 /// Temporal update recording human fix-queue decisions.
@@ -39,10 +32,8 @@ pub const UPDATE_STATUS: &str = "update_status";
 /// Temporal update cancelling the active audit execution.
 pub const UPDATE_CANCEL_AUDIT: &str = "cancel_audit";
 
-/// Temporal workflow task queue watched by the always-on workflow pod.
+/// Temporal workflow task queue watched by the always-on workflow pod (also hosts KB sync).
 pub const WORKFLOW_QUEUE: &str = "krakozhia-review-workflow";
-/// Trusted activity task queue hosted by `krakozhia-workflow` for KB history sync.
-pub const WORKFLOW_KB_SYNC_QUEUE: &str = "krakozhia-kb-sync";
 /// Temporal activity task queue watched by reviewer worker pods and KEDA.
 pub const REVIEW_WORKER_QUEUE: &str = "krakozhia-review-worker";
 
@@ -64,8 +55,6 @@ pub const ACTIVITY_REVIEW_INFRA_OPS: &str = "review_infra_ops";
 pub const ACTIVITY_DEDUPLICATE_FINDINGS: &str = "deduplicate_findings";
 /// Activity name for Stage 3 adversarial verification batches.
 pub const ACTIVITY_VERIFY_FINDINGS: &str = "verify_findings";
-/// Activity name for Stage 2 finding synthesis.
-pub const ACTIVITY_SYNTHESIZE_FINDINGS: &str = "synthesize_findings";
 /// Trusted activity name for syncing structured review history to `krakozhia-kb`.
 pub const ACTIVITY_SYNC_REVIEW_TO_KB: &str = "sync_review_to_kb";
 
@@ -84,20 +73,13 @@ pub const DEFAULT_TEMPORAL_ADDRESS: &str = "https://temporal-grpc.lab.rustatian.
 /// Default Temporal namespace.
 pub const DEFAULT_TEMPORAL_NAMESPACE: &str = "default";
 
-/// Returns the deterministic Temporal child workflow ID for one revision audit pass.
-pub fn audit_pass_workflow_id(review_id: &str, audit_id: &str) -> String {
-    format!("audit-{}-{}", review_id.trim(), audit_id.trim())
-}
-
 /// High-level actionable phase exposed by `ReviewWorkflowState`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReviewPhase {
-    /// An audit pass child workflow is running across reviewer workers.
+    /// An in-process audit pass is running across reviewer workers.
     Reviewing,
-    /// Audit finished with findings waiting for main-agent verification.
-    AwaitingTriage,
-    /// Findings are triaged (or empty) and waiting for human action in `ktui`.
+    /// Verified findings (or disputes) await human action in `ktui`.
     #[default]
     AwaitingHuman,
     /// Human approved a fix plan waiting for the next revision push.
@@ -110,7 +92,6 @@ pub enum ReviewPhase {
 
 impl_str_enum!(ReviewPhase, "review phase", {
     Reviewing => "reviewing",
-    AwaitingTriage => "awaiting_triage",
     AwaitingHuman => "awaiting_human",
     FixesApproved => "fixes_approved",
     Approved => "approved",
@@ -221,9 +202,9 @@ pub struct ReviewActivityContext {
     pub summary_md: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub step_summary_md: String,
-    /// Bounded `PRIOR_TRIAGE.md` content for delta audits.
+    /// Bounded cumulative `PRIOR_DECISIONS.md` content for follow-up revisions.
     #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub prior_triage_md: String,
+    pub prior_decisions_md: String,
     #[serde(default)]
     pub gate: AuditManifestGate,
     #[serde(default)]
@@ -295,16 +276,8 @@ pub struct DeduplicateInput {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VerifyBatchInput {
     pub ctx: ReviewActivityContext,
-    /// Stable batch index (`1..=6`) used for worker logging and node keys.
+    /// Stable 1-based batch index used for worker logging and node keys.
     pub batch_index: u32,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub findings: Vec<ReviewFinding>,
-}
-
-/// Input payload for `synthesize_findings`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SynthesizeInput {
-    pub ctx: ReviewActivityContext,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub findings: Vec<ReviewFinding>,
 }
@@ -396,67 +369,6 @@ pub enum VerifyBatchOutcome {
     },
 }
 
-/// Outcome returned inline by `synthesize_findings`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "outcome", rename_all = "snake_case")]
-pub enum SynthesisOutcome {
-    Succeeded {
-        output: SynthesizerOutput,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        started_at: Option<DateTime<Utc>>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        finished_at: Option<DateTime<Utc>>,
-    },
-    Failed {
-        error: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        started_at: Option<DateTime<Utc>>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        finished_at: Option<DateTime<Utc>>,
-    },
-    Skipped {
-        reason: String,
-    },
-}
-
-/// Start input for child workflow `AuditPassWorkflow`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AuditPassWorkflowInput {
-    pub ctx: ReviewActivityContext,
-    /// First finding ID to assign when assembling raw findings for synthesis.
-    pub next_finding_id: i64,
-}
-
-/// Final output returned by child workflow `AuditPassWorkflow` to `ReviewWorkflow`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AuditPassWorkflowOutput {
-    #[serde(default)]
-    pub runs: Vec<ReviewAuditRun>,
-    #[serde(default)]
-    pub findings: Vec<ReviewFinding>,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub summary_md: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub error_message: String,
-    #[serde(default)]
-    pub any_succeeded: bool,
-    #[serde(default)]
-    pub any_failed: bool,
-    pub next_finding_id: i64,
-    #[serde(default)]
-    pub cancelled: bool,
-}
-
-/// Live step progress signal sent from `AuditPassWorkflow` to parent `ReviewWorkflow`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AuditProgress {
-    pub audit_id: String,
-    pub runs: Vec<ReviewAuditRun>,
-    /// True when `ReviewWorkflow` should refresh the Visibility summary memo.
-    #[serde(default)]
-    pub update_memo: bool,
-}
-
 /// Start input for `ReviewWorkflow` (Revision 1).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewWorkflowInput {
@@ -528,15 +440,6 @@ pub struct PushRevisionInput {
     pub models: Option<ReviewModelConfig>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fixed_finding_ids: Vec<i64>,
-}
-
-/// Update input for `submit_triage`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SubmitTriageInput {
-    pub audit_id: String,
-    pub summary_md: String,
-    #[serde(default)]
-    pub decisions: Vec<TriageDecisionInput>,
 }
 
 /// Update input for `submit_dispute`.

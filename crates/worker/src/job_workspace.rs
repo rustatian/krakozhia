@@ -266,7 +266,7 @@ pub async fn materialize_repo_job(
         }))
         .map_err(|err| WorkspaceError::Artifact(ArtifactError::Json(err)))?;
 
-        let prior_triage_md = req.ctx.prior_triage_md.clone();
+        let prior_decisions_md = req.ctx.prior_decisions_md.clone();
         let setup_job_dir = job_dir.clone();
         let setup_bundle_root = req.bundle_root.to_path_buf();
         let setup_skills = staged_skills.clone();
@@ -285,7 +285,7 @@ pub async fn materialize_repo_job(
                 let delta_candidate = setup_job_dir.join("delta.patch");
                 let delta_patch_path = delta_candidate.is_file().then_some(delta_candidate);
 
-                let prior_trimmed = prior_triage_md.trim();
+                let prior_trimmed = prior_decisions_md.trim();
                 let prior_decisions_path = if prior_trimmed.is_empty() {
                     None
                 } else {

@@ -15,13 +15,12 @@ use krakozhia_protocol::skill::{ReviewSkillFilePayload, SkillsBundleEntry};
 use krakozhia_protocol::temporal::{
     AuditManifestGate, DeduplicateInput, DeduplicateOutcome, GeneralReviewInput, PlanReviewInput,
     REVIEW_WORKER_QUEUE, ReviewActivityContext, SpecialistReviewInput, StepOutcome,
-    SynthesisOutcome, SynthesizeInput, VerifyBatchInput, VerifyBatchOutcome,
+    VerifyBatchInput, VerifyBatchOutcome,
 };
 use krakozhia_worker::activities::WorkerState;
 use krakozhia_worker::activities::deduplicator::run_deduplicate_findings;
 use krakozhia_worker::activities::planner::run_plan_review;
 use krakozhia_worker::activities::specialist::{run_general_review, run_specialist_review};
-use krakozhia_worker::activities::synthesizer::run_synthesize_findings;
 use krakozhia_worker::activities::verifier::run_verify_findings;
 use krakozhia_worker::cli::{MAX_REVIEWER_JSONL_LINE_BYTES, ReviewerRunOptions, run_reviewer_cli};
 use krakozhia_worker::config::WorkerConfig;
@@ -274,7 +273,7 @@ async fn oversized_stdout_line_terminates_child_without_hanging() {
 }
 
 #[tokio::test]
-async fn typed_worker_activities_cover_planner_fast_fail_retry_fallback_review_and_synthesis() {
+async fn typed_worker_activities_cover_planner_review_dedup_and_verify() {
     let tmp = TempDir::new().unwrap();
     let artifacts = ArtifactStore::in_memory();
     let ctx = seed_context_and_bundle(&artifacts).await;
@@ -293,16 +292,6 @@ async fn typed_worker_activities_cover_planner_fast_fail_retry_fallback_review_a
         tmp.path(),
         "review-ok",
         "#!/bin/sh\nprintf '%s\\n' '{\"type\":\"init\"}'\nprintf '%s\\n' '{\"type\":\"result\",\"result\":{\"structured_output\":{\"summary_md\":\"clean\",\"findings\":[{\"title\":\"Check\",\"severity\":\"medium\",\"file_path\":\"src/lib.rs\",\"side\":\"after\",\"start_line\":1,\"end_line\":1,\"body_md\":\"note\"}]}}}'\n",
-    );
-    let synth_ok_bin = write_exec_script(
-        tmp.path(),
-        "synth-ok",
-        "#!/bin/sh\nprintf '%s\\n' '{\"type\":\"init\"}'\nprintf '%s\\n' '{\"type\":\"result\",\"result\":{\"structured_output\":{\"summary_md\":\"merged\",\"clusters\":[{\"canonical_finding_id\":10,\"duplicate_ids\":[11],\"found_by_nodes\":[\"correctness-security\",\"general\"]}],\"dismissals\":[]}}}'\n",
-    );
-    let synth_bad_id_bin = write_exec_script(
-        tmp.path(),
-        "synth-bad-id",
-        "#!/bin/sh\nprintf '%s\\n' '{\"type\":\"init\"}'\nprintf '%s\\n' '{\"type\":\"result\",\"result\":{\"structured_output\":{\"summary_md\":\"bad\",\"clusters\":[{\"canonical_finding_id\":999,\"duplicate_ids\":[],\"found_by_nodes\":[]}],\"dismissals\":[]}}}'\n",
     );
 
     let make_state = |bin: std::path::PathBuf| WorkerState {
@@ -406,20 +395,6 @@ async fn typed_worker_activities_cover_planner_fast_fail_retry_fallback_review_a
         }
     ));
 
-    // Zero findings skips synthesizer without running CLI.
-    let skipped = run_synthesize_findings(
-        &review_state,
-        rt_attempt_1.clone(),
-        SynthesizeInput {
-            ctx: ctx.clone(),
-            findings: Vec::<ReviewFinding>::new(),
-        },
-    )
-    .await
-    .unwrap();
-    assert!(matches!(skipped, SynthesisOutcome::Skipped { .. }));
-
-    // Non-empty synthesis merges valid IDs.
     let make_finding = |id: i64, title: &str| ReviewFinding {
         id,
         audit_id: "aud_1".to_string(),
@@ -434,37 +409,6 @@ async fn typed_worker_activities_cover_planner_fast_fail_retry_fallback_review_a
         ..Default::default()
     };
     let input_findings = vec![make_finding(10, "A"), make_finding(11, "B")];
-    let synth_out = run_synthesize_findings(
-        &make_state(synth_ok_bin),
-        rt_attempt_1.clone(),
-        SynthesizeInput {
-            ctx: ctx.clone(),
-            findings: input_findings.clone(),
-        },
-    )
-    .await
-    .unwrap();
-    let SynthesisOutcome::Succeeded { output, .. } = synth_out else {
-        panic!("expected synthesis Succeeded");
-    };
-    assert_eq!(output.clusters.len(), 1);
-    assert_eq!(output.clusters[0].duplicate_ids, vec![11]);
-
-    // Unknown finding ID in synthesizer output fails cleanly on final attempt.
-    let bad_out = run_synthesize_findings(
-        &make_state(synth_bad_id_bin),
-        rt_final.clone(),
-        SynthesizeInput {
-            ctx: ctx.clone(),
-            findings: input_findings.clone(),
-        },
-    )
-    .await
-    .unwrap();
-    assert!(matches!(
-        bad_out,
-        SynthesisOutcome::Failed { error, .. } if error.contains("unknown canonical_finding_id 999")
-    ));
 
     // Stage 2 Deduplicator: < 2 findings skips without invoking CLI; 2+ findings flattens clusters.
     let dedup_skip = run_deduplicate_findings(

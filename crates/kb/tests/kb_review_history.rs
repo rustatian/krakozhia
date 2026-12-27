@@ -144,7 +144,7 @@ fn sample_payload(now: chrono::DateTime<Utc>) -> KbReviewSyncPayload {
                 depth: ReviewDepth::Standard,
                 base_revision: 0,
                 status: ReviewAuditStatus::AwaitingHuman,
-                triage_summary_md: "Verified 2 real findings, dismissed 1 false positive.".to_string(),
+                summary_md: "Verified 2 real findings, dismissed 1 false positive.".to_string(),
                 error_message: String::new(),
                 created_at: now,
                 updated_at: now,

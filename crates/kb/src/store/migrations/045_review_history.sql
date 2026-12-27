@@ -46,7 +46,6 @@ CREATE TABLE IF NOT EXISTS kb_review_audits (
     base_revision INT NOT NULL DEFAULT 0,
     status TEXT NOT NULL CHECK (status IN (
         'reviewing',
-        'awaiting_triage',
         'awaiting_human',
         'fixes_approved',
         'completed',

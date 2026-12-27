@@ -5,9 +5,9 @@ use std::collections::BTreeMap;
 
 use chrono::{DateTime, Duration, Utc};
 use krakozhia_protocol::audit::{
-    DeduplicatorOutput, DisputeDecisionInput, DuplicateCluster, PlannedSpecialist, ReviewAuditMode,
-    ReviewAuditRunStatus, ReviewAuditStatus, ReviewDepth, ReviewModelConfig, ReviewStep,
-    SpecialistLens, SynthesizerDismissal, VerifierBatchOutput, VerifierFindingVerdict,
+    BrokenAnchorDismissal, DeduplicatorOutput, DisputeDecisionInput, DuplicateCluster,
+    PlannedSpecialist, ReviewAuditMode, ReviewAuditRunStatus, ReviewAuditStatus, ReviewDepth,
+    ReviewModelConfig, ReviewStep, SpecialistLens, VerifierBatchOutput, VerifierFindingVerdict,
     VerifierVerdictKind,
 };
 use krakozhia_protocol::finding::{
@@ -16,16 +16,15 @@ use krakozhia_protocol::finding::{
 };
 use krakozhia_protocol::review::{ReviewStatus, SnapshotOrigin};
 use krakozhia_protocol::temporal::{
-    AuditManifestGate, AuditProgress, CancelAuditInput, DeduplicateInput, DeduplicateOutcome,
-    GeneralReviewInput, PlanOutcome, PlanReviewInput, PushRevisionInput, ReviewPhase,
-    ReviewWorkflowInput, SpecialistReviewInput, StepOutcome, SubmitDisputeInput,
-    SubmitFixPlanInput, UpdateReviewStatusInput, VerifiedFinding, VerifyBatchInput,
-    VerifyBatchOutcome,
+    AuditManifestGate, CancelAuditInput, DeduplicateInput, DeduplicateOutcome, GeneralReviewInput,
+    PlanOutcome, PlanReviewInput, PushRevisionInput, ReviewPhase, ReviewWorkflowInput,
+    SpecialistReviewInput, StepOutcome, SubmitDisputeInput, SubmitFixPlanInput,
+    UpdateReviewStatusInput, VerifiedFinding, VerifyBatchInput, VerifyBatchOutcome,
 };
 
 use super::ReviewWorkflow;
 use crate::audit_pass::{
-    AuditOpError, AuditOps, MAX_PARALLEL_VERIFIERS, MAX_VERIFIER_BATCH_SIZE,
+    AuditOpError, AuditOps, AuditProgress, MAX_PARALLEL_VERIFIERS, MAX_VERIFIER_BATCH_SIZE,
     build_verifier_batches, execute_audit_pass,
 };
 
@@ -89,14 +88,11 @@ impl FakeAuditOps {
             .take()
             .expect("pending audit must exist");
         let snapshot_key = input.ctx.snapshot_key.clone();
-        let execution = execute_audit_pass(self, &input).await;
+        let output = execute_audit_pass(self, &input).await;
         let now = self.now.get();
-        self.wf.borrow_mut().finalize_audit_results(
-            &snapshot_key,
-            execution.output,
-            execution.warnings,
-            now,
-        );
+        self.wf
+            .borrow_mut()
+            .finalize_audit_results(&snapshot_key, output, now);
     }
 }
 
@@ -393,7 +389,7 @@ async fn full_lifecycle_dedup_verify_dispute_cumulative_memory_and_kb_sync() {
                     "standards-simplification".to_string(),
                 ],
             }],
-            broken_anchor_dismissals: vec![SynthesizerDismissal {
+            broken_anchor_dismissals: vec![BrokenAnchorDismissal {
                 finding_id: 999,
                 reason: "ignored unknown id".to_string(),
             }],
@@ -434,7 +430,7 @@ async fn full_lifecycle_dedup_verify_dispute_cumulative_memory_and_kb_sync() {
     assert_eq!(ops.dedup_calls.get(), 1);
     assert_eq!(ops.verify_calls.get(), 1);
 
-    // Verified audit transitions straight to AwaitingHuman (no AwaitingTriage) and marks kb_sync_needed.
+    // Verified audit transitions straight to AwaitingHuman and marks kb_sync_needed.
     let audit_id = {
         let wf = ops.wf.borrow();
         assert_eq!(wf.derive_phase(), ReviewPhase::AwaitingHuman);
@@ -571,15 +567,20 @@ async fn full_lifecycle_dedup_verify_dispute_cumulative_memory_and_kb_sync() {
         let pending = wf.pending_audit.as_ref().unwrap();
         assert_eq!(pending.ctx.mode, ReviewAuditMode::Delta);
         assert_eq!(pending.ctx.base_revision, 1);
-        assert!(pending.ctx.prior_triage_md.contains("human_dismissed"));
-        assert!(pending.ctx.prior_triage_md.contains("verifier_dismissed"));
+        assert!(pending.ctx.prior_decisions_md.contains("human_dismissed"));
         assert!(
             pending
                 .ctx
-                .prior_triage_md
+                .prior_decisions_md
+                .contains("verifier_dismissed")
+        );
+        assert!(
+            pending
+                .ctx
+                .prior_decisions_md
                 .contains("mutex is not held across await")
         );
-        assert!(!pending.ctx.prior_triage_md.contains("\n## Injected"));
+        assert!(!pending.ctx.prior_decisions_md.contains("\n## Injected"));
     }
 
     // Rev 2 emits only 1 finding -> Deduplicator must be skipped (< 2 findings), Verifier runs once.
@@ -625,9 +626,9 @@ async fn full_lifecycle_dedup_verify_dispute_cumulative_memory_and_kb_sync() {
         let wf = ops.wf.borrow();
         let pending = wf.pending_audit.as_ref().unwrap();
         assert_eq!(pending.ctx.mode, ReviewAuditMode::Full);
-        assert!(pending.ctx.prior_triage_md.contains("## Revision 2"));
-        assert!(pending.ctx.prior_triage_md.contains("## Revision 1"));
-        assert!(pending.ctx.prior_triage_md.contains("[fixed in rev 3]"));
+        assert!(pending.ctx.prior_decisions_md.contains("## Revision 2"));
+        assert!(pending.ctx.prior_decisions_md.contains("## Revision 1"));
+        assert!(pending.ctx.prior_decisions_md.contains("[fixed in rev 3]"));
     }
 
     // Verify KB sync payload carries complete multi-revision history.

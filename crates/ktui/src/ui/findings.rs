@@ -148,7 +148,7 @@ fn render_summary_strip(
     detail_state: &DetailState,
     audit: &ReviewAuditDetailResponse,
 ) {
-    let summary_md = &audit.audit.triage_summary_md;
+    let summary_md = &audit.audit.summary_md;
     let summary = if summary_md.trim().is_empty() {
         "No audit summary yet.".to_string()
     } else {

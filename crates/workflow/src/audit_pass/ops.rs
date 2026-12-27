@@ -5,15 +5,17 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use krakozhia_protocol::audit::SpecialistLens;
 use krakozhia_protocol::temporal::{
-    AuditProgress, DeduplicateInput, DeduplicateOutcome, ERR_TYPE_AUTH_EXPIRED,
-    ERR_TYPE_INVALID_INPUT, GeneralReviewInput, PlanOutcome, PlanReviewInput, REVIEW_WORKER_QUEUE,
-    SpecialistReviewInput, StepOutcome, VerifyBatchInput, VerifyBatchOutcome,
+    DeduplicateInput, DeduplicateOutcome, ERR_TYPE_AUTH_EXPIRED, ERR_TYPE_INVALID_INPUT,
+    GeneralReviewInput, PlanOutcome, PlanReviewInput, REVIEW_WORKER_QUEUE, SpecialistReviewInput,
+    StepOutcome, VerifyBatchInput, VerifyBatchOutcome,
 };
 use temporalio_common::RetryPolicy;
 use temporalio_sdk::{
     ActivityCancellationType, ActivityCloseTimeouts, ActivityExecutionError, ActivityOptions,
     WorkflowCancellationToken, WorkflowContext,
 };
+
+use super::AuditProgress;
 
 use crate::activities::RemoteReviewActivities;
 use crate::review::ReviewWorkflow;

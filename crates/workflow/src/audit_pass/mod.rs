@@ -8,13 +8,12 @@ use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
 use futures::future::join_all;
-use krakozhia_protocol::audit::{ReviewDepth, ReviewStep};
+use krakozhia_protocol::audit::{ReviewAuditRun, ReviewDepth, ReviewStep};
 use krakozhia_protocol::finding::{
-    FindingVerificationStatus, ReviewFinding, ReviewFindingHumanDecision, ReviewFindingTriageStatus,
+    FindingVerificationStatus, ReviewFinding, ReviewFindingHumanDecision,
 };
 use krakozhia_protocol::temporal::{
-    AuditManifestGate, AuditPassWorkflowInput, AuditPassWorkflowOutput, AuditProgress,
-    DeduplicateInput, DeduplicateOutcome, GeneralReviewInput, PlanReviewInput,
+    AuditManifestGate, DeduplicateInput, DeduplicateOutcome, GeneralReviewInput, PlanReviewInput,
     ReviewActivityContext, SpecialistReviewInput, StepOutcome, VerifyBatchInput,
     VerifyBatchOutcome,
 };
@@ -45,19 +44,41 @@ struct DedupStageResult {
     warning: Option<String>,
 }
 
-/// Complete output and operator warnings from one in-process audit pass.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct AuditPassExecution {
-    pub(crate) output: AuditPassWorkflowOutput,
-    pub(crate) warnings: Vec<String>,
-}
-
 #[derive(Default)]
 struct VerifyStageResult {
     all_batches_failed: bool,
     error_message: String,
     cancelled: bool,
     warnings: Vec<String>,
+}
+
+/// Input for one in-process audit pass inside `ReviewWorkflow`.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct AuditPassInput {
+    pub(crate) ctx: ReviewActivityContext,
+    pub(crate) next_finding_id: i64,
+}
+
+/// Final output returned by one in-process audit pass inside `ReviewWorkflow`.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct AuditPassOutput {
+    pub(crate) runs: Vec<ReviewAuditRun>,
+    pub(crate) findings: Vec<ReviewFinding>,
+    pub(crate) summary_md: String,
+    pub(crate) error_message: String,
+    pub(crate) warnings: Vec<String>,
+    pub(crate) any_succeeded: bool,
+    pub(crate) any_failed: bool,
+    pub(crate) next_finding_id: i64,
+    pub(crate) cancelled: bool,
+}
+
+/// Live step progress snapshot applied inside `ReviewWorkflow`.
+#[derive(Debug, Clone)]
+pub(crate) struct AuditProgress {
+    pub(crate) audit_id: String,
+    pub(crate) runs: Vec<ReviewAuditRun>,
+    pub(crate) update_memo: bool,
 }
 
 /// Deterministic verifier batch containing at most 3 findings grouped by file path.
@@ -126,8 +147,8 @@ fn should_use_general_fast_path(gate: &AuditManifestGate, depth: ReviewDepth) ->
 /// Runs Stage 1 Find, Stage 2 Deduplicate, Stage 3 Fan-Out Verify (waves of <=6), and Stage 4 Rank.
 pub(crate) async fn execute_audit_pass<O: AuditOps>(
     ops: &O,
-    input: &AuditPassWorkflowInput,
-) -> AuditPassExecution {
+    input: &AuditPassInput,
+) -> AuditPassOutput {
     let ctx = &input.ctx;
     let tracker = RefCell::new(PassRunTracker::new(
         ctx.audit_id.clone(),
@@ -137,16 +158,13 @@ pub(crate) async fn execute_audit_pass<O: AuditOps>(
     let cancelled = ops.is_cancelled() || stage.cancelled;
 
     if let Some(planner_error) = stage.planner_error {
-        return AuditPassExecution {
-            output: AuditPassWorkflowOutput {
-                runs: tracker.into_inner().runs,
-                error_message: planner_error,
-                any_failed: true,
-                next_finding_id: input.next_finding_id.max(1),
-                cancelled,
-                ..Default::default()
-            },
-            warnings: Vec::new(),
+        return AuditPassOutput {
+            runs: tracker.into_inner().runs,
+            error_message: planner_error,
+            any_failed: true,
+            next_finding_id: input.next_finding_id.max(1),
+            cancelled,
+            ..Default::default()
         };
     }
 
@@ -166,22 +184,20 @@ pub(crate) async fn execute_audit_pass<O: AuditOps>(
         } else {
             String::new()
         };
-        return AuditPassExecution {
-            output: AuditPassWorkflowOutput {
-                runs: tracker.into_inner().runs,
-                findings: if cancelled {
-                    Vec::new()
-                } else {
-                    assembled.findings
-                },
-                summary_md: String::new(),
-                error_message,
-                any_succeeded,
-                any_failed,
-                next_finding_id: assembled.next_finding_id,
-                cancelled,
+        return AuditPassOutput {
+            runs: tracker.into_inner().runs,
+            findings: if cancelled {
+                Vec::new()
+            } else {
+                assembled.findings
             },
+            summary_md: String::new(),
+            error_message,
             warnings: Vec::new(),
+            any_succeeded,
+            any_failed,
+            next_finding_id: assembled.next_finding_id,
+            cancelled,
         };
     }
 
@@ -191,64 +207,54 @@ pub(crate) async fn execute_audit_pass<O: AuditOps>(
         warnings.push(warning);
     }
     if dedup.cancelled || ops.is_cancelled() {
-        return AuditPassExecution {
-            output: AuditPassWorkflowOutput {
-                runs: tracker.into_inner().runs,
-                findings: Vec::new(),
-                next_finding_id: assembled.next_finding_id,
-                cancelled: true,
-                ..Default::default()
-            },
-            warnings: Vec::new(),
+        return AuditPassOutput {
+            runs: tracker.into_inner().runs,
+            findings: Vec::new(),
+            next_finding_id: assembled.next_finding_id,
+            cancelled: true,
+            ..Default::default()
         };
     }
 
     let verify = run_verify_stage(ops, ctx, &tracker, &mut assembled.findings).await;
     warnings.extend(verify.warnings);
     if verify.cancelled || ops.is_cancelled() {
-        return AuditPassExecution {
-            output: AuditPassWorkflowOutput {
-                runs: tracker.into_inner().runs,
-                findings: Vec::new(),
-                next_finding_id: assembled.next_finding_id,
-                cancelled: true,
-                ..Default::default()
-            },
-            warnings: Vec::new(),
+        return AuditPassOutput {
+            runs: tracker.into_inner().runs,
+            findings: Vec::new(),
+            next_finding_id: assembled.next_finding_id,
+            cancelled: true,
+            ..Default::default()
         };
     }
 
     if verify.all_batches_failed {
-        return AuditPassExecution {
-            output: AuditPassWorkflowOutput {
-                runs: tracker.into_inner().runs,
-                findings: assembled.findings,
-                summary_md: String::new(),
-                error_message: verify.error_message,
-                any_succeeded: false,
-                any_failed: true,
-                next_finding_id: assembled.next_finding_id,
-                cancelled: false,
-            },
+        return AuditPassOutput {
+            runs: tracker.into_inner().runs,
+            findings: assembled.findings,
+            summary_md: String::new(),
+            error_message: verify.error_message,
             warnings,
+            any_succeeded: false,
+            any_failed: true,
+            next_finding_id: assembled.next_finding_id,
+            cancelled: false,
         };
     }
 
     finalize_and_rank_findings(&mut assembled.findings, ops.now());
     let summary_md = build_audit_summary(&assembled.findings);
 
-    AuditPassExecution {
-        output: AuditPassWorkflowOutput {
-            runs: tracker.into_inner().runs,
-            findings: assembled.findings,
-            summary_md,
-            error_message: verify.error_message,
-            any_succeeded: true,
-            any_failed,
-            next_finding_id: assembled.next_finding_id,
-            cancelled: false,
-        },
+    AuditPassOutput {
+        runs: tracker.into_inner().runs,
+        findings: assembled.findings,
+        summary_md,
+        error_message: verify.error_message,
         warnings,
+        any_succeeded: true,
+        any_failed,
+        next_finding_id: assembled.next_finding_id,
+        cancelled: false,
     }
 }
 
@@ -522,7 +528,6 @@ fn mark_batch_unverified(findings: &mut [ReviewFinding], ids: &[i64], now: DateT
     for finding in findings {
         if ids.contains(&finding.id) {
             finding.verification_status = FindingVerificationStatus::Unverified;
-            finding.triage_status = ReviewFindingTriageStatus::Confirmed;
             finding.updated_at = now;
         }
     }
@@ -699,8 +704,6 @@ fn build_findings(
                 trigger_md: vf.trigger_md.clone(),
                 suggested_fix_md: vf.suggested_fix_md.clone(),
                 references: vf.references.clone(),
-                triage_status: ReviewFindingTriageStatus::Pending,
-                main_agent_note: String::new(),
                 verification_status: FindingVerificationStatus::Pending,
                 verifier_note: String::new(),
                 dispute_note: String::new(),

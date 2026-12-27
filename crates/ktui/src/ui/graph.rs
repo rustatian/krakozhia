@@ -368,9 +368,7 @@ fn shows_finding_count(node: &GraphNodeView) -> bool {
             && (node.node_kind.is_reviewer()
                 || matches!(
                     node.node_kind,
-                    ReviewAuditNodeKind::Deduplicator
-                        | ReviewAuditNodeKind::Verifier
-                        | ReviewAuditNodeKind::Synthesizer
+                    ReviewAuditNodeKind::Deduplicator | ReviewAuditNodeKind::Verifier
                 )))
 }
 

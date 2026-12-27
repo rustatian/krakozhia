@@ -7,15 +7,13 @@ use krakozhia_protocol::audit::{
     ReviewAudit, ReviewAuditDetailResponse, ReviewAuditMode, ReviewAuditRunStatus,
     ReviewAuditStatus, ReviewAuditSummary, ReviewDepth,
 };
-use krakozhia_protocol::finding::{
-    FindingVerificationStatus, ReviewFindingHumanDecision, ReviewFindingTriageStatus,
-};
+use krakozhia_protocol::finding::{FindingVerificationStatus, ReviewFindingHumanDecision};
 use krakozhia_protocol::kb::KbReviewSyncPayload;
 use krakozhia_protocol::review::{ReviewRevision, ReviewRevisionInfo, ReviewStatus, ReviewSummary};
 use krakozhia_protocol::temporal::{
-    AuditManifestGate, AuditPassWorkflowInput, AuditPassWorkflowOutput, AuditProgress,
-    CancelAuditInput, PushRevisionInput, REVIEW_MEMO_KEY, ReviewActivityContext, ReviewPhase,
-    ReviewWorkflowState, SubmitDisputeInput, SubmitFixPlanInput, UpdateReviewStatusInput,
+    AuditManifestGate, CancelAuditInput, PushRevisionInput, REVIEW_MEMO_KEY, ReviewActivityContext,
+    ReviewPhase, ReviewWorkflowState, SubmitDisputeInput, SubmitFixPlanInput,
+    UpdateReviewStatusInput,
 };
 use temporalio_common::MemoValue;
 use temporalio_sdk::SyncWorkflowContext;
@@ -23,6 +21,7 @@ use temporalio_sdk::SyncWorkflowContext;
 use super::ReviewWorkflow;
 use super::payload_gate::{GateAction, PayloadGate, check_payload_gate};
 use super::render::render_prior_decisions_summary;
+use crate::audit_pass::{AuditPassInput, AuditPassOutput, AuditProgress};
 
 /// Cleanly audited revision baseline used as the `base/` snapshot for the next Delta pass.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,8 +71,7 @@ impl ReviewWorkflow {
     pub(crate) fn finalize_audit_results(
         &mut self,
         snapshot_key: &str,
-        output: AuditPassWorkflowOutput,
-        warnings: Vec<String>,
+        output: AuditPassOutput,
         now: DateTime<Utc>,
     ) {
         self.next_finding_id = self.next_finding_id.max(output.next_finding_id);
@@ -82,7 +80,11 @@ impl ReviewWorkflow {
         }
 
         let is_cancelled = output.cancelled;
-        self.audit_warnings = if is_cancelled { Vec::new() } else { warnings };
+        self.audit_warnings = if is_cancelled {
+            Vec::new()
+        } else {
+            output.warnings
+        };
         if let Some(latest) = &mut self.detail.latest_audit {
             if !output.runs.is_empty() {
                 latest.runs = output.runs;
@@ -91,7 +93,7 @@ impl ReviewWorkflow {
                 latest.findings = output.findings;
             }
             if !output.summary_md.trim().is_empty() {
-                latest.audit.triage_summary_md = output.summary_md;
+                latest.audit.summary_md = output.summary_md;
             }
             latest.audit.updated_at = now;
             if is_cancelled {
@@ -181,7 +183,6 @@ impl ReviewWorkflow {
             Some(ReviewAuditStatus::Failed) => ReviewPhase::Failed,
             Some(
                 ReviewAuditStatus::AwaitingHuman
-                | ReviewAuditStatus::AwaitingTriage
                 | ReviewAuditStatus::Completed
                 | ReviewAuditStatus::Cancelled,
             )
@@ -338,7 +339,7 @@ impl ReviewWorkflow {
             depth: req.depth,
             base_revision,
             status: ReviewAuditStatus::Reviewing,
-            triage_summary_md: String::new(),
+            summary_md: String::new(),
             error_message: String::new(),
             created_at: now,
             updated_at: now,
@@ -366,11 +367,11 @@ impl ReviewWorkflow {
             base_snapshot_key,
             summary_md: self.detail.revision.summary_md.clone(),
             step_summary_md: self.detail.revision.step_summary_md.clone(),
-            prior_triage_md: req.prior_decisions_md,
+            prior_decisions_md: req.prior_decisions_md,
             gate: req.gate,
             models: self.models.clone(),
         };
-        self.pending_audit = Some(AuditPassWorkflowInput {
+        self.pending_audit = Some(AuditPassInput {
             ctx,
             next_finding_id: self.next_finding_id,
         });
@@ -478,7 +479,6 @@ impl ReviewWorkflow {
             finding.verification_status = FindingVerificationStatus::Disputed;
             finding.dispute_note = note.clone();
             finding.human_decision = ReviewFindingHumanDecision::Pending;
-            finding.triage_status = ReviewFindingTriageStatus::Pending;
             finding.updated_at = now;
         }
         latest.audit.status = ReviewAuditStatus::AwaitingHuman;
@@ -501,7 +501,6 @@ impl ReviewWorkflow {
             }
             if dismissed_set.contains(&finding.id) {
                 finding.verification_status = FindingVerificationStatus::HumanDismissed;
-                finding.triage_status = ReviewFindingTriageStatus::Dismissed;
                 finding.human_decision = ReviewFindingHumanDecision::Rejected;
                 finding.updated_at = now;
                 continue;
@@ -513,7 +512,6 @@ impl ReviewWorkflow {
                 if finding.verification_status == FindingVerificationStatus::Disputed {
                     finding.verification_status = FindingVerificationStatus::Verified;
                 }
-                finding.triage_status = ReviewFindingTriageStatus::Confirmed;
                 finding.human_decision = ReviewFindingHumanDecision::Approved;
                 finding.updated_at = now;
             } else if !approved_set.is_empty() {
@@ -528,7 +526,6 @@ impl ReviewWorkflow {
                     && dismissed_set.contains(&canon)
                 {
                     finding.verification_status = FindingVerificationStatus::HumanDismissed;
-                    finding.triage_status = ReviewFindingTriageStatus::Dismissed;
                     finding.updated_at = now;
                 }
             }

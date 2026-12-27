@@ -11,9 +11,9 @@ use krakozhia_protocol::temporal::{
     ACTIVITY_DEDUPLICATE_FINDINGS, ACTIVITY_PLAN_REVIEW, ACTIVITY_REVIEW_CORRECTNESS_SECURITY,
     ACTIVITY_REVIEW_GENERAL, ACTIVITY_REVIEW_INFRA_OPS, ACTIVITY_REVIEW_PERFORMANCE_SYSTEMS,
     ACTIVITY_REVIEW_STANDARDS_SIMPLIFICATION, ACTIVITY_REVIEW_TESTS_VERIFICATION,
-    ACTIVITY_SYNTHESIZE_FINDINGS, ACTIVITY_VERIFY_FINDINGS, DeduplicateInput, DeduplicateOutcome,
-    GeneralReviewInput, PlanOutcome, PlanReviewInput, SpecialistReviewInput, StepOutcome,
-    SynthesisOutcome, SynthesizeInput, VerifyBatchInput, VerifyBatchOutcome,
+    ACTIVITY_VERIFY_FINDINGS, DeduplicateInput, DeduplicateOutcome, GeneralReviewInput,
+    PlanOutcome, PlanReviewInput, SpecialistReviewInput, StepOutcome, VerifyBatchInput,
+    VerifyBatchOutcome,
 };
 use krakozhia_protocol::temporal_client::{TemporalClientError, connect_temporal_client};
 use temporalio_macros::activities;
@@ -28,7 +28,6 @@ use crate::skills_cache::SkillsBundleCache;
 pub mod deduplicator;
 pub mod planner;
 pub mod specialist;
-pub mod synthesizer;
 pub mod verifier;
 
 const WORKER_GRACEFUL_SHUTDOWN: Duration = Duration::from_secs(20 * 60);
@@ -150,15 +149,6 @@ impl WorkerState {
         input: VerifyBatchInput,
     ) -> Result<VerifyBatchOutcome, ActivityError> {
         verifier::run_verify_findings(&self, ctx, input).await
-    }
-
-    #[activity(name = ACTIVITY_SYNTHESIZE_FINDINGS)]
-    pub async fn synthesize_findings(
-        self: Arc<Self>,
-        ctx: ActivityContext,
-        input: SynthesizeInput,
-    ) -> Result<SynthesisOutcome, ActivityError> {
-        synthesizer::run_synthesize_findings(&self, ctx, input).await
     }
 }
 

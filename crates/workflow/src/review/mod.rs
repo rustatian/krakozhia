@@ -16,11 +16,10 @@ use krakozhia_protocol::review::{
     Review, ReviewDetail, ReviewRevision, ReviewRevisionInfo, ReviewStatus,
 };
 use krakozhia_protocol::temporal::{
-    AuditPassWorkflowInput, CancelAuditInput, ERR_TYPE_INVALID_INPUT, PushRevisionInput,
-    QUERY_GET_STATE, REVIEW_MEMO_KEY, ReviewWorkflowInput, ReviewWorkflowOutput,
-    ReviewWorkflowState, SubmitDisputeInput, SubmitFixPlanInput, UPDATE_CANCEL_AUDIT,
-    UPDATE_PUSH_REVISION, UPDATE_STATUS, UPDATE_SUBMIT_DISPUTE, UPDATE_SUBMIT_FIX_PLAN,
-    UpdateReviewStatusInput, WORKFLOW_REVIEW,
+    CancelAuditInput, ERR_TYPE_INVALID_INPUT, PushRevisionInput, QUERY_GET_STATE, REVIEW_MEMO_KEY,
+    ReviewWorkflowInput, ReviewWorkflowOutput, ReviewWorkflowState, SubmitDisputeInput,
+    SubmitFixPlanInput, UPDATE_CANCEL_AUDIT, UPDATE_PUSH_REVISION, UPDATE_STATUS,
+    UPDATE_SUBMIT_DISPUTE, UPDATE_SUBMIT_FIX_PLAN, UpdateReviewStatusInput, WORKFLOW_REVIEW,
 };
 use temporalio_common::{MemoValue, RetryPolicy};
 use temporalio_macros::{workflow, workflow_methods};
@@ -32,7 +31,7 @@ use temporalio_sdk::{
 
 use self::payload_gate::{GateAction, PayloadGate, check_payload_gate};
 use self::state::{AuditedSnapshotBaseline, EnqueueAuditRequest};
-use crate::audit_pass::{TemporalAuditOps, execute_audit_pass};
+use crate::audit_pass::{AuditPassInput, TemporalAuditOps, execute_audit_pass};
 use crate::kb_sync::KbSyncActivities;
 use crate::system_time_to_utc;
 
@@ -54,7 +53,7 @@ pub struct ReviewWorkflow {
     pub(crate) revision_history: Vec<ReviewRevision>,
     pub(crate) audit_history: Vec<ReviewAuditDetailResponse>,
     pub(crate) last_audited_baseline: Option<AuditedSnapshotBaseline>,
-    pub(crate) pending_audit: Option<AuditPassWorkflowInput>,
+    pub(crate) pending_audit: Option<AuditPassInput>,
     pub(crate) kb_sync_needed: bool,
     pub(crate) audit_warnings: Vec<String>,
     pub(crate) state_payload_warning: Option<String>,
@@ -293,7 +292,7 @@ pub(crate) fn sync_memo(ctx: &WorkflowContext<ReviewWorkflow>) {
 
 async fn run_inlined_audit_pass(
     ctx: &mut WorkflowContext<ReviewWorkflow>,
-    audit_input: AuditPassWorkflowInput,
+    audit_input: AuditPassInput,
 ) -> WorkflowResult<()> {
     let audit_cancel = ctx.cancellation_token().child_token();
     ctx.state_mut(|s| {
@@ -306,19 +305,17 @@ async fn run_inlined_audit_pass(
         ctx,
         cancel: audit_cancel,
     };
-    let execution = execute_audit_pass(&ops, &audit_input).await;
+    let output = execute_audit_pass(&ops, &audit_input).await;
 
     ctx.state_mut(|s| {
         s.active_cancel = None;
     });
 
     let now = system_time_to_utc(ctx.workflow_time());
-    if execution.output.cancelled && ctx.cancellation_token().is_cancelled() {
+    if output.cancelled && ctx.cancellation_token().is_cancelled() {
         return Err(WorkflowTermination::cancelled());
     }
-    ctx.state_mut(|s| {
-        s.finalize_audit_results(&snapshot_key, execution.output, execution.warnings, now)
-    });
+    ctx.state_mut(|s| s.finalize_audit_results(&snapshot_key, output, now));
     Ok(())
 }
 

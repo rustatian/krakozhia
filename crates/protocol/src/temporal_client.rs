@@ -23,9 +23,9 @@ use crate::review::ReviewSummary;
 use crate::temporal::{
     CancelAuditInput, DEFAULT_TEMPORAL_NAMESPACE, PushRevisionInput, QUERY_GET_STATE,
     REVIEW_MEMO_KEY, ReviewWorkflowInput, ReviewWorkflowState, SubmitDisputeInput,
-    SubmitFixPlanInput, SubmitTriageInput, UPDATE_CANCEL_AUDIT, UPDATE_PUSH_REVISION,
-    UPDATE_STATUS, UPDATE_SUBMIT_DISPUTE, UPDATE_SUBMIT_FIX_PLAN, UPDATE_SUBMIT_TRIAGE,
-    UpdateReviewStatusInput, WORKFLOW_QUEUE, WORKFLOW_REVIEW,
+    SubmitFixPlanInput, UPDATE_CANCEL_AUDIT, UPDATE_PUSH_REVISION, UPDATE_STATUS,
+    UPDATE_SUBMIT_DISPUTE, UPDATE_SUBMIT_FIX_PLAN, UpdateReviewStatusInput, WORKFLOW_QUEUE,
+    WORKFLOW_REVIEW,
 };
 
 const MAX_LIST_SCAN_LIMIT: usize = 500;
@@ -272,16 +272,6 @@ impl ReviewTemporalClient {
         input: &PushRevisionInput,
     ) -> Result<ReviewWorkflowState, TemporalClientError> {
         self.exec_update(review_id, UPDATE_PUSH_REVISION, input)
-            .await
-    }
-
-    /// Submits verified main-agent triage verdicts.
-    pub async fn submit_triage(
-        &self,
-        review_id: &str,
-        input: &SubmitTriageInput,
-    ) -> Result<ReviewWorkflowState, TemporalClientError> {
-        self.exec_update(review_id, UPDATE_SUBMIT_TRIAGE, input)
             .await
     }
 

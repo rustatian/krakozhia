@@ -10,7 +10,7 @@ use krakozhia_protocol::temporal::AuditManifestGate;
 
 use super::lenses::{
     AUDIT_REVIEW_RULES, DEDUPLICATOR_RULES, PLANNER_RULES, SPECIALIST_LENS_CATALOG,
-    SPECIALIST_REVIEW_RULES, SYNTHESIZER_RULES, VERIFIER_RULES, max_active_lenses, spec_for_lens,
+    SPECIALIST_REVIEW_RULES, VERIFIER_RULES, max_active_lenses, spec_for_lens,
 };
 use super::plan::MAX_FOCUS_BULLETS_PER_LENS;
 
@@ -274,31 +274,6 @@ pub fn build_verifier_prompt(
     );
     out.push('\n');
     out.push_str(VERIFIER_RULES);
-    out
-}
-
-/// Renders the legacy Stage 2 Synthesizer prompt.
-pub fn build_synthesizer_prompt(
-    input: &AuditPromptInput,
-    raw_findings_path: &Path,
-    raw_finding_count: usize,
-) -> String {
-    let mut out = String::new();
-    let _ = writeln!(
-        out,
-        "Synthesize {raw_finding_count} raw review finding(s) for krakozhia review {:?} ({}), Revision {}.\n",
-        sanitize_inline(&input.review_id, None),
-        sanitize_inline(&input.title, None),
-        input.revision
-    );
-    write_audit_metadata(&mut out, input);
-    let _ = writeln!(
-        out,
-        "- Raw findings JSON (read-only): {}",
-        raw_findings_path.display()
-    );
-    out.push('\n');
-    out.push_str(SYNTHESIZER_RULES);
     out
 }
 

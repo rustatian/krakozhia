@@ -3,9 +3,7 @@
 use std::collections::BTreeSet;
 use std::sync::LazyLock;
 
-use krakozhia_protocol::audit::{
-    AuditPlan, DeduplicatorOutput, SynthesizerOutput, VerifierBatchOutput,
-};
+use krakozhia_protocol::audit::{AuditPlan, DeduplicatorOutput, VerifierBatchOutput};
 use krakozhia_protocol::finding::RawFindingInput;
 use schemars::{JsonSchema, schema_for};
 use serde::Deserialize;
@@ -29,8 +27,6 @@ static DEDUPLICATOR_SCHEMA_JSON: LazyLock<String> =
     LazyLock::new(|| build_strict_schema_json(schema_for!(DeduplicatorOutput).to_value()));
 static VERIFIER_SCHEMA_JSON: LazyLock<String> =
     LazyLock::new(|| build_strict_schema_json(schema_for!(VerifierBatchOutput).to_value()));
-static SYNTHESIZER_SCHEMA_JSON: LazyLock<String> =
-    LazyLock::new(|| build_strict_schema_json(schema_for!(SynthesizerOutput).to_value()));
 
 /// Returns the strict inline JSON Schema string for Pass 1 and specialist outputs.
 pub fn review_audit_output_schema_json() -> &'static str {
@@ -50,11 +46,6 @@ pub fn deduplicator_output_schema_json() -> &'static str {
 /// Returns the strict inline JSON Schema string for Stage 3 Verifier batch output.
 pub fn verifier_batch_output_schema_json() -> &'static str {
     VERIFIER_SCHEMA_JSON.as_str()
-}
-
-/// Returns the strict inline JSON Schema string for Stage 2 Synthesizer output.
-pub fn synthesizer_output_schema_json() -> &'static str {
-    SYNTHESIZER_SCHEMA_JSON.as_str()
 }
 
 fn build_strict_schema_json(mut root: Value) -> String {
@@ -199,7 +190,6 @@ mod tests {
             planner_output_schema_json(),
             deduplicator_output_schema_json(),
             verifier_batch_output_schema_json(),
-            synthesizer_output_schema_json(),
         ] {
             let parsed: Value = serde_json::from_str(raw).unwrap();
             assert_strict_inline_object(&parsed);
