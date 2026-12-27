@@ -192,6 +192,7 @@ impl ReviewWorkflow {
         ReviewWorkflowState {
             detail: self.detail.clone(),
             phase: self.derive_phase(),
+            models: self.models.clone(),
         }
     }
 

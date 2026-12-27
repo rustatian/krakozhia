@@ -579,6 +579,8 @@ pub struct CancelAuditInput {
 pub struct ReviewWorkflowState {
     pub detail: ReviewDetail,
     pub phase: ReviewPhase,
+    #[serde(default)]
+    pub models: ReviewModelConfig,
 }
 
 /// Output returned when `ReviewWorkflow` closes (`Approved`).
