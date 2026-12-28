@@ -89,11 +89,14 @@ impl FakeAuditOps {
             .take()
             .expect("pending audit must exist");
         let snapshot_key = input.ctx.snapshot_key.clone();
-        let output = execute_audit_pass(self, &input).await;
+        let execution = execute_audit_pass(self, &input).await;
         let now = self.now.get();
-        self.wf
-            .borrow_mut()
-            .finalize_audit_results(&snapshot_key, output, now);
+        self.wf.borrow_mut().finalize_audit_results(
+            &snapshot_key,
+            execution.output,
+            execution.warnings,
+            now,
+        );
     }
 }
 
@@ -768,57 +771,205 @@ async fn depth_fast_paths_and_cancellation_behave_deterministically() {
 }
 
 #[test]
-fn kb_sync_payload_trims_oversized_snippets_safely() {
+fn kb_sync_payload_gate_preserves_data_and_emits_soft_and_hard_warnings() {
+    use super::payload_gate::{
+        GateAction, MAX_PAYLOAD_GATE_BYTES, PAYLOAD_WARN_BYTES, PayloadGate, check_payload_gate,
+        format_mib,
+    };
+
+    assert_eq!(format_mib(PAYLOAD_WARN_BYTES), "1.00 MiB");
+    assert_eq!(format_mib(MAX_PAYLOAD_GATE_BYTES), "1.50 MiB");
+    assert_eq!(format_mib(MAX_PAYLOAD_GATE_BYTES + 1), "1.51 MiB");
+
     let now = Utc::now();
-    let mut wf = base_wf(now, true, ReviewDepth::Standard);
-    let huge_snippet = "x".repeat(400_000);
-    let latest = wf.detail.latest_audit.as_mut().unwrap();
+
+    // 1. Normal payload (< 1.00 MiB): passes gate cleanly with zero warnings.
+    let normal = base_wf(now, true, ReviewDepth::Standard);
+    let normal_payload = normal.build_kb_sync_payload();
+    assert_eq!(
+        check_payload_gate("KB sync", &normal_payload, GateAction::SkipActivity),
+        PayloadGate::Ok
+    );
+
+    // 2. Soft warning band (1.00 MiB..=1.50 MiB): preserves full data and emits soft warning.
+    let mut soft = base_wf(now, true, ReviewDepth::Standard);
+    let soft_snippet = "s".repeat(260_000);
+    let latest = soft.detail.latest_audit.as_mut().unwrap();
     for id in 1..=5 {
         latest.findings.push(ReviewFinding {
             id,
             audit_id: latest.audit.id.clone(),
-            review_id: wf.detail.review.id.clone(),
+            review_id: soft.detail.review.id.clone(),
             revision: 1,
-            code_snippet: huge_snippet.clone(),
-            title: format!("Finding {id}"),
+            code_snippet: soft_snippet.clone(),
+            title: format!("Soft {id}"),
             ..Default::default()
         });
     }
-    let payload = wf.build_kb_sync_payload();
-    let encoded = serde_json::to_vec(&payload).unwrap();
-    assert!(
-        encoded.len() < 100_000,
-        "oversized payload must be trimmed safely, got {} bytes",
-        encoded.len()
+    let soft_payload = soft.build_kb_sync_payload();
+    assert_eq!(
+        soft_payload.audits[0].findings[0].code_snippet.len(),
+        soft_snippet.len()
     );
-
-    // Huge prose across multiple audits triggers prose trimming and latest-audit fallback under 1.5 MiB.
-    let huge_body = "p".repeat(300_000);
-    let mut multi = base_wf(now, true, ReviewDepth::Standard);
-    for rev in 1..=2 {
-        let audit = multi.detail.latest_audit.as_mut().unwrap();
-        for id in 1..=10 {
-            audit.findings.push(ReviewFinding {
-                id: rev * 100 + id,
-                audit_id: audit.audit.id.clone(),
-                review_id: multi.detail.review.id.clone(),
-                revision: rev as i32,
-                body_md: huge_body.clone(),
-                verifier_note: huge_body.clone(),
-                title: format!("Large {rev}-{id}"),
-                ..Default::default()
-            });
-        }
-        if rev == 1 {
-            let prior = multi.detail.latest_audit.clone().unwrap();
-            multi.audit_history.push(prior);
-        }
+    match check_payload_gate("KB sync", &soft_payload, GateAction::SkipActivity) {
+        PayloadGate::Warn(msg) => assert!(msg.contains("approaches the 2.00 MiB Temporal limit")),
+        other => panic!("expected Warn, got {other:?}"),
     }
-    let multi_payload = multi.build_kb_sync_payload();
-    let multi_encoded = serde_json::to_vec(&multi_payload).unwrap();
-    assert!(
-        multi_encoded.len() < 1_500_000,
-        "multi-audit prose payload must stay under 1.5 MiB, got {} bytes",
-        multi_encoded.len()
+
+    // 3. Hard gate (> 1.50 MiB): refuses to truncate and blocks activity with clear warning.
+    let mut oversized = base_wf(now, true, ReviewDepth::Standard);
+    let huge_snippet = "x".repeat(400_000);
+    let latest = oversized.detail.latest_audit.as_mut().unwrap();
+    for id in 1..=5 {
+        latest.findings.push(ReviewFinding {
+            id,
+            audit_id: latest.audit.id.clone(),
+            review_id: oversized.detail.review.id.clone(),
+            revision: 1,
+            code_snippet: huge_snippet.clone(),
+            body_md: "full body preserved".to_string(),
+            title: format!("Oversized {id}"),
+            ..Default::default()
+        });
+    }
+    let oversized_payload = oversized.build_kb_sync_payload();
+    assert_eq!(
+        oversized_payload.audits[0].findings[0].code_snippet.len(),
+        huge_snippet.len()
     );
+    let skipped_msg =
+        match check_payload_gate("KB sync", &oversized_payload, GateAction::SkipActivity) {
+            PayloadGate::Exceeded(msg) => {
+                assert!(msg.contains("KB sync skipped"));
+                assert!(msg.contains("1.50 MiB gate"));
+                msg
+            }
+            other => panic!("expected Exceeded, got {other:?}"),
+        };
+    oversized.refresh_state_payload_warning();
+    assert!(!oversized.set_kb_sync_warnings(vec![skipped_msg]));
+    assert!(oversized.build_summary().has_warnings);
+    let wf_warnings = oversized.snapshot_state().warnings;
+    assert!(wf_warnings.iter().any(|w| w.contains("Workflow state")));
+    assert!(wf_warnings.iter().any(|w| w.contains("KB sync skipped")));
+
+    // 4. Transitioning KB warnings on an otherwise clean workflow flips memo warning status.
+    let mut clean_wf = base_wf(now, true, ReviewDepth::Standard);
+    assert!(!clean_wf.build_summary().has_warnings);
+    assert!(clean_wf.set_kb_sync_warnings(vec!["KB sync failed".to_string()]));
+    assert!(clean_wf.build_summary().has_warnings);
+    assert!(clean_wf.set_kb_sync_warnings(Vec::new()));
+    assert!(!clean_wf.build_summary().has_warnings);
+}
+
+#[tokio::test]
+async fn dedup_and_verifier_payload_gates_warn_and_skip_oversized_without_dropping_findings() {
+    let now = Utc::now();
+
+    // Soft warning (1.00 MiB..=1.50 MiB): dedup runs and records soft warning.
+    let soft_ops = FakeAuditOps::new(base_wf(now, false, ReviewDepth::Standard), now);
+    let mut soft_a = sample_finding("SoftA", "src/a.rs", ReviewFindingSeverity::High);
+    soft_a.body_md = "a".repeat(600_000);
+    let mut soft_b = sample_finding("SoftB", "src/b.rs", ReviewFindingSeverity::Medium);
+    soft_b.body_md = "b".repeat(600_000);
+    soft_ops.specialists.borrow_mut().insert(
+        SpecialistLens::CorrectnessSecurity,
+        Ok(StepOutcome::Succeeded {
+            step: ReviewStep::CorrectnessSecurity,
+            findings: vec![soft_a, soft_b],
+            started_at: Some(now),
+            finished_at: Some(now),
+        }),
+    );
+    soft_ops.run_pending_audit().await;
+    assert_eq!(soft_ops.dedup_calls.get(), 1);
+    assert_eq!(soft_ops.verify_calls.get(), 1);
+    {
+        let wf = soft_ops.wf.borrow();
+        let state = wf.snapshot_state();
+        assert!(wf.build_summary().has_warnings);
+        assert!(
+            state
+                .warnings
+                .iter()
+                .any(|w| w.contains("Deduplicator payload"))
+        );
+        assert!(state.warnings.iter().any(|w| w.contains("Workflow state")));
+    }
+
+    // Hard gate (> 1.50 MiB): dedup skipped cleanly, smaller verifier batches still run losslessly.
+    let hard_ops = FakeAuditOps::new(base_wf(now, false, ReviewDepth::Standard), now);
+    let mut huge_findings = Vec::new();
+    for (idx, file) in ["src/a.rs", "src/b.rs", "src/c.rs", "src/d.rs"]
+        .into_iter()
+        .enumerate()
+    {
+        let mut f = sample_finding(&format!("Huge{idx}"), file, ReviewFindingSeverity::High);
+        f.body_md = "a".repeat(450_000);
+        huge_findings.push(f);
+    }
+    hard_ops.specialists.borrow_mut().insert(
+        SpecialistLens::CorrectnessSecurity,
+        Ok(StepOutcome::Succeeded {
+            step: ReviewStep::CorrectnessSecurity,
+            findings: huge_findings,
+            started_at: Some(now),
+            finished_at: Some(now),
+        }),
+    );
+    hard_ops.run_pending_audit().await;
+    assert_eq!(hard_ops.dedup_calls.get(), 0);
+    assert_eq!(hard_ops.verify_calls.get(), 2);
+    {
+        let wf = hard_ops.wf.borrow();
+        let state = wf.snapshot_state();
+        assert!(wf.build_summary().has_warnings);
+        assert!(
+            state
+                .warnings
+                .iter()
+                .any(|w| w.contains("Deduplicator skipped"))
+        );
+        let latest = wf.detail.latest_audit.as_ref().unwrap();
+        assert_eq!(latest.findings.len(), 4);
+        assert_eq!(latest.findings[0].body_md.len(), 450_000);
+        assert_eq!(
+            latest.findings[0].verification_status,
+            FindingVerificationStatus::Verified
+        );
+    }
+
+    // Single oversized verifier batch (> 1.50 MiB): verifier skipped cleanly, finding kept as Unverified with warning.
+    let huge_single_ops = FakeAuditOps::new(base_wf(now, false, ReviewDepth::Standard), now);
+    let mut monster = sample_finding("Monster", "src/m.rs", ReviewFindingSeverity::High);
+    monster.body_md = "m".repeat(1_700_000);
+    huge_single_ops.specialists.borrow_mut().insert(
+        SpecialistLens::CorrectnessSecurity,
+        Ok(StepOutcome::Succeeded {
+            step: ReviewStep::CorrectnessSecurity,
+            findings: vec![monster],
+            started_at: Some(now),
+            finished_at: Some(now),
+        }),
+    );
+    huge_single_ops.run_pending_audit().await;
+    assert_eq!(huge_single_ops.verify_calls.get(), 0);
+    {
+        let wf = huge_single_ops.wf.borrow();
+        assert_eq!(wf.derive_phase(), ReviewPhase::AwaitingHuman);
+        let state = wf.snapshot_state();
+        assert!(
+            state
+                .warnings
+                .iter()
+                .any(|w| w.contains("Verifier batch #1 skipped"))
+        );
+        let latest = wf.detail.latest_audit.as_ref().unwrap();
+        assert_eq!(latest.findings.len(), 1);
+        assert_eq!(latest.findings[0].body_md.len(), 1_700_000);
+        assert_eq!(
+            latest.findings[0].verification_status,
+            FindingVerificationStatus::Unverified
+        );
+    }
 }

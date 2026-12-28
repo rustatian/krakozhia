@@ -142,12 +142,21 @@ impl PassRunTracker {
         self.mark_failed_key(NodeSpec::from_step(step), error, times, now)
     }
 
-    pub(super) fn mark_skipped(&mut self, step: ReviewStep, reason: &str, now: DateTime<Utc>) {
-        let run = self.upsert(step, now);
+    pub(super) fn mark_skipped_key(
+        &mut self,
+        node: NodeSpec<'_>,
+        reason: &str,
+        now: DateTime<Utc>,
+    ) {
+        let run = self.upsert_with_key(node.key, node.step, node.label, now);
         run.status = ReviewAuditRunStatus::Skipped;
         run.stage_message = "Skipped".to_string();
         run.skip_reason = reason.to_string();
         run.updated_at = now;
+    }
+
+    pub(super) fn mark_skipped(&mut self, step: ReviewStep, reason: &str, now: DateTime<Utc>) {
+        self.mark_skipped_key(NodeSpec::from_step(step), reason, now);
     }
 
     pub(super) fn record_plan(&mut self, plan: &PlanOutcome, now: DateTime<Utc>) -> AuditProgress {

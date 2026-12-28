@@ -17,17 +17,12 @@ use krakozhia_protocol::temporal::{
     CancelAuditInput, PushRevisionInput, REVIEW_MEMO_KEY, ReviewActivityContext, ReviewPhase,
     ReviewWorkflowState, SubmitDisputeInput, SubmitFixPlanInput, UpdateReviewStatusInput,
 };
-use krakozhia_protocol::truncate_utf8;
 use temporalio_common::MemoValue;
 use temporalio_sdk::SyncWorkflowContext;
 
 use super::ReviewWorkflow;
+use super::payload_gate::{GateAction, PayloadGate, check_payload_gate};
 use super::render::render_prior_decisions_summary;
-
-/// Soft payload ceiling keeping Temporal KB-sync activity inputs safely under Temporal's 2 MiB limit.
-const MAX_KB_SYNC_PAYLOAD_BYTES: usize = 1_500_000;
-const TRIMMED_SNIPPET_BYTES: usize = 512;
-const TRIMMED_PROSE_BYTES: usize = 1024;
 
 /// Cleanly audited revision baseline used as the `base/` snapshot for the next Delta pass.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,6 +73,7 @@ impl ReviewWorkflow {
         &mut self,
         snapshot_key: &str,
         output: AuditPassWorkflowOutput,
+        warnings: Vec<String>,
         now: DateTime<Utc>,
     ) {
         self.next_finding_id = self.next_finding_id.max(output.next_finding_id);
@@ -86,6 +82,7 @@ impl ReviewWorkflow {
         }
 
         let is_cancelled = output.cancelled;
+        self.audit_warnings = if is_cancelled { Vec::new() } else { warnings };
         if let Some(latest) = &mut self.detail.latest_audit {
             if !output.runs.is_empty() {
                 latest.runs = output.runs;
@@ -127,6 +124,7 @@ impl ReviewWorkflow {
             });
         }
         self.detail.review.updated_at = now;
+        self.refresh_state_payload_warning();
         self.kb_sync_needed = true;
     }
 
@@ -191,12 +189,47 @@ impl ReviewWorkflow {
         }
     }
 
+    pub(crate) fn has_warnings(&self) -> bool {
+        !self.audit_warnings.is_empty()
+            || self.state_payload_warning.is_some()
+            || !self.kb_sync_warnings.is_empty()
+    }
+
+    pub(crate) fn collect_warnings(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for warning in self
+            .state_payload_warning
+            .iter()
+            .chain(self.audit_warnings.iter())
+            .chain(self.kb_sync_warnings.iter())
+        {
+            if !out.contains(warning) {
+                out.push(warning.clone());
+            }
+        }
+        out
+    }
+
+    pub(crate) fn refresh_state_payload_warning(&mut self) {
+        self.state_payload_warning =
+            match check_payload_gate("Workflow state", &self.detail, GateAction::WarnOnly) {
+                PayloadGate::Ok => None,
+                PayloadGate::Warn(msg) | PayloadGate::Exceeded(msg) => Some(msg),
+            };
+    }
+
+    pub(crate) fn set_kb_sync_warnings(&mut self, warnings: Vec<String>) -> bool {
+        let had_warnings = self.has_warnings();
+        self.kb_sync_warnings = warnings;
+        had_warnings != self.has_warnings()
+    }
+
     pub(crate) fn snapshot_state(&self) -> ReviewWorkflowState {
         ReviewWorkflowState {
             detail: self.detail.clone(),
             phase: self.derive_phase(),
             models: self.models.clone(),
-            warnings: Vec::new(),
+            warnings: self.collect_warnings(),
         }
     }
 
@@ -268,7 +301,7 @@ impl ReviewWorkflow {
             added_lines: self.added_lines,
             deleted_lines: self.deleted_lines,
             audit_summary,
-            has_warnings: false,
+            has_warnings: self.has_warnings(),
         }
     }
 
@@ -277,41 +310,14 @@ impl ReviewWorkflow {
         if let Some(latest) = &self.detail.latest_audit {
             audits.push(latest.clone());
         }
-        let mut payload = KbReviewSyncPayload {
+        KbReviewSyncPayload {
             review: self.detail.review.clone(),
             file_count: self.file_count,
             added_lines: self.added_lines,
             deleted_lines: self.deleted_lines,
             revisions: self.revision_history.clone(),
             audits,
-        };
-        if exceeds_kb_payload_limit(&payload) {
-            for audit in &mut payload.audits {
-                for finding in &mut audit.findings {
-                    trim_field(&mut finding.code_snippet, TRIMMED_SNIPPET_BYTES);
-                    finding.references.clear();
-                }
-            }
         }
-        if exceeds_kb_payload_limit(&payload) {
-            for audit in &mut payload.audits {
-                for finding in &mut audit.findings {
-                    trim_field(&mut finding.body_md, TRIMMED_PROSE_BYTES);
-                    trim_field(&mut finding.trigger_md, TRIMMED_PROSE_BYTES);
-                    trim_field(&mut finding.suggested_fix_md, TRIMMED_PROSE_BYTES);
-                    trim_field(&mut finding.verifier_note, TRIMMED_PROSE_BYTES);
-                    trim_field(&mut finding.dispute_note, TRIMMED_PROSE_BYTES);
-                    trim_field(&mut finding.main_agent_note, TRIMMED_PROSE_BYTES);
-                }
-            }
-        }
-        if exceeds_kb_payload_limit(&payload) && payload.audits.len() > 1 {
-            // Prior audits are already stored idempotently in krakozhia-kb; keep only the latest audit.
-            if let Some(last) = payload.audits.pop() {
-                payload.audits = vec![last];
-            }
-        }
-        payload
     }
 
     pub(crate) fn enqueue_audit(&mut self, now: DateTime<Utc>, req: EnqueueAuditRequest) {
@@ -442,6 +448,7 @@ impl ReviewWorkflow {
                 })
                 .cloned()
         };
+        self.audit_warnings.clear();
         self.enqueue_audit(
             now,
             EnqueueAuditRequest {
@@ -452,6 +459,7 @@ impl ReviewWorkflow {
                 depth,
             },
         );
+        self.refresh_state_payload_warning();
     }
 
     pub(crate) fn apply_submit_dispute(&mut self, now: DateTime<Utc>, input: SubmitDisputeInput) {
@@ -476,6 +484,7 @@ impl ReviewWorkflow {
         latest.audit.status = ReviewAuditStatus::AwaitingHuman;
         latest.audit.updated_at = now;
         self.detail.review.updated_at = now;
+        self.refresh_state_payload_warning();
         self.kb_sync_needed = true;
     }
 
@@ -532,17 +541,8 @@ impl ReviewWorkflow {
         };
         latest.audit.updated_at = now;
         self.detail.review.updated_at = now;
+        self.refresh_state_payload_warning();
         self.kb_sync_needed = true;
-    }
-}
-
-fn exceeds_kb_payload_limit(payload: &KbReviewSyncPayload) -> bool {
-    serde_json::to_vec(payload).is_ok_and(|buf| buf.len() > MAX_KB_SYNC_PAYLOAD_BYTES)
-}
-
-fn trim_field(value: &mut String, max_bytes: usize) {
-    if value.len() > max_bytes {
-        *value = truncate_utf8(value, max_bytes).to_string();
     }
 }
 

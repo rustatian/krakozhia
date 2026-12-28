@@ -1,5 +1,6 @@
 //! Entity workflow `ReviewWorkflow` with in-process audit pass execution and trusted KB history sync.
 
+pub(crate) mod payload_gate;
 pub(crate) mod render;
 mod state;
 #[cfg(test)]
@@ -29,6 +30,7 @@ use temporalio_sdk::{
     WorkflowTermination,
 };
 
+use self::payload_gate::{GateAction, PayloadGate, check_payload_gate};
 use self::state::{AuditedSnapshotBaseline, EnqueueAuditRequest};
 use crate::audit_pass::{TemporalAuditOps, execute_audit_pass};
 use crate::kb_sync::KbSyncActivities;
@@ -54,6 +56,9 @@ pub struct ReviewWorkflow {
     pub(crate) last_audited_baseline: Option<AuditedSnapshotBaseline>,
     pub(crate) pending_audit: Option<AuditPassWorkflowInput>,
     pub(crate) kb_sync_needed: bool,
+    pub(crate) audit_warnings: Vec<String>,
+    pub(crate) state_payload_warning: Option<String>,
+    pub(crate) kb_sync_warnings: Vec<String>,
     pub(crate) active_cancel: Option<WorkflowCancellationToken>,
     pub(crate) cancel_reason: String,
     pub(crate) next_finding_id: i64,
@@ -254,6 +259,9 @@ impl ReviewWorkflow {
             last_audited_baseline: None,
             pending_audit: None,
             kb_sync_needed: false,
+            audit_warnings: Vec::new(),
+            state_payload_warning: None,
+            kb_sync_warnings: Vec::new(),
             active_cancel: None,
             cancel_reason: String::new(),
             next_finding_id: 1,
@@ -273,6 +281,7 @@ impl ReviewWorkflow {
                 depth: input.depth,
             },
         );
+        wf.refresh_state_payload_warning();
         wf
     }
 }
@@ -297,51 +306,87 @@ async fn run_inlined_audit_pass(
         ctx,
         cancel: audit_cancel,
     };
-    let output = execute_audit_pass(&ops, &audit_input).await;
+    let execution = execute_audit_pass(&ops, &audit_input).await;
 
     ctx.state_mut(|s| {
         s.active_cancel = None;
     });
 
     let now = system_time_to_utc(ctx.workflow_time());
-    if output.cancelled && ctx.cancellation_token().is_cancelled() {
+    if execution.output.cancelled && ctx.cancellation_token().is_cancelled() {
         return Err(WorkflowTermination::cancelled());
     }
-    ctx.state_mut(|s| s.finalize_audit_results(&snapshot_key, output, now));
+    ctx.state_mut(|s| {
+        s.finalize_audit_results(&snapshot_key, execution.output, execution.warnings, now)
+    });
     Ok(())
+}
+
+fn kb_sync_activity_options(ctx: &WorkflowContext<ReviewWorkflow>) -> ActivityOptions {
+    ActivityOptions::with_close_timeouts(ActivityCloseTimeouts::ScheduleAndStartToClose {
+        schedule_to_close: KB_SYNC_SCHEDULE_TO_CLOSE,
+        start_to_close: KB_SYNC_START_TO_CLOSE,
+    })
+    .cancellation_token(ctx.cancellation_token())
+    .cancellation_type(ActivityCancellationType::TryCancel)
+    .retry_policy(
+        RetryPolicy::builder()
+            .initial_interval(Duration::from_secs(2))
+            .backoff_coefficient(2.0)
+            .maximum_interval(Duration::from_secs(30))
+            .maximum_attempts(KB_SYNC_MAX_ATTEMPTS)
+            .non_retryable_error_types(vec![ERR_TYPE_INVALID_INPUT.to_string()])
+            .build(),
+    )
+    .build()
 }
 
 async fn run_kb_sync(ctx: &mut WorkflowContext<ReviewWorkflow>) -> WorkflowResult<()> {
     let payload = ctx.state(ReviewWorkflow::build_kb_sync_payload);
-    let opts =
-        ActivityOptions::with_close_timeouts(ActivityCloseTimeouts::ScheduleAndStartToClose {
-            schedule_to_close: KB_SYNC_SCHEDULE_TO_CLOSE,
-            start_to_close: KB_SYNC_START_TO_CLOSE,
-        })
-        .cancellation_token(ctx.cancellation_token())
-        .cancellation_type(ActivityCancellationType::TryCancel)
-        .retry_policy(
-            RetryPolicy::builder()
-                .initial_interval(Duration::from_secs(2))
-                .backoff_coefficient(2.0)
-                .maximum_interval(Duration::from_secs(30))
-                .maximum_attempts(KB_SYNC_MAX_ATTEMPTS)
-                .non_retryable_error_types(vec![ERR_TYPE_INVALID_INPUT.to_string()])
-                .build(),
-        )
-        .build();
+    let mut warnings = Vec::new();
+    let run_activity = match check_payload_gate("KB sync", &payload, GateAction::SkipActivity) {
+        PayloadGate::Ok => true,
+        PayloadGate::Warn(msg) => {
+            warnings.push(msg);
+            true
+        }
+        PayloadGate::Exceeded(msg) => {
+            warnings.push(msg);
+            false
+        }
+    };
 
-    if let Err(err) = ctx
-        .execute_activity(KbSyncActivities::sync_review_to_kb, payload, opts)
-        .await
-    {
-        if ctx.cancellation_token().is_cancelled() || err.as_cancelled().is_some() {
-            return Err(WorkflowTermination::cancelled());
+    if !warnings.is_empty() && !ctx.is_replaying() {
+        for warning in &warnings {
+            tracing::warn!(%warning, "krakozhia-kb review sync payload gate triggered");
         }
-        // KB sync is best-effort so a brief KB restart never blocks a review; the next event heals it.
-        if !ctx.is_replaying() {
-            tracing::warn!(error = %err, "krakozhia-kb review sync failed after retries");
+    }
+
+    if run_activity {
+        let opts = kb_sync_activity_options(ctx);
+        if let Err(err) = ctx
+            .execute_activity(KbSyncActivities::sync_review_to_kb, payload, opts)
+            .await
+        {
+            if ctx.cancellation_token().is_cancelled() || err.as_cancelled().is_some() {
+                return Err(WorkflowTermination::cancelled());
+            }
+            // KB sync is non-blocking so a brief KB outage never blocks a review.
+            if !ctx.is_replaying() {
+                tracing::warn!(error = %err, "krakozhia-kb review sync failed");
+            }
+            let msg = if ctx.state(ReviewWorkflow::is_closed) {
+                "KB sync failed while closing review. Review state in Temporal is complete, but krakozhia-kb is stale."
+            } else {
+                "KB sync failed. Review state stays in Temporal and will retry on the next update."
+            };
+            warnings.push(msg.to_string());
         }
+    }
+
+    let memo_changed = ctx.state_mut(|s| s.set_kb_sync_warnings(warnings));
+    if memo_changed {
+        sync_memo(ctx);
     }
     Ok(())
 }

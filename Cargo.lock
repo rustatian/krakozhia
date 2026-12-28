@@ -1914,6 +1914,7 @@ dependencies = [
  "futures",
  "krakozhia-protocol",
  "reqwest",
+ "serde",
  "serde_json",
  "temporalio-common",
  "temporalio-macros",

@@ -21,6 +21,7 @@ use krakozhia_protocol::temporal::{
 
 pub(crate) use self::ops::{AuditOpError, AuditOps, TemporalAuditOps};
 use self::tracker::{NodeSpec, PassRunTracker, StepTimes, verifier_label, verifier_node_key};
+use crate::review::payload_gate::{GateAction, PayloadGate, check_payload_gate};
 use crate::review::render::{
     apply_deduplication_output, apply_verifier_batch_verdicts, build_audit_summary,
     finalize_and_rank_findings,
@@ -41,6 +42,14 @@ struct ReviewStageResult {
 #[derive(Default)]
 struct DedupStageResult {
     cancelled: bool,
+    warning: Option<String>,
+}
+
+/// Complete output and operator warnings from one in-process audit pass.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct AuditPassExecution {
+    pub(crate) output: AuditPassWorkflowOutput,
+    pub(crate) warnings: Vec<String>,
 }
 
 #[derive(Default)]
@@ -48,6 +57,7 @@ struct VerifyStageResult {
     all_batches_failed: bool,
     error_message: String,
     cancelled: bool,
+    warnings: Vec<String>,
 }
 
 /// Deterministic verifier batch containing at most 3 findings grouped by file path.
@@ -117,7 +127,7 @@ fn should_use_general_fast_path(gate: &AuditManifestGate, depth: ReviewDepth) ->
 pub(crate) async fn execute_audit_pass<O: AuditOps>(
     ops: &O,
     input: &AuditPassWorkflowInput,
-) -> AuditPassWorkflowOutput {
+) -> AuditPassExecution {
     let ctx = &input.ctx;
     let tracker = RefCell::new(PassRunTracker::new(
         ctx.audit_id.clone(),
@@ -127,13 +137,16 @@ pub(crate) async fn execute_audit_pass<O: AuditOps>(
     let cancelled = ops.is_cancelled() || stage.cancelled;
 
     if let Some(planner_error) = stage.planner_error {
-        return AuditPassWorkflowOutput {
-            runs: tracker.into_inner().runs,
-            error_message: planner_error,
-            any_failed: true,
-            next_finding_id: input.next_finding_id.max(1),
-            cancelled,
-            ..Default::default()
+        return AuditPassExecution {
+            output: AuditPassWorkflowOutput {
+                runs: tracker.into_inner().runs,
+                error_message: planner_error,
+                any_failed: true,
+                next_finding_id: input.next_finding_id.max(1),
+                cancelled,
+                ..Default::default()
+            },
+            warnings: Vec::new(),
         };
     }
 
@@ -153,69 +166,89 @@ pub(crate) async fn execute_audit_pass<O: AuditOps>(
         } else {
             String::new()
         };
-        return AuditPassWorkflowOutput {
-            runs: tracker.into_inner().runs,
-            findings: if cancelled {
-                Vec::new()
-            } else {
-                assembled.findings
+        return AuditPassExecution {
+            output: AuditPassWorkflowOutput {
+                runs: tracker.into_inner().runs,
+                findings: if cancelled {
+                    Vec::new()
+                } else {
+                    assembled.findings
+                },
+                summary_md: String::new(),
+                error_message,
+                any_succeeded,
+                any_failed,
+                next_finding_id: assembled.next_finding_id,
+                cancelled,
             },
-            summary_md: String::new(),
-            error_message,
-            any_succeeded,
-            any_failed,
-            next_finding_id: assembled.next_finding_id,
-            cancelled,
+            warnings: Vec::new(),
         };
     }
 
+    let mut warnings = Vec::new();
     let dedup = run_dedup_stage(ops, ctx, &tracker, &mut assembled.findings).await;
+    if let Some(warning) = dedup.warning {
+        warnings.push(warning);
+    }
     if dedup.cancelled || ops.is_cancelled() {
-        return AuditPassWorkflowOutput {
-            runs: tracker.into_inner().runs,
-            findings: Vec::new(),
-            next_finding_id: assembled.next_finding_id,
-            cancelled: true,
-            ..Default::default()
+        return AuditPassExecution {
+            output: AuditPassWorkflowOutput {
+                runs: tracker.into_inner().runs,
+                findings: Vec::new(),
+                next_finding_id: assembled.next_finding_id,
+                cancelled: true,
+                ..Default::default()
+            },
+            warnings: Vec::new(),
         };
     }
 
     let verify = run_verify_stage(ops, ctx, &tracker, &mut assembled.findings).await;
+    warnings.extend(verify.warnings);
     if verify.cancelled || ops.is_cancelled() {
-        return AuditPassWorkflowOutput {
-            runs: tracker.into_inner().runs,
-            findings: Vec::new(),
-            next_finding_id: assembled.next_finding_id,
-            cancelled: true,
-            ..Default::default()
+        return AuditPassExecution {
+            output: AuditPassWorkflowOutput {
+                runs: tracker.into_inner().runs,
+                findings: Vec::new(),
+                next_finding_id: assembled.next_finding_id,
+                cancelled: true,
+                ..Default::default()
+            },
+            warnings: Vec::new(),
         };
     }
 
     if verify.all_batches_failed {
-        return AuditPassWorkflowOutput {
-            runs: tracker.into_inner().runs,
-            findings: assembled.findings,
-            summary_md: String::new(),
-            error_message: verify.error_message,
-            any_succeeded: false,
-            any_failed: true,
-            next_finding_id: assembled.next_finding_id,
-            cancelled: false,
+        return AuditPassExecution {
+            output: AuditPassWorkflowOutput {
+                runs: tracker.into_inner().runs,
+                findings: assembled.findings,
+                summary_md: String::new(),
+                error_message: verify.error_message,
+                any_succeeded: false,
+                any_failed: true,
+                next_finding_id: assembled.next_finding_id,
+                cancelled: false,
+            },
+            warnings,
         };
     }
 
     finalize_and_rank_findings(&mut assembled.findings, ops.now());
     let summary_md = build_audit_summary(&assembled.findings);
 
-    AuditPassWorkflowOutput {
-        runs: tracker.into_inner().runs,
-        findings: assembled.findings,
-        summary_md,
-        error_message: String::new(),
-        any_succeeded: true,
-        any_failed,
-        next_finding_id: assembled.next_finding_id,
-        cancelled: false,
+    AuditPassExecution {
+        output: AuditPassWorkflowOutput {
+            runs: tracker.into_inner().runs,
+            findings: assembled.findings,
+            summary_md,
+            error_message: verify.error_message,
+            any_succeeded: true,
+            any_failed,
+            next_finding_id: assembled.next_finding_id,
+            cancelled: false,
+        },
+        warnings,
     }
 }
 
@@ -256,20 +289,40 @@ async fn run_dedup_stage<O: AuditOps>(
         return DedupStageResult::default();
     }
 
+    let dedup_input = DeduplicateInput {
+        ctx: ctx.clone(),
+        findings: findings.to_vec(),
+    };
+    let warning = match check_payload_gate("Deduplicator", &dedup_input, GateAction::SkipActivity) {
+        PayloadGate::Ok => None,
+        PayloadGate::Warn(msg) => Some(msg),
+        PayloadGate::Exceeded(msg) => {
+            emit_progress(ops, tracker, |t, now| {
+                t.mark_skipped(
+                    ReviewStep::Deduplicator,
+                    "payload exceeds 1.50 MiB gate",
+                    now,
+                );
+                t.progress(true)
+            });
+            return DedupStageResult {
+                cancelled: false,
+                warning: Some(msg),
+            };
+        }
+    };
+
     emit_progress(ops, tracker, |t, now| {
         t.mark_running(ReviewStep::Deduplicator, "Deduplicating findings", now)
     });
 
-    match ops
-        .deduplicate_findings(DeduplicateInput {
-            ctx: ctx.clone(),
-            findings: findings.to_vec(),
-        })
-        .await
-    {
+    match ops.deduplicate_findings(dedup_input).await {
         Ok(out) => {
             if ops.is_cancelled() {
-                return DedupStageResult { cancelled: true };
+                return DedupStageResult {
+                    cancelled: true,
+                    warning: None,
+                };
             }
             let at = ops.now();
             if let DeduplicateOutcome::Succeeded { output: dedup, .. } = &out {
@@ -277,15 +330,24 @@ async fn run_dedup_stage<O: AuditOps>(
             }
             let progress = tracker.borrow_mut().record_dedup(&out, at);
             ops.emit_progress(progress);
-            DedupStageResult { cancelled: false }
+            DedupStageResult {
+                cancelled: false,
+                warning,
+            }
         }
-        Err(AuditOpError::Cancelled) => DedupStageResult { cancelled: true },
+        Err(AuditOpError::Cancelled) => DedupStageResult {
+            cancelled: true,
+            warning: None,
+        },
         Err(AuditOpError::Failed(error)) => {
             // Deduplication failure is non-fatal: continue directly to verification with all findings.
             emit_progress(ops, tracker, |t, now| {
                 t.mark_failed(ReviewStep::Deduplicator, &error, StepTimes::default(), now)
             });
-            DedupStageResult { cancelled: false }
+            DedupStageResult {
+                cancelled: false,
+                warning,
+            }
         }
     }
 }
@@ -317,6 +379,9 @@ async fn run_verify_stage<O: AuditOps>(
         .collect();
 
     let mut completed: Vec<CompletedVerifierBatch> = Vec::with_capacity(pending.len());
+    let mut warnings: Vec<String> = Vec::new();
+    let mut gated_batches = 0usize;
+
     while !pending.is_empty() {
         if ops.is_cancelled() {
             return VerifyStageResult {
@@ -328,10 +393,40 @@ async fn run_verify_stage<O: AuditOps>(
         let rest = pending.split_off(split_at);
         let wave = std::mem::replace(&mut pending, rest);
 
-        for item in &wave {
-            let key = verifier_node_key(item.plan.batch_index);
-            let label = verifier_label(item.plan.batch_index);
-            let stage_msg = format!("Verifying batch #{}", item.plan.batch_index);
+        let mut runnable = Vec::with_capacity(wave.len());
+        for item in wave {
+            let batch_index = item.plan.batch_index;
+            let key = verifier_node_key(batch_index);
+            let label = verifier_label(batch_index);
+            let batch_input = VerifyBatchInput {
+                ctx: ctx.clone(),
+                batch_index,
+                findings: item.findings,
+            };
+            let gate_label = format!("Verifier batch #{batch_index}");
+            match check_payload_gate(&gate_label, &batch_input, GateAction::SkipActivity) {
+                PayloadGate::Ok => {}
+                PayloadGate::Warn(msg) => warnings.push(msg),
+                PayloadGate::Exceeded(msg) => {
+                    gated_batches += 1;
+                    warnings.push(msg);
+                    emit_progress(ops, tracker, |t, now| {
+                        t.mark_skipped_key(
+                            NodeSpec {
+                                key: &key,
+                                step: ReviewStep::Verifier,
+                                label: &label,
+                            },
+                            "payload exceeds 1.50 MiB gate",
+                            now,
+                        );
+                        t.progress(true)
+                    });
+                    mark_batch_unverified(findings, &item.plan.finding_ids, ops.now());
+                    continue;
+                }
+            }
+            let stage_msg = format!("Verifying batch #{batch_index}");
             emit_progress(ops, tracker, |t, now| {
                 t.mark_running_key(
                     NodeSpec {
@@ -343,18 +438,13 @@ async fn run_verify_stage<O: AuditOps>(
                     now,
                 )
             });
+            runnable.push((item.plan, batch_input));
         }
 
-        let futs = wave.into_iter().map(|item| async move {
-            let batch_index = item.plan.batch_index;
-            let finding_count = item.findings.len();
-            let res = ops
-                .verify_findings(VerifyBatchInput {
-                    ctx: ctx.clone(),
-                    batch_index,
-                    findings: item.findings,
-                })
-                .await;
+        let futs = runnable.into_iter().map(|(plan, batch_input)| async move {
+            let batch_index = plan.batch_index;
+            let finding_count = batch_input.findings.len();
+            let res = ops.verify_findings(batch_input).await;
             let outcome = match res {
                 Ok(out) => Some(out),
                 Err(AuditOpError::Cancelled) => None,
@@ -370,10 +460,7 @@ async fn run_verify_stage<O: AuditOps>(
                     t.record_verifier_batch(batch_index, finding_count, out, now)
                 });
             }
-            CompletedVerifierBatch {
-                plan: item.plan,
-                outcome,
-            }
+            CompletedVerifierBatch { plan, outcome }
         });
 
         let wave_done = join_all(futs).await;
@@ -411,7 +498,7 @@ async fn run_verify_stage<O: AuditOps>(
         }
     }
 
-    if succeeded_batches == 0 {
+    if succeeded_batches == 0 && gated_batches == 0 {
         return VerifyStageResult {
             all_batches_failed: true,
             error_message: if first_error.is_empty() {
@@ -420,10 +507,15 @@ async fn run_verify_stage<O: AuditOps>(
                 first_error
             },
             cancelled: false,
+            warnings,
         };
     }
 
-    VerifyStageResult::default()
+    VerifyStageResult {
+        error_message: first_error,
+        warnings,
+        ..Default::default()
+    }
 }
 
 fn mark_batch_unverified(findings: &mut [ReviewFinding], ids: &[i64], now: DateTime<Utc>) {
