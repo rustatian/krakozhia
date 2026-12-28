@@ -10,7 +10,7 @@ use crate::cli::decode_structured_json;
 use crate::progress::ActivityRuntime;
 use crate::review::{
     build_deterministic_fallback_steps, build_planner_prompt, planner_output_schema_json,
-    should_use_general_fast_path, validate_plan_to_steps,
+    validate_plan_to_steps,
 };
 use crate::runner::{CliJobHandle, CliRunOutcome, ExecutionTimes, JobSetup, prepare_cli_job};
 
@@ -22,7 +22,7 @@ pub async fn run_plan_review<R: ActivityRuntime>(
     rt: R,
     input: PlanReviewInput,
 ) -> Result<PlanOutcome, ActivityError> {
-    if should_use_general_fast_path(&input.ctx.gate, input.ctx.depth) {
+    if input.ctx.gate.tiny_diff {
         let now = Utc::now();
         return Ok(PlanOutcome {
             summary: "General fast path".to_string(),
@@ -67,9 +67,8 @@ pub async fn run_plan_review<R: ActivityRuntime>(
 
     let valid = match decode_structured_json::<AuditPlan>(&final_text)
         .map_err(|e| format!("{e}: {final_text}"))
-        .and_then(|plan| {
-            validate_plan_to_steps(&plan, &job.ctx.gate, job.ctx.depth, &job.ws.staged_skills)
-        }) {
+        .and_then(|plan| validate_plan_to_steps(&plan, &job.ctx.gate, &job.ws.staged_skills))
+    {
         Ok(valid) => valid,
         Err(err) => return job.finish_output_error(&err, times, fallback_outcome).await,
     };
@@ -94,7 +93,6 @@ fn fallback_outcome<R: ActivityRuntime>(
     let plan = build_deterministic_fallback_steps(
         &job.ctx.gate,
         job.ctx.mode,
-        job.ctx.depth,
         &job.ws.staged_skills,
         &error,
     );

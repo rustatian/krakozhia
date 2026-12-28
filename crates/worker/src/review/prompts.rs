@@ -3,14 +3,14 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
-use krakozhia_protocol::audit::{ReviewDepth, SpecialistLens};
+use krakozhia_protocol::audit::SpecialistLens;
 use krakozhia_protocol::sanitize_inline;
 use krakozhia_protocol::skill::SkillsBundleEntry;
 use krakozhia_protocol::temporal::AuditManifestGate;
 
 use super::lenses::{
-    AUDIT_REVIEW_RULES, DEDUPLICATOR_RULES, PLANNER_RULES, SPECIALIST_LENS_CATALOG,
-    SPECIALIST_REVIEW_RULES, VERIFIER_RULES, max_active_lenses, spec_for_lens,
+    AUDIT_REVIEW_RULES, DEDUPLICATOR_RULES, MAX_SPECIALIST_LENSES, PLANNER_RULES,
+    SPECIALIST_LENS_CATALOG, SPECIALIST_REVIEW_RULES, VERIFIER_RULES, spec_for_lens,
 };
 use super::plan::MAX_FOCUS_BULLETS_PER_LENS;
 
@@ -28,7 +28,6 @@ pub struct AuditPromptInput {
     pub base_sha: String,
     pub revision: i32,
     pub base_revision: i32,
-    pub depth: ReviewDepth,
     pub snapshot_dir: String,
     pub delta_patch_path: String,
     pub review_json_path: String,
@@ -132,7 +131,7 @@ pub fn build_planner_prompt(
     let mut out = String::new();
     let is_delta =
         input.base_revision > 0 && gate.has_delta && !gate.delta_touched_paths.is_empty();
-    let max_lenses = max_active_lenses(input.depth);
+    let max_lenses = MAX_SPECIALIST_LENSES;
     if is_delta {
         let _ = writeln!(
             out,
@@ -154,12 +153,8 @@ pub fn build_planner_prompt(
     write_audit_metadata(&mut out, input);
     let _ = writeln!(
         out,
-        "\n## Diff Summary\n\n- Review depth: {}\n- Non-doc changed files: {}\n- Branch changed lines: {}\n- Delta changed lines: {}\n- Docs/config-only: {}\n- Max active lenses: {max_lenses}",
-        input.depth.as_str(),
-        gate.non_doc_files,
-        gate.changed_lines,
-        gate.delta_changed_lines,
-        gate.docs_only
+        "\n## Diff Summary\n\n- Non-doc changed files: {}\n- Branch changed lines: {}\n- Delta changed lines: {}\n- Docs/config-only: {}\n- Max active lenses: {max_lenses}",
+        gate.non_doc_files, gate.changed_lines, gate.delta_changed_lines, gate.docs_only
     );
     let (heading, paths, total_paths) = if is_delta {
         (
@@ -303,12 +298,7 @@ fn write_audit_metadata(out: &mut String, input: &AuditPromptInput) {
             sanitize_inline(&input.base_sha, None)
         );
     }
-    let _ = writeln!(
-        out,
-        "- Revision: {} (depth: {})",
-        input.revision,
-        input.depth.as_str()
-    );
+    let _ = writeln!(out, "- Revision: {}", input.revision);
     let _ = writeln!(
         out,
         "- Materialized snapshot (read-only): {}",
@@ -367,7 +357,6 @@ mod tests {
             branch: "feat/`x`\n## Branch".to_string(),
             base_ref: "main".to_string(),
             revision: 1,
-            depth: ReviewDepth::Standard,
             ..Default::default()
         };
         let gate = AuditManifestGate {
@@ -408,7 +397,6 @@ mod tests {
             project: "proj".to_string(),
             revision: 2,
             base_revision: 1,
-            depth: ReviewDepth::Deep,
             delta_patch_path: "/work/job/delta.patch".to_string(),
             prior_decisions_path: "/work/job/PRIOR_DECISIONS.md".to_string(),
             ..Default::default()
@@ -425,7 +413,7 @@ mod tests {
         assert!(delta_planner.contains("## Delta Changed Files"));
         assert!(delta_planner.contains("`new_delta.rs`"));
         assert!(!delta_planner.contains("`old_rev1.rs`"));
-        assert!(delta_planner.contains("Max active lenses: 5"));
+        assert!(delta_planner.contains("Max active lenses: 4"));
 
         let dedup =
             build_deduplicator_prompt(&delta_input, Path::new("/work/RAW_FINDINGS.json"), 4);

@@ -1,4 +1,4 @@
-//! Stateless `rmcp` Streamable HTTP MCP server exposing 8 knowledge base tools.
+//! Stateless `rmcp` Streamable HTTP MCP server exposing 11 knowledge base tools.
 
 use std::sync::Arc;
 
@@ -22,7 +22,7 @@ use crate::StoreError;
 use crate::http::{AppState, MAX_HTTP_BODY_BYTES};
 use crate::store::kb::normalize_optional_trimmed;
 
-/// MCP server handler exposing 8 knowledge base tools.
+/// MCP server handler exposing 11 knowledge base tools.
 #[derive(Clone)]
 pub struct KbMcpServer {
     state: AppState,
@@ -187,7 +187,7 @@ impl KbMcpServer {
 
     #[tool(
         name = "kb_get_review",
-        description = "Fetch the complete persisted history of a code review (revisions, audits, runs, findings, verifier notes, and disputes) by review_id."
+        description = "Fetch the complete persisted history of a code review (revisions, audits, runs, findings, and verifier notes) by review_id."
     )]
     async fn kb_get_review(
         &self,
@@ -198,7 +198,7 @@ impl KbMcpServer {
 
     #[tool(
         name = "kb_search_reviews",
-        description = "Search persisted review findings, verifier rejections, and dispute proofs using hybrid vector and lexical ranking with optional project, category, severity, verification_status, and node_key filters."
+        description = "Search persisted review findings and verifier rejections using hybrid vector and lexical ranking with optional project, category, severity, verification_status, and node_key filters."
     )]
     async fn kb_search_reviews(
         &self,
@@ -209,7 +209,7 @@ impl KbMcpServer {
 
     #[tool(
         name = "kb_review_stats",
-        description = "Compute code review resolution rate, verifier dismissal rate, dispute escape rate, and mean revisions to approval grouped by project, lens, category, and severity."
+        description = "Compute code review resolution rate, verifier dismissal rate, and mean revisions to approval grouped by project, lens, category, and severity."
     )]
     async fn kb_review_stats(
         &self,

@@ -1,19 +1,18 @@
 //! State transitions, audit progress updates, phase derivation, memo summaries, and KB sync payload assembly.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use chrono::{DateTime, Utc};
 use krakozhia_protocol::audit::{
     ReviewAudit, ReviewAuditDetailResponse, ReviewAuditMode, ReviewAuditRunStatus,
-    ReviewAuditStatus, ReviewAuditSummary, ReviewDepth,
+    ReviewAuditStatus, ReviewAuditSummary,
 };
 use krakozhia_protocol::finding::{FindingVerificationStatus, ReviewFindingHumanDecision};
 use krakozhia_protocol::kb::KbReviewSyncPayload;
 use krakozhia_protocol::review::{ReviewRevision, ReviewRevisionInfo, ReviewStatus, ReviewSummary};
 use krakozhia_protocol::temporal::{
     AuditManifestGate, CancelAuditInput, PushRevisionInput, REVIEW_MEMO_KEY, ReviewActivityContext,
-    ReviewPhase, ReviewWorkflowState, SubmitDisputeInput, SubmitFixPlanInput,
-    UpdateReviewStatusInput,
+    ReviewPhase, ReviewWorkflowState, SubmitFixPlanInput, UpdateReviewStatusInput,
 };
 use temporalio_common::MemoValue;
 use temporalio_sdk::SyncWorkflowContext;
@@ -36,7 +35,6 @@ pub(crate) struct EnqueueAuditRequest {
     pub base: Option<AuditedSnapshotBaseline>,
     pub prior_decisions_md: String,
     pub gate: AuditManifestGate,
-    pub depth: ReviewDepth,
 }
 
 impl ReviewWorkflow {
@@ -172,7 +170,7 @@ impl ReviewWorkflow {
     pub(crate) fn derive_phase(&self) -> ReviewPhase {
         match self.detail.review.status {
             ReviewStatus::Approved => return ReviewPhase::Approved,
-            ReviewStatus::Open | ReviewStatus::ChangesRequested => {}
+            ReviewStatus::Open => {}
         }
         if self.pending_audit.is_some() {
             return ReviewPhase::Reviewing;
@@ -241,7 +239,6 @@ impl ReviewWorkflow {
         ReviewWorkflowState {
             detail: self.detail.clone(),
             phase: self.derive_phase(),
-            models: self.models.clone(),
             warnings: self.collect_warnings(),
         }
     }
@@ -268,7 +265,6 @@ impl ReviewWorkflow {
             let mut confirmed_count = 0i32;
             let mut dismissed_count = 0i32;
             let mut unverified_count = 0i32;
-            let mut disputed_count = 0i32;
             let mut approved_fix_count = 0i32;
             let mut fixed_count = 0i32;
             for f in &detail.findings {
@@ -281,7 +277,6 @@ impl ReviewWorkflow {
                     FindingVerificationStatus::VerifierDismissed
                     | FindingVerificationStatus::HumanDismissed => dismissed_count += 1,
                     FindingVerificationStatus::Unverified => unverified_count += 1,
-                    FindingVerificationStatus::Disputed => disputed_count += 1,
                     FindingVerificationStatus::Pending => {}
                 }
                 if f.human_decision == ReviewFindingHumanDecision::Approved {
@@ -302,7 +297,6 @@ impl ReviewWorkflow {
                 confirmed_count,
                 dismissed_count,
                 unverified_count,
-                disputed_count,
                 approved_fix_count,
                 fixed_count,
             }
@@ -348,7 +342,6 @@ impl ReviewWorkflow {
             review_id: self.detail.review.id.clone(),
             revision: self.detail.review.current_revision,
             mode,
-            depth: req.depth,
             base_revision,
             status: ReviewAuditStatus::Reviewing,
             summary_md: String::new(),
@@ -373,7 +366,6 @@ impl ReviewWorkflow {
             base_sha: self.detail.revision.base_sha.clone(),
             revision: self.detail.review.current_revision,
             mode,
-            depth: req.depth,
             base_revision,
             snapshot_key: req.snapshot_key,
             base_snapshot_key,
@@ -381,7 +373,6 @@ impl ReviewWorkflow {
             step_summary_md: self.detail.revision.step_summary_md.clone(),
             prior_decisions_md: req.prior_decisions_md,
             gate: req.gate,
-            models: self.models.clone(),
         };
         self.pending_audit = Some(AuditPassInput {
             ctx,
@@ -390,7 +381,6 @@ impl ReviewWorkflow {
     }
 
     pub(crate) fn apply_push_revision(&mut self, now: DateTime<Utc>, input: PushRevisionInput) {
-        let fixed_set: BTreeSet<i64> = input.fixed_finding_ids.iter().copied().collect();
         let next_rev = self.detail.review.current_revision + 1;
 
         if let Some(latest) = self.detail.latest_audit.take()
@@ -401,13 +391,14 @@ impl ReviewWorkflow {
         {
             self.audit_history.push(latest);
         }
-        if !fixed_set.is_empty() {
-            for prior in &mut self.audit_history {
-                for finding in &mut prior.findings {
-                    if fixed_set.contains(&finding.id) && finding.fixed_in_revision == 0 {
-                        finding.fixed_in_revision = next_rev;
-                        finding.updated_at = now;
-                    }
+        // Mark every prior approved finding as fixed when the next revision arrives.
+        for prior in &mut self.audit_history {
+            for finding in &mut prior.findings {
+                if finding.human_decision == ReviewFindingHumanDecision::Approved
+                    && finding.fixed_in_revision == 0
+                {
+                    finding.fixed_in_revision = next_rev;
+                    finding.updated_at = now;
                 }
             }
         }
@@ -415,15 +406,6 @@ impl ReviewWorkflow {
         let prior_decisions_md = render_prior_decisions_summary(&self.audit_history);
         let latest_prior_rev = self.audit_history.last().map_or(0, |a| a.audit.revision);
 
-        let title = input.title.trim();
-        if !title.is_empty() {
-            self.detail.review.title = title.to_string();
-        }
-        if let Some(models) = input.models {
-            self.models = models;
-        }
-        let depth = input.depth.unwrap_or(self.detail.review.depth);
-        self.detail.review.depth = depth;
         self.detail.review.current_revision = next_rev;
         self.detail.review.status = ReviewStatus::Open;
         self.detail.review.updated_at = now;
@@ -436,10 +418,8 @@ impl ReviewWorkflow {
             revision: next_rev,
             base_sha: input.base_sha,
             head_sha: input.head_sha.clone(),
-            summary_md: input.summary_md,
+            summary_md: String::new(),
             step_summary_md: input.step_summary_md.clone(),
-            snapshot_origin: input.snapshot_origin,
-            depth,
             created_at: now,
         };
         self.detail.revisions.push(ReviewRevisionInfo {
@@ -451,7 +431,7 @@ impl ReviewWorkflow {
         self.revision_history.push(revision.clone());
         self.detail.revision = revision;
 
-        let base = if input.force_full || !input.gate.has_delta {
+        let base = if !input.gate.has_delta {
             None
         } else {
             self.last_audited_baseline
@@ -469,35 +449,9 @@ impl ReviewWorkflow {
                 base,
                 prior_decisions_md,
                 gate: input.gate,
-                depth,
             },
         );
         self.refresh_state_payload_warning();
-    }
-
-    pub(crate) fn apply_submit_dispute(&mut self, now: DateTime<Utc>, input: SubmitDisputeInput) {
-        let Some(latest) = &mut self.detail.latest_audit else {
-            return;
-        };
-        let dispute_map: BTreeMap<i64, String> = input
-            .disputes
-            .into_iter()
-            .map(|d| (d.finding_id, d.note.trim().to_string()))
-            .collect();
-        for finding in &mut latest.findings {
-            let Some(note) = dispute_map.get(&finding.id) else {
-                continue;
-            };
-            finding.verification_status = FindingVerificationStatus::Disputed;
-            finding.dispute_note = note.clone();
-            finding.human_decision = ReviewFindingHumanDecision::Pending;
-            finding.updated_at = now;
-        }
-        latest.audit.status = ReviewAuditStatus::AwaitingHuman;
-        latest.audit.updated_at = now;
-        self.detail.review.updated_at = now;
-        self.refresh_state_payload_warning();
-        self.kb_sync_needed = true;
     }
 
     pub(crate) fn apply_submit_fix_plan(&mut self, now: DateTime<Utc>, input: SubmitFixPlanInput) {
@@ -521,9 +475,6 @@ impl ReviewWorkflow {
                 continue;
             }
             if approved_set.contains(&finding.id) {
-                if finding.verification_status == FindingVerificationStatus::Disputed {
-                    finding.verification_status = FindingVerificationStatus::Verified;
-                }
                 finding.human_decision = ReviewFindingHumanDecision::Approved;
                 finding.updated_at = now;
             } else if !approved_set.is_empty() {
@@ -577,8 +528,6 @@ fn cancel_audit_runs(latest: &mut ReviewAuditDetailResponse, reason: &str, now: 
 
 #[cfg(test)]
 mod tests {
-    use krakozhia_protocol::audit::ReviewDepth;
-    use krakozhia_protocol::review::SnapshotOrigin;
     use krakozhia_protocol::temporal::ReviewWorkflowInput;
 
     use super::*;
@@ -597,9 +546,7 @@ mod tests {
                 base_ref: "origin/main".to_string(),
                 base_sha: "aaa111".to_string(),
                 head_sha: "bbb222".to_string(),
-                snapshot_origin: SnapshotOrigin::Commit,
                 snapshot_key: "reviews/rev-canon-1/rev-1-1.tar.zst".to_string(),
-                depth: ReviewDepth::Standard,
                 file_count: 1,
                 added_lines: 2,
                 deleted_lines: 1,

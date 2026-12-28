@@ -4,53 +4,30 @@ use std::io::Write;
 use std::time::Duration;
 
 use anyhow::{Result, bail};
-use krakozhia_protocol::review::ReviewStatus;
 use krakozhia_protocol::temporal::{ReviewPhase, ReviewWorkflowState};
 use krakozhia_protocol::temporal_client::{ReviewTemporalClient, TemporalClientError};
 
-use super::duration::parse_duration;
 use super::{WatchArgs, parse_review_id};
 
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
 const MAX_RETRY_BACKOFF: Duration = Duration::from_secs(15);
 
-pub(super) async fn run_watch(
+pub(crate) async fn run_watch(
     args: WatchArgs,
     temporal: &ReviewTemporalClient,
     stdout: &mut (dyn Write + Send),
 ) -> Result<()> {
     let review_id = parse_review_id(&args.id)?;
-    let timeout = parse_duration(&args.timeout)?;
-    let result = poll_until(&review_id, temporal, timeout, |s| {
-        is_human_action_complete(s, args.ignore_approved)
-    })
-    .await?;
-
-    match result {
-        Some(state) => writeln!(stdout, "{}", serde_json::to_string_pretty(&state)?)?,
-        None => write_timeout_json(stdout, &review_id)?,
-    }
+    let state = poll_until(&review_id, temporal, is_actionable_for_agent).await?;
+    writeln!(stdout, "{}", serde_json::to_string_pretty(&state)?)?;
     Ok(())
 }
 
-pub(super) fn write_timeout_json(stdout: &mut (dyn Write + Send), review_id: &str) -> Result<()> {
-    writeln!(
-        stdout,
-        "{}",
-        serde_json::to_string_pretty(&serde_json::json!({
-            "phase": "timeout",
-            "review_id": review_id,
-        }))?
-    )?;
-    Ok(())
-}
-
-pub(super) fn is_human_action_complete(state: &ReviewWorkflowState, ignore_approved: bool) -> bool {
+pub(super) fn is_actionable_for_agent(state: &ReviewWorkflowState) -> bool {
     matches!(
         state.phase,
-        ReviewPhase::FixesApproved | ReviewPhase::Failed
-    ) || (state.phase == ReviewPhase::Approved && !ignore_approved)
-        || state.detail.review.status == ReviewStatus::ChangesRequested
+        ReviewPhase::FixesApproved | ReviewPhase::Approved | ReviewPhase::Failed
+    )
 }
 
 fn is_retryable_poll_error(err: &TemporalClientError) -> bool {
@@ -64,28 +41,20 @@ fn next_retry_backoff(current: Duration) -> Duration {
 pub(super) async fn poll_until(
     review_id: &str,
     temporal: &ReviewTemporalClient,
-    timeout: Option<Duration>,
     mut predicate: impl FnMut(&ReviewWorkflowState) -> bool,
-) -> Result<Option<ReviewWorkflowState>> {
-    let deadline = timeout.map(|d| tokio::time::Instant::now() + d);
+) -> Result<ReviewWorkflowState> {
     let mut retry_backoff = POLL_INTERVAL;
     loop {
-        if let Some(dl) = deadline
-            && tokio::time::Instant::now() >= dl
-        {
-            return Ok(None);
-        }
         let state_res = tokio::select! {
             biased;
             () = shutdown_signal() => bail!("watch interrupted"),
-            () = sleep_until_deadline(deadline) => return Ok(None),
             res = temporal.get_state(review_id) => res,
         };
-        let sleep_base = match state_res {
+        let sleep_dur = match state_res {
             Ok(state) => {
                 retry_backoff = POLL_INTERVAL;
                 if predicate(&state) {
-                    return Ok(Some(state));
+                    return Ok(state);
                 }
                 POLL_INTERVAL
             }
@@ -97,28 +66,11 @@ pub(super) async fn poll_until(
             Err(err) => return Err(err.into()),
         };
 
-        let sleep_dur = match deadline {
-            Some(dl) => {
-                let now = tokio::time::Instant::now();
-                if now >= dl {
-                    return Ok(None);
-                }
-                sleep_base.min(dl - now)
-            }
-            None => sleep_base,
-        };
         tokio::select! {
             biased;
             () = shutdown_signal() => bail!("watch interrupted"),
             () = tokio::time::sleep(sleep_dur) => {}
         }
-    }
-}
-
-async fn sleep_until_deadline(deadline: Option<tokio::time::Instant>) {
-    match deadline {
-        Some(dl) => tokio::time::sleep_until(dl).await,
-        None => std::future::pending().await,
     }
 }
 
@@ -145,7 +97,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn retry_backoff_and_error_classification_follow_schedule() {
+    fn actionable_phases_and_retry_backoff_match_contract() {
+        let cases = [
+            (ReviewPhase::Reviewing, false),
+            (ReviewPhase::AwaitingHuman, false),
+            (ReviewPhase::FixesApproved, true),
+            (ReviewPhase::Approved, true),
+            (ReviewPhase::Failed, true),
+        ];
+        for (phase, expected) in cases {
+            let state = ReviewWorkflowState {
+                phase,
+                ..Default::default()
+            };
+            assert_eq!(is_actionable_for_agent(&state), expected, "{phase}");
+        }
+
         assert!(is_retryable_poll_error(&TemporalClientError::Rpc(
             "connection reset".to_string()
         )));

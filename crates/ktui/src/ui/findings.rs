@@ -20,12 +20,11 @@ use krakozhia_protocol::finding::{
 use super::highlight::{CodeCardSpec, render_code_card};
 use super::markdown::{markdown_plain_excerpt, render_markdown_with_lang};
 use super::theme::{
-    BG_PANEL, Badge, FG_ACCENT, FG_ERROR, FG_PURPLE, FG_SUCCESS, FG_TEXT, FG_WARNING,
-    active_pill_style, border_style, compact_decision_badge, compact_severity_badge,
-    compact_verification_badge, decision_badge, focused_border_style, join_fitting_hints,
-    list_scroll_offset, muted_style, render_scrolled_lines, render_vertical_scrollbar,
-    sanitize_terminal_text, scroll_title_suffix, selected_style, severity_badge,
-    truncate_display_width, verification_badge, wrap_styled_lines,
+    BG_PANEL, Badge, FG_ACCENT, FG_PURPLE, FG_SUCCESS, FG_TEXT, FG_WARNING, active_pill_style,
+    border_style, compact_decision_badge, compact_severity_badge, compact_verification_badge,
+    decision_badge, focused_border_style, join_fitting_hints, list_scroll_offset, muted_style,
+    render_scrolled_lines, render_vertical_scrollbar, sanitize_terminal_text, scroll_title_suffix,
+    selected_style, severity_badge, truncate_display_width, verification_badge, wrap_styled_lines,
 };
 use super::{COMPACT_MAX_HEIGHT, COMPACT_MAX_WIDTH, RenderCache, WIDE_MIN_WIDTH};
 
@@ -484,7 +483,6 @@ const fn readable_verification_badge(status: FindingVerificationStatus) -> Badge
     let label = match status {
         FindingVerificationStatus::Verified => "VERIFIED",
         FindingVerificationStatus::Unverified => "UNVERIFIED",
-        FindingVerificationStatus::Disputed => "DISPUTED",
         FindingVerificationStatus::VerifierDismissed => "VERIFIER DISMISSED",
         FindingVerificationStatus::HumanDismissed => "HUMAN DISMISSED",
         FindingVerificationStatus::Pending => "PENDING",
@@ -675,7 +673,6 @@ fn build_finding_detail_lines(
         FG_PURPLE,
         &finding.verifier_note,
     );
-    push_md_section(&mut lines, "Dispute Proof", FG_ERROR, &finding.dispute_note);
 
     wrap_styled_lines(lines, width)
 }
@@ -721,7 +718,6 @@ fn finding_content_hash(finding: &ReviewFinding, audit_sent: bool) -> u64 {
     finding.trigger_md.hash(&mut hasher);
     finding.suggested_fix_md.hash(&mut hasher);
     finding.verifier_note.hash(&mut hasher);
-    finding.dispute_note.hash(&mut hasher);
     finding.references.len().hash(&mut hasher);
     for r in &finding.references {
         r.file_path.hash(&mut hasher);
@@ -836,16 +832,6 @@ fn render_queue_bar(
             Style::new().fg(FG_WARNING),
         ));
     }
-    if counts.disputed > 0 {
-        line1_spans.push(Span::styled(
-            if compact {
-                format!("d:{} ", counts.disputed)
-            } else {
-                format!("disp:{} ", counts.disputed)
-            },
-            Style::new().fg(FG_ERROR),
-        ));
-    }
     line1_spans.push(Span::styled(format!("({mode_note})"), muted_style()));
     let max_w = usize::from(area.width);
     let mut bounded_line1 = Vec::with_capacity(line1_spans.len());
@@ -920,7 +906,7 @@ mod tests {
         finding.verifier_note = "Confirmed at src/lib.rs:10".to_string();
         assert_ne!(base, finding_content_hash(&finding, false));
         let with_ver = finding_content_hash(&finding, false);
-        finding.dispute_note = "Test proves lock is released".to_string();
+        finding.verifier_note = "Updated proof at src/lib.rs:12".to_string();
         assert_ne!(with_ver, finding_content_hash(&finding, false));
     }
 }

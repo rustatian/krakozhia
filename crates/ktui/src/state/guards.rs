@@ -34,8 +34,7 @@ pub fn dismiss_finding_disabled_reason(finding: &ReviewFinding) -> Option<&'stat
     }
     match finding.verification_status {
         krakozhia_protocol::finding::FindingVerificationStatus::Verified
-        | krakozhia_protocol::finding::FindingVerificationStatus::Unverified
-        | krakozhia_protocol::finding::FindingVerificationStatus::Disputed => None,
+        | krakozhia_protocol::finding::FindingVerificationStatus::Unverified => None,
         krakozhia_protocol::finding::FindingVerificationStatus::VerifierDismissed
         | krakozhia_protocol::finding::FindingVerificationStatus::HumanDismissed => {
             Some("Selected finding is already dismissed.")
@@ -113,9 +112,6 @@ fn current_rev_audit_approve_block(
     }
     if is_blocking_audit_status(status) {
         return Some("Wait for the running audit before approving.");
-    }
-    if status == ReviewAuditStatus::FixesApproved {
-        return Some("Wait for the approved fixes revision before approving.");
     }
     None
 }
@@ -216,7 +212,7 @@ mod tests {
             ),
             make_finding(
                 10,
-                FindingVerificationStatus::Disputed,
+                FindingVerificationStatus::Verified,
                 ReviewFindingHumanDecision::Pending,
                 None,
                 0,
@@ -367,12 +363,12 @@ mod tests {
                 false,
             ),
             (
-                "fixes approved on current rev blocks approve",
+                "fixes approved on current rev allows approve",
                 ReviewStatus::Open,
                 2,
                 Some((2, ReviewAuditStatus::FixesApproved)),
-                Some("Wait for the approved fixes revision before approving."),
-                false,
+                None,
+                true,
             ),
             (
                 "stale audit on older rev does not block current rev",

@@ -11,12 +11,14 @@ async fn main() -> ExitCode {
     let temporal_task_queue = std::env::var("KRAKOZHIA_TEMPORAL_TASK_QUEUE").ok();
     let s3_endpoint = std::env::var("KRAKOZHIA_S3_ENDPOINT").ok();
     let mut stdout = io::stdout();
+    let mut stderr = io::stderr();
     let mut env = RunEnv {
         temporal_address: temporal_address.as_deref(),
         temporal_namespace: temporal_namespace.as_deref(),
         temporal_task_queue: temporal_task_queue.as_deref(),
         s3_endpoint: s3_endpoint.as_deref(),
         stdout: &mut stdout,
+        stderr: &mut stderr,
     };
     match run(&args, &mut env).await {
         Ok(()) => ExitCode::SUCCESS,

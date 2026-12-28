@@ -1,25 +1,24 @@
-//! Deterministic unit tests for inlined `ReviewWorkflow` audit passes, fan-out verification, disputes, and KB sync.
+//! Deterministic unit tests for inlined `ReviewWorkflow` audit passes, fan-out verification, and KB sync.
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, Duration, Utc};
 use krakozhia_protocol::audit::{
-    BrokenAnchorDismissal, DeduplicatorOutput, DisputeDecisionInput, DuplicateCluster,
-    PlannedSpecialist, ReviewAuditMode, ReviewAuditRunStatus, ReviewAuditStatus, ReviewDepth,
-    ReviewModelConfig, ReviewStep, SpecialistLens, VerifierBatchOutput, VerifierFindingVerdict,
-    VerifierVerdictKind,
+    BrokenAnchorDismissal, DeduplicatorOutput, DuplicateCluster, PlannedSpecialist,
+    ReviewAuditMode, ReviewAuditRunStatus, ReviewAuditStatus, ReviewStep, SpecialistLens,
+    VerifierBatchOutput, VerifierFindingVerdict, VerifierVerdictKind,
 };
 use krakozhia_protocol::finding::{
     FindingVerificationStatus, ReviewFinding, ReviewFindingCategory, ReviewFindingLikelihood,
     ReviewFindingSeverity, ReviewFindingSide,
 };
-use krakozhia_protocol::review::{ReviewStatus, SnapshotOrigin};
+use krakozhia_protocol::review::ReviewStatus;
 use krakozhia_protocol::temporal::{
     AuditManifestGate, CancelAuditInput, DeduplicateInput, DeduplicateOutcome, GeneralReviewInput,
     PlanOutcome, PlanReviewInput, PushRevisionInput, ReviewPhase, ReviewWorkflowInput,
-    SpecialistReviewInput, StepOutcome, SubmitDisputeInput, SubmitFixPlanInput,
-    UpdateReviewStatusInput, VerifiedFinding, VerifyBatchInput, VerifyBatchOutcome,
+    SpecialistReviewInput, StepOutcome, SubmitFixPlanInput, UpdateReviewStatusInput,
+    VerifiedFinding, VerifyBatchInput, VerifyBatchOutcome,
 };
 
 use super::ReviewWorkflow;
@@ -207,7 +206,7 @@ fn sample_finding(
     }
 }
 
-fn base_wf(now: DateTime<Utc>, tiny_diff: bool, depth: ReviewDepth) -> ReviewWorkflow {
+fn base_wf(now: DateTime<Utc>, tiny_diff: bool) -> ReviewWorkflow {
     ReviewWorkflow::from_input(
         now,
         ReviewWorkflowInput {
@@ -219,18 +218,15 @@ fn base_wf(now: DateTime<Utc>, tiny_diff: bool, depth: ReviewDepth) -> ReviewWor
             base_ref: "origin/main".to_string(),
             base_sha: "base1".to_string(),
             head_sha: "head1".to_string(),
-            snapshot_origin: SnapshotOrigin::Commit,
             summary_md: "summary".to_string(),
             snapshot_key: "reviews/rev-test1/rev-1-a1.tar.zst".to_string(),
             gate: AuditManifestGate {
                 tiny_diff,
                 ..Default::default()
             },
-            depth,
             added_lines: 10,
             deleted_lines: 2,
             file_count: 1,
-            models: ReviewModelConfig::default(),
         },
     )
 }
@@ -294,7 +290,7 @@ fn verifier_batches_group_by_file_and_cap_at_six_parallel_workers() {
 #[tokio::test]
 async fn verifier_waves_verify_more_than_six_batches_end_to_end() {
     let now = Utc::now();
-    let ops = FakeAuditOps::new(base_wf(now, false, ReviewDepth::Standard), now);
+    let ops = FakeAuditOps::new(base_wf(now, false), now);
     let many: Vec<VerifiedFinding> = (1..=25)
         .map(|i| {
             sample_finding(
@@ -329,9 +325,9 @@ async fn verifier_waves_verify_more_than_six_batches_end_to_end() {
 }
 
 #[tokio::test]
-async fn full_lifecycle_dedup_verify_dispute_cumulative_memory_and_kb_sync() {
+async fn full_lifecycle_dedup_verify_auto_fixed_cumulative_memory_and_kb_sync() {
     let now = Utc::now();
-    let ops = FakeAuditOps::new(base_wf(now, false, ReviewDepth::Standard), now);
+    let ops = FakeAuditOps::new(base_wf(now, false), now);
 
     *ops.plan.borrow_mut() = Ok(PlanOutcome {
         summary: "2 lenses".to_string(),
@@ -471,7 +467,7 @@ async fn full_lifecycle_dedup_verify_dispute_cumulative_memory_and_kb_sync() {
     };
     assert!(ops.wf.borrow().check_submit_fix_plan(&empty_plan).is_err());
 
-    // Human approves finding #1 into Fix Queue -> FixesApproved.
+    // Human approves finding #1 into Fix Queue -> FixesApproved; approve is allowed from FixesApproved.
     let fix_plan = SubmitFixPlanInput {
         audit_id: audit_id.clone(),
         approved_finding_ids: vec![1],
@@ -480,69 +476,93 @@ async fn full_lifecycle_dedup_verify_dispute_cumulative_memory_and_kb_sync() {
     assert!(ops.wf.borrow().check_submit_fix_plan(&fix_plan).is_ok());
     ops.wf.borrow_mut().apply_submit_fix_plan(now, fix_plan);
     assert_eq!(ops.wf.borrow().derive_phase(), ReviewPhase::FixesApproved);
-
-    // Coding agent disputes #1 with runtime proof -> returns to AwaitingHuman.
-    let bad_dispute = SubmitDisputeInput {
-        audit_id: audit_id.clone(),
-        disputes: vec![DisputeDecisionInput {
-            finding_id: 2,
-            note: "already dismissed".to_string(),
-        }],
-    };
-    assert!(ops.wf.borrow().check_submit_dispute(&bad_dispute).is_err());
-
-    let valid_dispute = SubmitDisputeInput {
-        audit_id: audit_id.clone(),
-        disputes: vec![DisputeDecisionInput {
-            finding_id: 1,
-            note: "Unit test proves mutex is not held across await at src/a.rs:10.".to_string(),
-        }],
-    };
-    assert!(ops.wf.borrow().check_submit_dispute(&valid_dispute).is_ok());
-    ops.wf
-        .borrow_mut()
-        .apply_submit_dispute(now + Duration::seconds(5), valid_dispute);
-    assert_eq!(ops.wf.borrow().derive_phase(), ReviewPhase::AwaitingHuman);
-    assert_eq!(
-        ops.wf
-            .borrow()
-            .build_summary()
-            .audit_summary
-            .unwrap()
-            .disputed_count,
-        1
-    );
-
-    // Human accepts dispute (#1 dismissed) without adding any approved fixes -> stays AwaitingHuman and cascades to #3.
-    let accept_dispute = SubmitFixPlanInput {
-        audit_id,
-        approved_finding_ids: Vec::new(),
-        dismissed_finding_ids: vec![1],
-    };
     assert!(
         ops.wf
             .borrow()
-            .check_submit_fix_plan(&accept_dispute)
+            .check_update_status(&UpdateReviewStatusInput {
+                status: ReviewStatus::Approved,
+                expected_revision: Some(1),
+            })
             .is_ok()
     );
-    ops.wf
-        .borrow_mut()
-        .apply_submit_fix_plan(now + Duration::seconds(10), accept_dispute);
+
+    // Verify HumanDismissed cascades to duplicate #3 while #1 stays fixed in rev 2 once approved.
     {
-        let wf = ops.wf.borrow();
-        assert_eq!(wf.derive_phase(), ReviewPhase::AwaitingHuman);
-        let latest = wf.detail.latest_audit.as_ref().unwrap();
+        let dismiss_ops = FakeAuditOps::new(base_wf(now, false), now);
+        *dismiss_ops.plan.borrow_mut() = Ok(PlanOutcome {
+            summary: "1 lens".to_string(),
+            steps: vec![PlannedSpecialist {
+                lens: SpecialistLens::CorrectnessSecurity,
+                focus_bullets: vec!["Check locks".to_string()],
+                assigned_skills: Vec::new(),
+            }],
+            ..Default::default()
+        });
+        dismiss_ops.specialists.borrow_mut().insert(
+            SpecialistLens::CorrectnessSecurity,
+            Ok(StepOutcome::Succeeded {
+                step: ReviewStep::CorrectnessSecurity,
+                findings: vec![
+                    sample_finding("Primary", "src/a.rs", ReviewFindingSeverity::High),
+                    sample_finding("Duplicate", "src/a.rs", ReviewFindingSeverity::Medium),
+                ],
+                started_at: Some(now),
+                finished_at: Some(now),
+            }),
+        );
+        *dismiss_ops.dedup.borrow_mut() = Ok(DeduplicateOutcome::Succeeded {
+            output: DeduplicatorOutput {
+                clusters: vec![DuplicateCluster {
+                    canonical_finding_id: 1,
+                    duplicate_ids: vec![2],
+                    found_by_nodes: vec!["correctness-security".to_string()],
+                }],
+                ..Default::default()
+            },
+            started_at: Some(now),
+            finished_at: Some(now),
+        });
+        dismiss_ops.run_pending_audit().await;
+        let dismiss_audit_id = dismiss_ops
+            .wf
+            .borrow()
+            .detail
+            .latest_audit
+            .as_ref()
+            .unwrap()
+            .audit
+            .id
+            .clone();
+        let dismiss_plan = SubmitFixPlanInput {
+            audit_id: dismiss_audit_id,
+            approved_finding_ids: Vec::new(),
+            dismissed_finding_ids: vec![1],
+        };
+        assert!(
+            dismiss_ops
+                .wf
+                .borrow()
+                .check_submit_fix_plan(&dismiss_plan)
+                .is_ok()
+        );
+        dismiss_ops
+            .wf
+            .borrow_mut()
+            .apply_submit_fix_plan(now + Duration::seconds(10), dismiss_plan);
+        let dwf = dismiss_ops.wf.borrow();
+        assert_eq!(dwf.derive_phase(), ReviewPhase::AwaitingHuman);
+        let latest = dwf.detail.latest_audit.as_ref().unwrap();
         assert_eq!(
             latest.findings[0].verification_status,
             FindingVerificationStatus::HumanDismissed
         );
         assert_eq!(
-            latest.findings[2].verification_status,
+            latest.findings[1].verification_status,
             FindingVerificationStatus::HumanDismissed
         );
     }
 
-    // Push Revision 2 (Delta with has_delta=true) -> carries Rev 1 cumulative decisions.
+    // Push Revision 2 (Delta with has_delta=true) -> auto-marks Rev 1 approved #1 fixed in rev 2.
     let t2 = now + Duration::minutes(1);
     ops.now.set(t2);
     ops.wf.borrow_mut().apply_push_revision(
@@ -567,20 +587,17 @@ async fn full_lifecycle_dedup_verify_dispute_cumulative_memory_and_kb_sync() {
         let pending = wf.pending_audit.as_ref().unwrap();
         assert_eq!(pending.ctx.mode, ReviewAuditMode::Delta);
         assert_eq!(pending.ctx.base_revision, 1);
-        assert!(pending.ctx.prior_decisions_md.contains("human_dismissed"));
+        assert!(pending.ctx.prior_decisions_md.contains("[fixed in rev 2]"));
         assert!(
             pending
                 .ctx
                 .prior_decisions_md
                 .contains("verifier_dismissed")
         );
-        assert!(
-            pending
-                .ctx
-                .prior_decisions_md
-                .contains("mutex is not held across await")
-        );
         assert!(!pending.ctx.prior_decisions_md.contains("\n## Injected"));
+        assert_eq!(wf.audit_history[0].findings[0].fixed_in_revision, 2);
+        assert_eq!(wf.audit_history[0].findings[1].fixed_in_revision, 0);
+        assert_eq!(wf.audit_history[0].findings[2].fixed_in_revision, 0);
     }
 
     // Rev 2 emits only 1 finding -> Deduplicator must be skipped (< 2 findings), Verifier runs once.
@@ -603,7 +620,27 @@ async fn full_lifecycle_dedup_verify_dispute_cumulative_memory_and_kb_sync() {
     assert_eq!(ops.dedup_calls.get(), 1);
     assert_eq!(ops.verify_calls.get(), 2);
 
-    // Push Revision 3 with force_full=true -> runs in Full mode but STILL carries Rev 1 AND Rev 2 decisions.
+    // Approve Rev 2 finding #4 into Fix Queue before pushing Rev 3.
+    let rev2_audit_id = ops
+        .wf
+        .borrow()
+        .detail
+        .latest_audit
+        .as_ref()
+        .unwrap()
+        .audit
+        .id
+        .clone();
+    let rev2_plan = SubmitFixPlanInput {
+        audit_id: rev2_audit_id,
+        approved_finding_ids: vec![4],
+        dismissed_finding_ids: Vec::new(),
+    };
+    assert!(ops.wf.borrow().check_submit_fix_plan(&rev2_plan).is_ok());
+    ops.wf.borrow_mut().apply_submit_fix_plan(t2, rev2_plan);
+    assert_eq!(ops.wf.borrow().derive_phase(), ReviewPhase::FixesApproved);
+
+    // Push Revision 3 with has_delta=false -> runs in Full mode, auto-marks #4 fixed, keeps Rev 1 and Rev 2 history.
     let t3 = now + Duration::minutes(2);
     ops.now.set(t3);
     ops.wf.borrow_mut().apply_push_revision(
@@ -613,17 +650,23 @@ async fn full_lifecycle_dedup_verify_dispute_cumulative_memory_and_kb_sync() {
             base_sha: "base1".to_string(),
             head_sha: "head3".to_string(),
             snapshot_key: "reviews/rev-test1/rev-3-a3.tar.zst".to_string(),
-            force_full: true,
             gate: AuditManifestGate {
-                has_delta: true,
+                has_delta: false,
                 ..Default::default()
             },
-            fixed_finding_ids: vec![4],
             ..Default::default()
         },
     );
     {
         let wf = ops.wf.borrow();
+        // Approval is still rejected while an audit pass is running.
+        assert!(
+            wf.check_update_status(&UpdateReviewStatusInput {
+                status: ReviewStatus::Approved,
+                expected_revision: Some(3),
+            })
+            .is_err()
+        );
         let pending = wf.pending_audit.as_ref().unwrap();
         assert_eq!(pending.ctx.mode, ReviewAuditMode::Full);
         assert!(pending.ctx.prior_decisions_md.contains("## Revision 2"));
@@ -631,9 +674,27 @@ async fn full_lifecycle_dedup_verify_dispute_cumulative_memory_and_kb_sync() {
         assert!(pending.ctx.prior_decisions_md.contains("[fixed in rev 3]"));
     }
 
-    // Verify KB sync payload carries complete multi-revision history.
+    // Verify KB sync payload carries complete multi-revision history and approve from FixesApproved closes review.
     ops.specialists.borrow_mut().clear();
     ops.run_pending_audit().await;
+    ops.wf
+        .borrow_mut()
+        .detail
+        .latest_audit
+        .as_mut()
+        .unwrap()
+        .audit
+        .status = ReviewAuditStatus::FixesApproved;
+    assert_eq!(ops.wf.borrow().derive_phase(), ReviewPhase::FixesApproved);
+    assert!(
+        ops.wf
+            .borrow()
+            .check_update_status(&UpdateReviewStatusInput {
+                status: ReviewStatus::Approved,
+                expected_revision: Some(3),
+            })
+            .is_ok()
+    );
     ops.wf.borrow_mut().apply_update_status(
         t3,
         UpdateReviewStatusInput {
@@ -641,17 +702,20 @@ async fn full_lifecycle_dedup_verify_dispute_cumulative_memory_and_kb_sync() {
             expected_revision: Some(3),
         },
     );
+    assert_eq!(ops.wf.borrow().derive_phase(), ReviewPhase::Approved);
     let sync = ops.wf.borrow().build_kb_sync_payload();
     assert_eq!(sync.review.status, ReviewStatus::Approved);
     assert_eq!(sync.revisions.len(), 3);
     assert_eq!(sync.audits.len(), 3);
+    assert_eq!(sync.audits[0].findings[0].fixed_in_revision, 2);
     assert_eq!(sync.audits[1].findings[0].fixed_in_revision, 3);
+    assert_eq!(sync.audits[0].findings[1].fixed_in_revision, 0);
 }
 
 #[tokio::test]
 async fn dedup_failure_falls_back_and_partial_vs_total_verifier_failure_handled() {
     let now = Utc::now();
-    let ops = FakeAuditOps::new(base_wf(now, false, ReviewDepth::Standard), now);
+    let ops = FakeAuditOps::new(base_wf(now, false), now);
 
     // 4 findings in 2 files produce 2 verifier batches (batch 1: 3 findings in src/a.rs, batch 2: 1 in src/b.rs).
     ops.specialists.borrow_mut().insert(
@@ -700,7 +764,7 @@ async fn dedup_failure_falls_back_and_partial_vs_total_verifier_failure_handled(
     }
 
     // If ALL verifier batches fail, the audit must fail terminally.
-    let ops_all_fail = FakeAuditOps::new(base_wf(now, false, ReviewDepth::Standard), now);
+    let ops_all_fail = FakeAuditOps::new(base_wf(now, false), now);
     ops_all_fail.specialists.borrow_mut().insert(
         SpecialistLens::CorrectnessSecurity,
         Ok(StepOutcome::Succeeded {
@@ -728,23 +792,23 @@ async fn dedup_failure_falls_back_and_partial_vs_total_verifier_failure_handled(
 }
 
 #[tokio::test]
-async fn depth_fast_paths_and_cancellation_behave_deterministically() {
+async fn tiny_diff_fast_path_and_cancellation_behave_deterministically() {
     let now = Utc::now();
 
-    // Quick depth skips Planner even on non-tiny diff.
-    let quick_ops = FakeAuditOps::new(base_wf(now, false, ReviewDepth::Quick), now);
-    quick_ops.run_pending_audit().await;
-    assert_eq!(quick_ops.plan_calls.get(), 0);
-    assert_eq!(quick_ops.general_calls.get(), 1);
+    // Tiny diff skips Planner and uses the single general reviewer.
+    let tiny_ops = FakeAuditOps::new(base_wf(now, true), now);
+    tiny_ops.run_pending_audit().await;
+    assert_eq!(tiny_ops.plan_calls.get(), 0);
+    assert_eq!(tiny_ops.general_calls.get(), 1);
 
-    // Deep depth runs Planner even on tiny diff.
-    let deep_ops = FakeAuditOps::new(base_wf(now, true, ReviewDepth::Deep), now);
-    deep_ops.run_pending_audit().await;
-    assert_eq!(deep_ops.plan_calls.get(), 1);
-    assert_eq!(deep_ops.general_calls.get(), 0);
+    // Non-tiny diff runs Planner and dispatches specialists.
+    let full_ops = FakeAuditOps::new(base_wf(now, false), now);
+    full_ops.run_pending_audit().await;
+    assert_eq!(full_ops.plan_calls.get(), 1);
+    assert_eq!(full_ops.general_calls.get(), 0);
 
     // Cancellation during specialist skips Deduplicator and Verifiers and marks audit Cancelled.
-    let cancel_ops = FakeAuditOps::new(base_wf(now, false, ReviewDepth::Standard), now);
+    let cancel_ops = FakeAuditOps::new(base_wf(now, false), now);
     cancel_ops.cancel_after_specialist.set(true);
     cancel_ops.wf.borrow_mut().apply_cancel_audit(
         now,
@@ -754,7 +818,7 @@ async fn depth_fast_paths_and_cancellation_behave_deterministically() {
         },
     );
     // Re-enqueue and simulate mid-specialist cancellation.
-    let cancel_mid = FakeAuditOps::new(base_wf(now, false, ReviewDepth::Standard), now);
+    let cancel_mid = FakeAuditOps::new(base_wf(now, false), now);
     cancel_mid.cancel_after_specialist.set(true);
     cancel_mid.wf.borrow_mut().cancel_reason = "operator stop".to_string();
     cancel_mid.run_pending_audit().await;
@@ -785,7 +849,7 @@ fn kb_sync_payload_gate_preserves_data_and_emits_soft_and_hard_warnings() {
     let now = Utc::now();
 
     // 1. Normal payload (< 1.00 MiB): passes gate cleanly with zero warnings.
-    let normal = base_wf(now, true, ReviewDepth::Standard);
+    let normal = base_wf(now, true);
     let normal_payload = normal.build_kb_sync_payload();
     assert_eq!(
         check_payload_gate("KB sync", &normal_payload, GateAction::SkipActivity),
@@ -793,7 +857,7 @@ fn kb_sync_payload_gate_preserves_data_and_emits_soft_and_hard_warnings() {
     );
 
     // 2. Soft warning band (1.00 MiB..=1.50 MiB): preserves full data and emits soft warning.
-    let mut soft = base_wf(now, true, ReviewDepth::Standard);
+    let mut soft = base_wf(now, true);
     let soft_snippet = "s".repeat(260_000);
     let latest = soft.detail.latest_audit.as_mut().unwrap();
     for id in 1..=5 {
@@ -818,7 +882,7 @@ fn kb_sync_payload_gate_preserves_data_and_emits_soft_and_hard_warnings() {
     }
 
     // 3. Hard gate (> 1.50 MiB): refuses to truncate and blocks activity with clear warning.
-    let mut oversized = base_wf(now, true, ReviewDepth::Standard);
+    let mut oversized = base_wf(now, true);
     let huge_snippet = "x".repeat(400_000);
     let latest = oversized.detail.latest_audit.as_mut().unwrap();
     for id in 1..=5 {
@@ -855,7 +919,7 @@ fn kb_sync_payload_gate_preserves_data_and_emits_soft_and_hard_warnings() {
     assert!(wf_warnings.iter().any(|w| w.contains("KB sync skipped")));
 
     // 4. Transitioning KB warnings on an otherwise clean workflow flips memo warning status.
-    let mut clean_wf = base_wf(now, true, ReviewDepth::Standard);
+    let mut clean_wf = base_wf(now, true);
     assert!(!clean_wf.build_summary().has_warnings);
     assert!(clean_wf.set_kb_sync_warnings(vec!["KB sync failed".to_string()]));
     assert!(clean_wf.build_summary().has_warnings);
@@ -868,7 +932,7 @@ async fn dedup_and_verifier_payload_gates_warn_and_skip_oversized_without_droppi
     let now = Utc::now();
 
     // Soft warning (1.00 MiB..=1.50 MiB): dedup runs and records soft warning.
-    let soft_ops = FakeAuditOps::new(base_wf(now, false, ReviewDepth::Standard), now);
+    let soft_ops = FakeAuditOps::new(base_wf(now, false), now);
     let mut soft_a = sample_finding("SoftA", "src/a.rs", ReviewFindingSeverity::High);
     soft_a.body_md = "a".repeat(600_000);
     let mut soft_b = sample_finding("SoftB", "src/b.rs", ReviewFindingSeverity::Medium);
@@ -899,7 +963,7 @@ async fn dedup_and_verifier_payload_gates_warn_and_skip_oversized_without_droppi
     }
 
     // Hard gate (> 1.50 MiB): dedup skipped cleanly, smaller verifier batches still run losslessly.
-    let hard_ops = FakeAuditOps::new(base_wf(now, false, ReviewDepth::Standard), now);
+    let hard_ops = FakeAuditOps::new(base_wf(now, false), now);
     let mut huge_findings = Vec::new();
     for (idx, file) in ["src/a.rs", "src/b.rs", "src/c.rs", "src/d.rs"]
         .into_iter()
@@ -941,7 +1005,7 @@ async fn dedup_and_verifier_payload_gates_warn_and_skip_oversized_without_droppi
     }
 
     // Single oversized verifier batch (> 1.50 MiB): verifier skipped cleanly, finding kept as Unverified with warning.
-    let huge_single_ops = FakeAuditOps::new(base_wf(now, false, ReviewDepth::Standard), now);
+    let huge_single_ops = FakeAuditOps::new(base_wf(now, false), now);
     let mut monster = sample_finding("Monster", "src/m.rs", ReviewFindingSeverity::High);
     monster.body_md = "m".repeat(1_700_000);
     huge_single_ops.specialists.borrow_mut().insert(

@@ -16,17 +16,16 @@ Self-hosted Temporal code review system and hybrid knowledge base written in Rus
 | `crates/kb` (`krakozhia-kb`) | Knowledge base HTTP and MCP server (PostgreSQL, 11 tools) |
 | `crates/workflow` (`krakozhia-workflow`) | Temporal host for `ReviewWorkflow` and trusted KB review sync |
 | `crates/worker` (`krakozhia-worker`) | Isolated Temporal worker that runs find, deduplicate, and verify activities |
-| `crates/cli` (`krakozhia`) | CLI for code reviews, disputes, and review skills uploads |
+| `crates/cli` (`krakozhia`) | CLI for code reviews and review skills uploads |
 | `crates/ktui` (`ktui`) | Terminal UI that connects directly to Temporal gRPC |
 
 ## Code Reviews
 
-1. Push a repository snapshot from a feature branch with `krakozhia review push [--depth quick|standard|deep]`.
+1. Push a committed branch snapshot with `krakozhia push [--base REF] [--summary TEXT]`. The CLI derives project identity from Git, auto-detects any open review on the branch, prints `review_id=<id> revision=<n>` to stderr, and waits continuously until `fixes_approved`, `approved`, or `failed`.
 2. `ReviewWorkflow` executes an in-process 4-stage audit pass across isolated `krakozhia-worker` pods: Find (general or up to 5 specialist lenses), Deduplicate, fan-out Adversarial Verify (batches of at most 3 findings in parallel waves of at most 6 pods), and deterministic Rank.
-3. Verified findings transition straight to `awaiting_human` in `ktui` with verifier proof notes and calibrated severities. Dismiss false positives or low-priority items with `d`, send approved findings to the Fix Queue with `S`, or approve with `a`.
-4. If an approved finding is a false positive, submit source or test proof with `krakozhia review dispute <id> --finding <fid> --note "<proof>"` to return the review to `awaiting_human`.
-5. Apply approved fixes and push Revision N+1 with `krakozhia review push --review <id> --fixed <ids>`. Revision 2+ packs `delta.patch` automatically (use `--full` to force a full-branch re-audit) and carries cumulative prior decisions across revisions.
-6. `krakozhia-workflow` syncs complete structured review history to `krakozhia-kb` over internal HTTP (`POST /internal/reviews/sync`) while keeping reviewer worker pods isolated from the database.
+3. Verified findings transition straight to `awaiting_human` in `ktui` with verifier proof notes and calibrated severities. Dismiss false positives or low-priority items with `d`, send approved findings to the Fix Queue with `S`, or approve with `a` (from either `awaiting_human` or `fixes_approved`).
+4. Apply valid fixes, commit, push the branch, and run `krakozhia push [--summary TEXT]` again. Revision 2+ packs `delta.patch` automatically (falling back to a full audit after rebase), marks prior approved findings as fixed automatically, and carries cumulative prior decisions across revisions. If an approved finding is a false positive, discuss it in chat and approve directly from `fixes_approved` when no changes are needed.
+5. `krakozhia-workflow` syncs complete structured review history to `krakozhia-kb` over internal HTTP (`POST /internal/reviews/sync`) while keeping reviewer worker pods isolated from the database.
 
 ## Knowledge Base and Skills
 
@@ -44,11 +43,9 @@ make install
 
 Run `krakozhia help` or `ktui --help` for all options:
 
-- `krakozhia review push`: upload a snapshot (with `delta.patch` on revision 2+) to RustFS, start or update a review, and wait for verified results.
-- `krakozhia review dispute <id> --finding <fid> --note "<proof>"`: dispute one or more approved findings with proof and wait for the human decision.
-- `krakozhia review watch <id>`: wait for the next actionable phase or status change.
-- `krakozhia review list`: list reviews from Temporal.
-- `krakozhia skills upload`: validate and upload `skills/bundle.tar.zst` to RustFS.
+- `krakozhia push [review_id] [--base REF] [--summary TEXT]`: upload a committed snapshot (with `delta.patch` on revision 2+) to RustFS, start or update a review, print `review_id=<id> revision=<n>` to stderr, and wait until `fixes_approved`, `approved`, or `failed`.
+- `krakozhia watch <id>`: reconnect to an existing review and wait until `fixes_approved`, `approved`, or `failed`.
+- `krakozhia skills upload [--manifest PATH] [--dry-run]`: validate and upload `skills/bundle.tar.zst` to RustFS.
 - `ktui [review_id]`: open the terminal UI.
 
 ## Development

@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use krakozhia_artifacts::{ArtifactError, write_file_atomic};
-use krakozhia_protocol::audit::{ReviewAuditMode, ReviewStep};
+use krakozhia_protocol::audit::{DEFAULT_REVIEW_MODEL, ReviewAuditMode, ReviewStep};
 use krakozhia_protocol::temporal::{
     ERR_TYPE_AUTH_EXPIRED, ERR_TYPE_INVALID_INPUT, ERR_TYPE_RATE_LIMITED, ReviewActivityContext,
     StepOutcome, VerifiedFinding,
@@ -103,7 +103,6 @@ impl<R: ActivityRuntime> CliJobHandle<R> {
             base_sha: self.ctx.base_sha.clone(),
             revision: self.ctx.revision,
             base_revision,
-            depth: self.ctx.depth,
             snapshot_dir: self.ws.repo_dir.display().to_string(),
             delta_patch_path: self
                 .ws
@@ -148,7 +147,7 @@ impl<R: ActivityRuntime> CliJobHandle<R> {
             binary: state.resolved_bin.clone(),
             cli_mode: state.config.cli_mode.clone(),
             extra_args: state.config.cli_extra_args.clone(),
-            model: self.ctx.models.model_for(self.step).to_string(),
+            model: DEFAULT_REVIEW_MODEL.to_string(),
             prompt,
             work_dir: self.ws.repo_dir.clone(),
             ref_dir: self.ws.job_dir.clone(),

@@ -4,15 +4,15 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::audit::{
-    DeduplicatorOutput, DisputeDecisionInput, PlannedSpecialist, ReviewAuditMode, ReviewDepth,
-    ReviewModelConfig, ReviewStep, SkippedSpecialist, VerifierBatchOutput,
+    DeduplicatorOutput, PlannedSpecialist, ReviewAuditMode, ReviewStep, SkippedSpecialist,
+    VerifierBatchOutput,
 };
 use crate::finding::{
     ReviewFinding, ReviewFindingCategory, ReviewFindingLikelihood, ReviewFindingReference,
     ReviewFindingSeverity, ReviewFindingSide,
 };
 use crate::is_zero_i32;
-use crate::review::{ReviewDetail, ReviewStatus, SnapshotOrigin};
+use crate::review::{ReviewDetail, ReviewStatus};
 
 /// Temporal entity workflow type name registered by `krakozhia-workflow`.
 pub const WORKFLOW_REVIEW: &str = "ReviewWorkflow";
@@ -23,8 +23,6 @@ pub const REVIEW_MEMO_KEY: &str = "summary";
 pub const QUERY_GET_STATE: &str = "get_state";
 /// Temporal update appending a new revision and starting a delta audit.
 pub const UPDATE_PUSH_REVISION: &str = "push_revision";
-/// Temporal update recording coding-agent disputes with runtime or test proof.
-pub const UPDATE_SUBMIT_DISPUTE: &str = "submit_dispute";
 /// Temporal update recording human fix-queue decisions.
 pub const UPDATE_SUBMIT_FIX_PLAN: &str = "submit_fix_plan";
 /// Temporal update transitioning review lifecycle status.
@@ -79,7 +77,7 @@ pub const DEFAULT_TEMPORAL_NAMESPACE: &str = "default";
 pub enum ReviewPhase {
     /// An in-process audit pass is running across reviewer workers.
     Reviewing,
-    /// Verified findings (or disputes) await human action in `ktui`.
+    /// Verified findings await human action in `ktui`.
     #[default]
     AwaitingHuman,
     /// Human approved a fix plan waiting for the next revision push.
@@ -191,8 +189,6 @@ pub struct ReviewActivityContext {
     pub base_sha: String,
     pub revision: i32,
     pub mode: ReviewAuditMode,
-    #[serde(default)]
-    pub depth: ReviewDepth,
     #[serde(default, skip_serializing_if = "is_zero_i32")]
     pub base_revision: i32,
     pub snapshot_key: String,
@@ -207,8 +203,6 @@ pub struct ReviewActivityContext {
     pub prior_decisions_md: String,
     #[serde(default)]
     pub gate: AuditManifestGate,
-    #[serde(default)]
-    pub models: ReviewModelConfig,
 }
 
 /// Normalized, anchor-verified finding returned directly through Temporal.
@@ -385,23 +379,17 @@ pub struct ReviewWorkflowInput {
     pub base_sha: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub head_sha: String,
-    #[serde(default)]
-    pub snapshot_origin: SnapshotOrigin,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub summary_md: String,
     pub snapshot_key: String,
     #[serde(default)]
     pub gate: AuditManifestGate,
     #[serde(default)]
-    pub depth: ReviewDepth,
-    #[serde(default)]
     pub added_lines: i32,
     #[serde(default)]
     pub deleted_lines: i32,
     #[serde(default)]
     pub file_count: i32,
-    #[serde(default)]
-    pub models: ReviewModelConfig,
 }
 
 /// Update input for `push_revision` (Revision N+1).
@@ -411,43 +399,20 @@ pub struct PushRevisionInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_revision: Option<i32>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub title: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub base_sha: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub head_sha: String,
-    #[serde(default)]
-    pub snapshot_origin: SnapshotOrigin,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub summary_md: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub step_summary_md: String,
     pub snapshot_key: String,
     #[serde(default)]
     pub gate: AuditManifestGate,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub depth: Option<ReviewDepth>,
-    /// Forces a full-branch audit pass instead of delta mode.
-    #[serde(default)]
-    pub force_full: bool,
     #[serde(default)]
     pub added_lines: i32,
     #[serde(default)]
     pub deleted_lines: i32,
     #[serde(default)]
     pub file_count: i32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub models: Option<ReviewModelConfig>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub fixed_finding_ids: Vec<i64>,
-}
-
-/// Update input for `submit_dispute`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SubmitDisputeInput {
-    pub audit_id: String,
-    #[serde(default)]
-    pub disputes: Vec<DisputeDecisionInput>,
 }
 
 /// Update input for `submit_fix_plan`.
@@ -482,8 +447,6 @@ pub struct CancelAuditInput {
 pub struct ReviewWorkflowState {
     pub detail: ReviewDetail,
     pub phase: ReviewPhase,
-    #[serde(default)]
-    pub models: ReviewModelConfig,
     /// Persistent operator warnings such as payload size gates or skipped KB sync.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,

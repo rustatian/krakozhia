@@ -1,4 +1,4 @@
-//! SQL analytics queries computing resolution, verifier dismissal, and dispute escape rates.
+//! SQL analytics queries computing resolution and verifier dismissal rates.
 
 use chrono::{DateTime, Duration, Utc};
 use krakozhia_protocol::kb::{KbReviewBucketStats, KbReviewStatsRequest, KbReviewStatsResponse};
@@ -16,7 +16,6 @@ macro_rules! bucket_select_sql {
          COUNT(*) FILTER (WHERE f.verification_status = 'verified')::bigint AS verified_count,
          COUNT(*) FILTER (WHERE f.verification_status = 'verifier_dismissed')::bigint AS verifier_dismissed_count,
          COUNT(*) FILTER (WHERE f.verification_status = 'unverified')::bigint AS unverified_count,
-         COUNT(*) FILTER (WHERE f.verification_status = 'disputed')::bigint AS disputed_count,
          COUNT(*) FILTER (WHERE f.verification_status = 'human_dismissed')::bigint AS human_dismissed_count,
          COUNT(*) FILTER (WHERE f.human_decision = 'approved')::bigint AS approved_fix_count,
          COUNT(*) FILTER (WHERE f.fixed_in_revision > 0)::bigint AS fixed_count"
@@ -147,7 +146,6 @@ fn decode_bucket(row: &PgRow) -> KbReviewBucketStats {
         verified_count: row.get("verified_count"),
         verifier_dismissed_count: row.get("verifier_dismissed_count"),
         unverified_count: row.get("unverified_count"),
-        disputed_count: row.get("disputed_count"),
         human_dismissed_count: row.get("human_dismissed_count"),
         approved_fix_count: row.get("approved_fix_count"),
         fixed_count: row.get("fixed_count"),

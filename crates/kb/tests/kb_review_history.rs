@@ -13,7 +13,7 @@ use krakozhia_kb::metrics::MetricsRegistry;
 use krakozhia_kb::store::test_support::TestDb;
 use krakozhia_protocol::audit::{
     ReviewAudit, ReviewAuditDetailResponse, ReviewAuditMode, ReviewAuditNodeKind, ReviewAuditRun,
-    ReviewAuditRunStatus, ReviewAuditStatus, ReviewDepth,
+    ReviewAuditRunStatus, ReviewAuditStatus,
 };
 use krakozhia_protocol::finding::{
     FindingVerificationStatus, ReviewFinding, ReviewFindingCategory, ReviewFindingHumanDecision,
@@ -23,7 +23,7 @@ use krakozhia_protocol::kb::{
     KB_EMBEDDING_DIMENSIONS, KB_EMBEDDING_MODEL, KB_REVIEW_SYNC_PATH, KbReviewDetailResponse,
     KbReviewSearchResponse, KbReviewStatsResponse, KbReviewSyncPayload, KbReviewSyncResponse,
 };
-use krakozhia_protocol::review::{Review, ReviewRevision, ReviewStatus, SnapshotOrigin};
+use krakozhia_protocol::review::{Review, ReviewRevision, ReviewStatus};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
@@ -116,7 +116,6 @@ fn sample_payload(now: chrono::DateTime<Utc>) -> KbReviewSyncPayload {
             base_ref: "origin/main".to_string(),
             base_sha: "aaa111".to_string(),
             status: ReviewStatus::Open,
-            depth: ReviewDepth::Standard,
             current_revision: 1,
             created_at: now,
             updated_at: now,
@@ -131,8 +130,6 @@ fn sample_payload(now: chrono::DateTime<Utc>) -> KbReviewSyncPayload {
             head_sha: "bbb222".to_string(),
             summary_md: "Initial sandbox hardening".to_string(),
             step_summary_md: String::new(),
-            snapshot_origin: SnapshotOrigin::Commit,
-            depth: ReviewDepth::Standard,
             created_at: now,
         }],
         audits: vec![ReviewAuditDetailResponse {
@@ -141,7 +138,6 @@ fn sample_payload(now: chrono::DateTime<Utc>) -> KbReviewSyncPayload {
                 review_id: review_id.clone(),
                 revision: 1,
                 mode: ReviewAuditMode::Full,
-                depth: ReviewDepth::Standard,
                 base_revision: 0,
                 status: ReviewAuditStatus::AwaitingHuman,
                 summary_md: "Verified 2 real findings, dismissed 1 false positive.".to_string(),
@@ -346,7 +342,7 @@ async fn review_history_http_sync_reembed_skip_search_and_stats_mcp() {
     assert_eq!(resync_out.embedded_findings, 0);
     assert_eq!(embed_calls.load(Ordering::SeqCst), 2);
 
-    // Add a second finding that gets disputed and approve the review on revision 2.
+    // Add a second finding dismissed by the human reviewer and approve the review on revision 2.
     payload.review.status = ReviewStatus::Approved;
     payload.review.current_revision = 2;
     payload.revisions.push(ReviewRevision {
@@ -356,8 +352,6 @@ async fn review_history_http_sync_reembed_skip_search_and_stats_mcp() {
         head_sha: "ccc333".to_string(),
         summary_md: String::new(),
         step_summary_md: "Fixed finding #1".to_string(),
-        snapshot_origin: SnapshotOrigin::Commit,
-        depth: ReviewDepth::Standard,
         created_at: now + Duration::minutes(5),
     });
     let audit_id = payload.audits[0].audit.id.clone();
@@ -378,12 +372,9 @@ async fn review_history_http_sync_reembed_skip_search_and_stats_mcp() {
         end_line: 20,
         title: "Worker lock race on shutdown".to_string(),
         body_md: "Lock could deadlock during SIGTERM.".to_string(),
-        verification_status: FindingVerificationStatus::Disputed,
+        verification_status: FindingVerificationStatus::HumanDismissed,
         verifier_note: "Possible re-entrant lock.".to_string(),
-        dispute_note:
-            "Signal handler writes to non-blocking pipe; lock is never acquired in signal context."
-                .to_string(),
-        human_decision: ReviewFindingHumanDecision::Pending,
+        human_decision: ReviewFindingHumanDecision::Rejected,
         fixed_in_revision: 0,
         created_at: now,
         updated_at: now + Duration::minutes(2),
@@ -418,10 +409,9 @@ async fn review_history_http_sync_reembed_skip_search_and_stats_mcp() {
         detail.audits[0].findings[0].original_severity,
         Some(ReviewFindingSeverity::Critical)
     );
-    assert!(
-        detail.audits[0].findings[3]
-            .dispute_note
-            .contains("non-blocking pipe")
+    assert_eq!(
+        detail.audits[0].findings[3].verification_status,
+        FindingVerificationStatus::HumanDismissed
     );
 
     // 2. kb_search_reviews supports hybrid query + node_key matching found_by_nodes.
@@ -447,7 +437,7 @@ async fn review_history_http_sync_reembed_skip_search_and_stats_mcp() {
             3,
             "kb_search_reviews",
             json!({
-                "verification_status": "disputed"
+                "verification_status": "human_dismissed"
             }),
         )
         .await;
@@ -474,11 +464,10 @@ async fn review_history_http_sync_reembed_skip_search_and_stats_mcp() {
     assert_eq!(stats.overall.total_primary_findings, 3);
     assert_eq!(stats.overall.verified_count, 1);
     assert_eq!(stats.overall.verifier_dismissed_count, 1);
-    assert_eq!(stats.overall.disputed_count, 1);
+    assert_eq!(stats.overall.human_dismissed_count, 1);
     assert_eq!(stats.overall.fixed_count, 1);
-    // verified_denom = 1 verified + 1 disputed = 2 => resolution_rate = 1/2, dispute_escape = 1/2.
+    // verified_denom = 1 verified + 1 human_dismissed = 2 => resolution_rate = 1/2.
     assert!((stats.overall.resolution_rate - 0.5).abs() < 1e-9);
-    assert!((stats.overall.dispute_escape_rate - 0.5).abs() < 1e-9);
     assert!((stats.overall.verifier_dismissal_rate - (1.0 / 3.0)).abs() < 1e-9);
     assert_eq!(stats.by_project.len(), 1);
     assert_eq!(stats.by_node.len(), 2);

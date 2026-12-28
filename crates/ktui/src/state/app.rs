@@ -47,7 +47,6 @@ pub struct ConfirmSendQueueModal {
     pub audit_id: String,
     pub finding_ids: Vec<i64>,
     pub unverified_count: usize,
-    pub disputed_count: usize,
 }
 
 /// Snapshot payload that `ConfirmDismissFinding` displays and validates.
@@ -169,7 +168,7 @@ fn derive_detail_rex_status(detail: &ReviewDetail) -> RexStatusReport {
     let title = (!detail.review.title.is_empty()).then(|| detail.review.title.clone());
     match detail.review.status {
         ReviewStatus::Approved => return rex_report(RexStatusState::Done, title, None),
-        ReviewStatus::Open | ReviewStatus::ChangesRequested => {}
+        ReviewStatus::Open => {}
     }
 
     if let Some(audit) = detail.latest_audit.as_ref() {
@@ -201,6 +200,9 @@ fn derive_detail_rex_status(detail: &ReviewDetail) -> RexStatusReport {
                 title,
                 Some("Audit awaiting human review".to_string()),
             );
+        }
+        if audit.audit.status == ReviewAuditStatus::FixesApproved {
+            return rex_report(RexStatusState::Idle, title, None);
         }
     }
 
@@ -246,6 +248,10 @@ fn derive_inbox_rex_status(reviews: &[ReviewSummary]) -> RexStatusReport {
     }
     if let Some(blocked) = reviews.iter().find(|summary| {
         !summary.review.status.is_closed()
+            && !summary
+                .audit_summary
+                .as_ref()
+                .is_some_and(|audit| audit.status == ReviewAuditStatus::FixesApproved)
             && (summary
                 .audit_summary
                 .as_ref()

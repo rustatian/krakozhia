@@ -207,12 +207,12 @@ impl Store {
         sqlx::query(
             "INSERT INTO kb_reviews (
                 id, project_slug, repo_full_name, title, branch, base_ref, base_sha,
-                status, depth, current_revision, file_count, added_lines, deleted_lines,
+                status, current_revision, file_count, added_lines, deleted_lines,
                 created_at, updated_at
             ) VALUES (
                 $1, $2, $3, $4, $5, $6, $7,
-                $8, $9, $10, $11, $12, $13,
-                $14, $15
+                $8, $9, $10, $11, $12,
+                $13, $14
             )
             ON CONFLICT (id) DO UPDATE SET
                 project_slug = EXCLUDED.project_slug,
@@ -222,7 +222,6 @@ impl Store {
                 base_ref = EXCLUDED.base_ref,
                 base_sha = EXCLUDED.base_sha,
                 status = EXCLUDED.status,
-                depth = EXCLUDED.depth,
                 current_revision = EXCLUDED.current_revision,
                 file_count = EXCLUDED.file_count,
                 added_lines = EXCLUDED.added_lines,
@@ -237,7 +236,6 @@ impl Store {
         .bind(payload.review.base_ref.trim())
         .bind(payload.review.base_sha.trim())
         .bind(payload.review.status.as_str())
-        .bind(payload.review.depth.as_str())
         .bind(payload.review.current_revision)
         .bind(payload.file_count)
         .bind(payload.added_lines)
@@ -256,15 +254,13 @@ impl Store {
             sqlx::query(
                 "INSERT INTO kb_review_revisions (
                     review_id, revision, base_sha, head_sha, summary_md, step_summary_md,
-                    snapshot_origin, depth, created_at
-                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+                    created_at
+                ) VALUES ($1, $2, $3, $4, $5, $6, $7)
                 ON CONFLICT (review_id, revision) DO UPDATE SET
                     base_sha = EXCLUDED.base_sha,
                     head_sha = EXCLUDED.head_sha,
                     summary_md = EXCLUDED.summary_md,
-                    step_summary_md = EXCLUDED.step_summary_md,
-                    snapshot_origin = EXCLUDED.snapshot_origin,
-                    depth = EXCLUDED.depth",
+                    step_summary_md = EXCLUDED.step_summary_md",
             )
             .bind(review_id)
             .bind(rev.revision)
@@ -272,8 +268,6 @@ impl Store {
             .bind(rev.head_sha.trim())
             .bind(&rev.summary_md)
             .bind(&rev.step_summary_md)
-            .bind(rev.snapshot_origin.as_str())
-            .bind(rev.depth.as_str())
             .bind(rev.created_at)
             .execute(&mut *tx)
             .await?;
@@ -288,12 +282,11 @@ impl Store {
             }
             sqlx::query(
                 "INSERT INTO kb_review_audits (
-                    id, review_id, revision, mode, depth, base_revision, status,
+                    id, review_id, revision, mode, base_revision, status,
                     summary_md, error_message, runs_json, created_at, updated_at
-                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
                 ON CONFLICT (id) DO UPDATE SET
                     mode = EXCLUDED.mode,
-                    depth = EXCLUDED.depth,
                     base_revision = EXCLUDED.base_revision,
                     status = EXCLUDED.status,
                     summary_md = EXCLUDED.summary_md,
@@ -305,7 +298,6 @@ impl Store {
             .bind(review_id)
             .bind(audit.revision)
             .bind(audit.mode.as_str())
-            .bind(audit.depth.as_str())
             .bind(audit.base_revision)
             .bind(audit.status.as_str())
             .bind(&audit.summary_md)
@@ -331,7 +323,7 @@ impl Store {
                         anchor_verified, duplicate_of_id, severity, original_severity,
                         likelihood, category, file_path, side, start_line, end_line,
                         code_snippet, title, body_md, trigger_md, suggested_fix_md,
-                        references_json, verification_status, verifier_note, dispute_note,
+                        references_json, verification_status, verifier_note,
                         human_decision, fixed_in_revision, embedding_sha256, embedding_model,
                         search_text, embedding, created_at, updated_at
                     ) VALUES (
@@ -339,9 +331,9 @@ impl Store {
                         $7, $8, $9, $10,
                         $11, $12, $13, $14, $15, $16,
                         $17, $18, $19, $20, $21,
-                        $22, $23, $24, $25,
-                        $26, $27, $28, $29,
-                        $30, $31, $32, $33
+                        $22, $23, $24,
+                        $25, $26, $27, $28,
+                        $29, $30, $31, $32
                     )
                     ON CONFLICT (review_id, finding_id) DO UPDATE SET
                         audit_id = EXCLUDED.audit_id,
@@ -366,7 +358,6 @@ impl Store {
                         references_json = EXCLUDED.references_json,
                         verification_status = EXCLUDED.verification_status,
                         verifier_note = EXCLUDED.verifier_note,
-                        dispute_note = EXCLUDED.dispute_note,
                         human_decision = EXCLUDED.human_decision,
                         fixed_in_revision = EXCLUDED.fixed_in_revision,
                         search_text = EXCLUDED.search_text,
@@ -407,7 +398,6 @@ impl Store {
                 .bind(sqlx::types::Json(&finding.references))
                 .bind(verification_status.as_str())
                 .bind(verifier_note)
-                .bind(&finding.dispute_note)
                 .bind(finding.human_decision.as_str())
                 .bind(finding.fixed_in_revision)
                 .bind(&prepared.sha256)
@@ -436,7 +426,7 @@ impl Store {
 
         let Some(review_row) = sqlx::query(
             "SELECT id, project_slug, repo_full_name, title, branch, base_ref, base_sha,
-                    status, depth, current_revision, file_count, added_lines, deleted_lines,
+                    status, current_revision, file_count, added_lines, deleted_lines,
                     created_at, updated_at
              FROM kb_reviews
              WHERE id = $1",
@@ -460,7 +450,6 @@ impl Store {
             base_ref: review_row.get("base_ref"),
             base_sha: review_row.get("base_sha"),
             status: parse_enum(review_row.get("status"))?,
-            depth: parse_enum(review_row.get("depth"))?,
             current_revision: review_row.get("current_revision"),
             created_at: review_row.get("created_at"),
             updated_at: review_row.get("updated_at"),
@@ -471,7 +460,7 @@ impl Store {
 
         let rev_rows = sqlx::query(
             "SELECT review_id, revision, base_sha, head_sha, summary_md, step_summary_md,
-                    snapshot_origin, depth, created_at
+                    created_at
              FROM kb_review_revisions
              WHERE review_id = $1
              ORDER BY revision ASC",
@@ -488,14 +477,12 @@ impl Store {
                 head_sha: row.get("head_sha"),
                 summary_md: row.get("summary_md"),
                 step_summary_md: row.get("step_summary_md"),
-                snapshot_origin: parse_enum(row.get("snapshot_origin"))?,
-                depth: parse_enum(row.get("depth"))?,
                 created_at: row.get("created_at"),
             });
         }
 
         let audit_rows = sqlx::query(
-            "SELECT id, review_id, revision, mode, depth, base_revision, status,
+            "SELECT id, review_id, revision, mode, base_revision, status,
                     summary_md, error_message, runs_json, created_at, updated_at
              FROM kb_review_audits
              WHERE review_id = $1
@@ -510,7 +497,7 @@ impl Store {
                     anchor_verified, duplicate_of_id, severity, original_severity,
                     likelihood, category, file_path, side, start_line, end_line,
                     code_snippet, title, body_md, trigger_md, suggested_fix_md,
-                    references_json, verification_status, verifier_note, dispute_note,
+                    references_json, verification_status, verifier_note,
                     human_decision, fixed_in_revision, created_at, updated_at
              FROM kb_review_findings
              WHERE review_id = $1
@@ -538,7 +525,6 @@ impl Store {
                 review_id: row.get("review_id"),
                 revision: row.get("revision"),
                 mode: parse_enum(row.get("mode"))?,
-                depth: parse_enum(row.get("depth"))?,
                 base_revision: row.get("base_revision"),
                 status: parse_enum(row.get("status"))?,
                 summary_md: row.get("summary_md"),

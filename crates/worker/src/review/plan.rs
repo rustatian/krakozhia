@@ -3,12 +3,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use krakozhia_protocol::audit::{
-    AuditPlan, PlannedSpecialist, ReviewAuditMode, ReviewDepth, SkippedSpecialist, SpecialistLens,
+    AuditPlan, PlannedSpecialist, ReviewAuditMode, SkippedSpecialist, SpecialistLens,
 };
 use krakozhia_protocol::skill::SkillsBundleEntry;
 use krakozhia_protocol::temporal::{AuditManifestGate, is_infra_path, is_perf_systems_path};
 
-use super::lenses::max_active_lenses;
+use super::lenses::MAX_SPECIALIST_LENSES;
 
 /// Maximum planner focus bullets kept per specialist lens.
 pub(super) const MAX_FOCUS_BULLETS_PER_LENS: usize = 6;
@@ -22,23 +22,13 @@ pub struct ValidatedPlan {
     pub skipped: Vec<SkippedSpecialist>,
 }
 
-/// Returns true when the audit pass should skip planning and run `review_general` directly.
-pub fn should_use_general_fast_path(gate: &AuditManifestGate, depth: ReviewDepth) -> bool {
-    match depth {
-        ReviewDepth::Quick => true,
-        ReviewDepth::Standard => gate.tiny_diff,
-        ReviewDepth::Deep => false,
-    }
-}
-
-/// Validates raw LLM planner output against fixed lenses, depth cap, and eligible skills.
+/// Validates raw LLM planner output against fixed lenses, cap, and eligible skills.
 pub fn validate_plan_to_steps(
     raw: &AuditPlan,
     gate: &AuditManifestGate,
-    depth: ReviewDepth,
     candidate_skills: &[SkillsBundleEntry],
 ) -> Result<ValidatedPlan, String> {
-    let max_lenses = max_active_lenses(depth);
+    let max_lenses = MAX_SPECIALIST_LENSES;
     let skill_lenses: BTreeMap<&str, &[String]> = candidate_skills
         .iter()
         .map(|sk| (sk.name.as_str(), sk.lenses.as_slice()))
@@ -112,16 +102,15 @@ pub fn validate_plan_to_steps(
     })
 }
 
-/// Builds a deterministic rule-based specialist plan from diff metadata, mode, and depth.
+/// Builds a deterministic rule-based specialist plan from diff metadata and mode.
 pub fn build_deterministic_fallback_steps(
     gate: &AuditManifestGate,
     mode: ReviewAuditMode,
-    depth: ReviewDepth,
     candidate_skills: &[SkillsBundleEntry],
     reason: &str,
 ) -> ValidatedPlan {
     let trimmed_reason = reason.trim();
-    if should_use_general_fast_path(gate, depth) {
+    if gate.tiny_diff {
         return ValidatedPlan {
             summary: if trimmed_reason.is_empty() {
                 "General fast path".to_string()
@@ -134,7 +123,7 @@ pub fn build_deterministic_fallback_steps(
         };
     }
 
-    let max_lenses = max_active_lenses(depth);
+    let max_lenses = MAX_SPECIALIST_LENSES;
     let active_paths: &[String] =
         if mode == ReviewAuditMode::Delta && gate.has_delta && !gate.delta_touched_paths.is_empty()
         {
@@ -289,7 +278,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn validate_plan_and_fallback_respect_depth_docs_only_and_delta_paths() {
+    fn validate_plan_and_fallback_respect_caps_docs_only_and_delta_paths() {
         let docs_gate = AuditManifestGate {
             docs_only: true,
             ..Default::default()
@@ -309,11 +298,10 @@ mod tests {
             ],
             ..Default::default()
         };
-        let clean = validate_plan_to_steps(&raw, &docs_gate, ReviewDepth::Standard, &[]).unwrap();
+        let clean = validate_plan_to_steps(&raw, &docs_gate, &[]).unwrap();
         assert_eq!(clean.steps.len(), 1);
         assert_eq!(clean.steps[0].lens, SpecialistLens::StandardsSimplification);
 
-        // Deep depth lifts the 4-lens cap to all 5 lenses.
         let all_five = AuditPlan {
             selected: SpecialistLens::ALL
                 .into_iter()
@@ -335,11 +323,8 @@ mod tests {
             languages: vec!["rust".to_string()],
             ..Default::default()
         };
-        let standard =
-            validate_plan_to_steps(&all_five, &code_gate, ReviewDepth::Standard, &[]).unwrap();
-        assert_eq!(standard.steps.len(), 4);
-        let deep = validate_plan_to_steps(&all_five, &code_gate, ReviewDepth::Deep, &[]).unwrap();
-        assert_eq!(deep.steps.len(), 5);
+        let capped = validate_plan_to_steps(&all_five, &code_gate, &[]).unwrap();
+        assert_eq!(capped.steps.len(), MAX_SPECIALIST_LENSES);
 
         // Delta mode fallback scopes infra/perf checks strictly to delta_touched_paths.
         let delta_gate = AuditManifestGate {
@@ -357,7 +342,6 @@ mod tests {
         let delta_fallback = build_deterministic_fallback_steps(
             &delta_gate,
             ReviewAuditMode::Delta,
-            ReviewDepth::Standard,
             &[],
             "planner timeout",
         );
@@ -375,13 +359,13 @@ mod tests {
                 .any(|s| s.lens == SpecialistLens::PerformanceSystems)
         );
 
-        // Quick depth always uses the general fast path; Deep never does.
         let tiny = AuditManifestGate {
             tiny_diff: true,
             ..Default::default()
         };
-        assert!(should_use_general_fast_path(&code_gate, ReviewDepth::Quick));
-        assert!(should_use_general_fast_path(&tiny, ReviewDepth::Standard));
-        assert!(!should_use_general_fast_path(&tiny, ReviewDepth::Deep));
+        let tiny_fallback =
+            build_deterministic_fallback_steps(&tiny, ReviewAuditMode::Full, &[], "");
+        assert!(!tiny_fallback.used_fallback);
+        assert!(tiny_fallback.steps.is_empty());
     }
 }

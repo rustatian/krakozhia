@@ -67,7 +67,7 @@
   <text x="42" y="260" class="sans card-title" fill="#1c559c">ktui (Rex)</text>
   <text x="328" y="260" text-anchor="end" class="mono" font-size="10" fill="#1c559c">Temporal gRPC</text>
   <text x="42" y="286" class="sans body">Inbox, 4-stage Graph, Verified Findings, Overview</text>
-  <text x="42" y="303" class="mono code">Badges: VER, UNVER, DISPUTED + proof notes</text>
+  <text x="42" y="303" class="mono code">Badges: VER, UNVER + verifier proof notes</text>
   <text x="42" y="320" class="sans muted">Actions: S (Fix Queue), d (Dismiss), a (Approve)</text>
   <text x="42" y="336" class="sans muted">OSC 7501 status, signed OSC 7577 resume</text>
 
@@ -76,8 +76,8 @@
   <path d="M 28 384 Q 28 374 38 374 L 332 374 Q 342 374 342 384 L 342 402 L 28 402 Z" fill="#e7f5ed"/>
   <text x="42" y="392" class="sans card-title" fill="#1b6e42">krakozhia CLI</text>
   <text x="328" y="392" text-anchor="end" class="mono" font-size="10" fill="#1b6e42">gRPC + S3</text>
-  <text x="42" y="418" class="mono code">krakozhia review push|dispute|watch|list</text>
-  <text x="42" y="434" class="mono code">flags: --depth quick|standard|deep, --full</text>
+  <text x="42" y="418" class="mono code">krakozhia push [id] | watch &lt;id&gt;</text>
+  <text x="42" y="434" class="mono code">flags: --base &lt;ref&gt;, --summary &lt;text&gt;</text>
   <text x="42" y="450" class="mono code">krakozhia skills upload --manifest ...</text>
   <text x="42" y="467" class="sans muted">Full repo snapshot + delta.patch + Stage 0 gate</text>
   <text x="42" y="483" class="sans muted">Rebase fallback + transient RPC retry backoff</text>

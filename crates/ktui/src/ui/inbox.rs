@@ -5,12 +5,13 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Padding, Paragraph, Row, Table, Wrap};
 
 use crate::state::{AppState, InboxStatusFilter, can_approve_summary, is_blocking_audit_status};
+use krakozhia_protocol::audit::ReviewAuditStatus;
 use krakozhia_protocol::review::{ReviewStatus, ReviewSummary};
 
 use super::LayoutTier;
 use super::theme::{
-    FG_ACCENT, FG_ERROR, FG_MUTED, FG_SUCCESS, FG_WARNING, active_pill_style, audit_status_badge,
-    bar_pad, border_style, focused_border_style, list_scroll_offset, muted_style, panel_style,
+    FG_ACCENT, FG_MUTED, FG_SUCCESS, FG_WARNING, active_pill_style, audit_status_badge, bar_pad,
+    border_style, focused_border_style, list_scroll_offset, muted_style, panel_style,
     render_vertical_scrollbar, review_status_badge, sanitize_terminal_text, selected_style,
     truncate_display_width, truncate_sanitized_display_width,
 };
@@ -434,7 +435,12 @@ fn render_review_row<'a>(
         &sanitized_project_text(&summary.review.project),
         usize::from(cols.project_w),
     );
-    let title_prefix = if can_approve_summary(summary) {
+    let title_prefix = if can_approve_summary(summary)
+        && !summary
+            .audit_summary
+            .as_ref()
+            .is_some_and(|a| a.status == ReviewAuditStatus::FixesApproved)
+    {
         "✓ "
     } else {
         ""
@@ -452,12 +458,7 @@ fn render_review_row<'a>(
         a.confirmed_count
             .max(0)
             .saturating_add(a.unverified_count.max(0))
-            .saturating_add(a.disputed_count.max(0))
     });
-    let disputed_count = summary
-        .audit_summary
-        .as_ref()
-        .map_or(0, |a| a.disputed_count.max(0));
     let info_budget = usize::from(cols.info_w());
     let mut info_parts = Vec::new();
     let mut info_used = 0usize;
@@ -470,20 +471,6 @@ fn render_review_row<'a>(
         let label = format!("f:{actionable_count}");
         info_used += label.len();
         info_parts.push(Span::styled(label, count_style));
-    }
-    if disputed_count > 0 && !dim_approved {
-        let disp_label = format!("!{disputed_count}");
-        let sep = usize::from(!info_parts.is_empty());
-        if info_used + sep + disp_label.len() <= info_budget {
-            if sep > 0 {
-                info_parts.push(Span::raw(" "));
-            }
-            info_used += sep + disp_label.len();
-            info_parts.push(Span::styled(
-                disp_label,
-                Style::new().fg(FG_ERROR).add_modifier(Modifier::BOLD),
-            ));
-        }
     }
     if summary.has_warnings {
         let sep = usize::from(!info_parts.is_empty());
@@ -565,8 +552,6 @@ fn render_review_row<'a>(
 fn inbox_section_title(status_filter: InboxStatusFilter, count: usize) -> String {
     match status_filter {
         InboxStatusFilter::Active => format!(" In Work ({count}) "),
-        InboxStatusFilter::Open => format!(" Open ({count}) "),
-        InboxStatusFilter::Changes => format!(" Changes ({count}) "),
         InboxStatusFilter::Approved => format!(" Approved ({count}) "),
         InboxStatusFilter::All => format!(" All Reviews ({count}) "),
     }
@@ -751,7 +736,12 @@ fn render_reviews_compact_list(frame: &mut Frame<'_>, area: Rect, state: &AppSta
                 } else {
                     status_badge.span()
                 };
-                let title_raw = if can_approve_summary(summary) {
+                let title_raw = if can_approve_summary(summary)
+                    && !summary
+                        .audit_summary
+                        .as_ref()
+                        .is_some_and(|a| a.status == ReviewAuditStatus::FixesApproved)
+                {
                     format!("✓ {}", summary.review.title)
                 } else {
                     summary.review.title.clone()
@@ -802,7 +792,6 @@ fn render_reviews_compact_list(frame: &mut Frame<'_>, area: Rect, state: &AppSta
                     a.confirmed_count
                         .max(0)
                         .saturating_add(a.unverified_count.max(0))
-                        .saturating_add(a.disputed_count.max(0))
                 });
                 if actionable_count > 0 {
                     let count_style = if dim_approved {
@@ -816,19 +805,6 @@ fn render_reviews_compact_list(frame: &mut Frame<'_>, area: Rect, state: &AppSta
                         max_w,
                         format!("f:{actionable_count}"),
                         count_style,
-                    );
-                }
-                let disputed_count = summary
-                    .audit_summary
-                    .as_ref()
-                    .map_or(0, |a| a.disputed_count.max(0));
-                if disputed_count > 0 && !dim_approved {
-                    push_meta_span(
-                        &mut line2_spans,
-                        &mut used_w,
-                        max_w,
-                        format!("!{disputed_count}"),
-                        Style::new().fg(FG_ERROR).add_modifier(Modifier::BOLD),
                     );
                 }
                 if summary.has_warnings {

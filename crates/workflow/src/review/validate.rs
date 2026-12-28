@@ -5,8 +5,7 @@ use std::collections::BTreeSet;
 use krakozhia_protocol::audit::{ReviewAuditDetailResponse, ReviewAuditStatus};
 use krakozhia_protocol::review::ReviewStatus;
 use krakozhia_protocol::temporal::{
-    CancelAuditInput, PushRevisionInput, SubmitDisputeInput, SubmitFixPlanInput,
-    UpdateReviewStatusInput,
+    CancelAuditInput, PushRevisionInput, SubmitFixPlanInput, UpdateReviewStatusInput,
 };
 
 use super::{BoxErr, ReviewWorkflow, val_err};
@@ -46,54 +45,6 @@ impl ReviewWorkflow {
         }
         if input.snapshot_key.trim().is_empty() {
             return Err(val_err("snapshot_key is required"));
-        }
-        Ok(())
-    }
-
-    pub(crate) fn check_submit_dispute(&self, input: &SubmitDisputeInput) -> Result<(), BoxErr> {
-        if self.is_closed() {
-            return Err(val_err("cannot dispute findings on a closed review"));
-        }
-        let latest =
-            self.require_current_audit(&input.audit_id, "review has no audit to dispute")?;
-        if !matches!(
-            latest.audit.status,
-            ReviewAuditStatus::FixesApproved | ReviewAuditStatus::AwaitingHuman
-        ) {
-            return Err(val_err(
-                "audit must be in fixes_approved or awaiting_human to submit a dispute",
-            ));
-        }
-        if input.disputes.is_empty() {
-            return Err(val_err("at least one dispute entry is required"));
-        }
-
-        let eligible_ids: BTreeSet<i64> = latest
-            .findings
-            .iter()
-            .filter(|f| f.duplicate_of_id.is_none() && f.verification_status.is_actionable())
-            .map(|f| f.id)
-            .collect();
-        let mut seen = BTreeSet::new();
-        for dispute in &input.disputes {
-            if !seen.insert(dispute.finding_id) {
-                return Err(val_err(format!(
-                    "duplicate dispute for finding {}",
-                    dispute.finding_id
-                )));
-            }
-            if !eligible_ids.contains(&dispute.finding_id) {
-                return Err(val_err(format!(
-                    "finding {} is not an eligible actionable primary finding",
-                    dispute.finding_id
-                )));
-            }
-            if dispute.note.trim().is_empty() {
-                return Err(val_err(format!(
-                    "dispute note with proof is required for finding {}",
-                    dispute.finding_id
-                )));
-            }
         }
         Ok(())
     }
@@ -162,10 +113,7 @@ impl ReviewWorkflow {
         if input.status == ReviewStatus::Approved
             && let Some(latest) = &self.detail.latest_audit
             && latest.audit.revision == self.detail.review.current_revision
-            && matches!(
-                latest.audit.status,
-                ReviewAuditStatus::Reviewing | ReviewAuditStatus::FixesApproved
-            )
+            && latest.audit.status == ReviewAuditStatus::Reviewing
         {
             return Err(val_err(format!(
                 "cannot approve while audit is {}",

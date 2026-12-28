@@ -50,9 +50,6 @@ pub(crate) fn build_finding_search_text(f: &ReviewFinding) -> FindingSearchText 
     if !verifier_note.is_empty() {
         let _ = writeln!(out, "verifier: {verifier_note}");
     }
-    if !f.dispute_note.trim().is_empty() {
-        let _ = writeln!(out, "dispute: {}", f.dispute_note.trim());
-    }
     if !f.body_md.trim().is_empty() {
         let _ = writeln!(out, "{}", f.body_md.trim());
     }
@@ -95,7 +92,6 @@ pub(crate) fn decode_finding_row(row: &PgRow) -> Result<ReviewFinding, StoreErro
         references: references.0,
         verification_status,
         verifier_note: row.get("verifier_note"),
-        dispute_note: row.get("dispute_note"),
         human_decision: parse_enum(row.get("human_decision"))?,
         fixed_in_revision: row.get("fixed_in_revision"),
         created_at: row.get("created_at"),

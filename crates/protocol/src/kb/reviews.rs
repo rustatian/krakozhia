@@ -68,7 +68,7 @@ pub struct KbReviewDetailResponse {
 /// Request payload for `kb_search_reviews`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SearchKbReviewsRequest {
-    /// Optional semantic and lexical search query over titles, bodies, verifier notes, and dispute proofs.
+    /// Optional semantic and lexical search query over titles, bodies, and verifier notes.
     #[serde(default)]
     pub query: String,
     /// Optional project slug filter.
@@ -121,8 +121,6 @@ pub struct KbReviewSearchHit {
     pub body_md: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub verifier_note: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub dispute_note: String,
     pub score: f64,
     pub created_at: DateTime<Utc>,
 }
@@ -155,30 +153,23 @@ pub struct KbReviewBucketStats {
     pub verified_count: i64,
     pub verifier_dismissed_count: i64,
     pub unverified_count: i64,
-    pub disputed_count: i64,
     pub human_dismissed_count: i64,
     pub approved_fix_count: i64,
     pub fixed_count: i64,
     pub resolution_rate: f64,
     pub verifier_dismissal_rate: f64,
-    pub dispute_escape_rate: f64,
 }
 
 impl KbReviewBucketStats {
     /// Recomputes derived rate fields from raw counts.
     pub fn compute_rates(&mut self) {
-        let verified_denominator =
-            self.verified_count + self.disputed_count + self.human_dismissed_count;
+        let verified_denominator = self.verified_count + self.human_dismissed_count;
         self.resolution_rate = ratio(
             self.fixed_count,
             verified_denominator + self.unverified_count,
         );
         self.verifier_dismissal_rate =
             ratio(self.verifier_dismissed_count, self.total_primary_findings);
-        self.dispute_escape_rate = ratio(
-            self.disputed_count + self.human_dismissed_count,
-            verified_denominator,
-        );
     }
 }
 
@@ -217,15 +208,13 @@ mod tests {
         empty.compute_rates();
         assert_eq!(empty.resolution_rate, 0.0);
         assert_eq!(empty.verifier_dismissal_rate, 0.0);
-        assert_eq!(empty.dispute_escape_rate, 0.0);
 
         let mut populated = KbReviewBucketStats {
             key: "overall".to_string(),
             total_primary_findings: 20,
-            verified_count: 8,
+            verified_count: 9,
             verifier_dismissed_count: 8,
             unverified_count: 2,
-            disputed_count: 1,
             human_dismissed_count: 1,
             approved_fix_count: 9,
             fixed_count: 9,
@@ -234,6 +223,5 @@ mod tests {
         populated.compute_rates();
         assert!((populated.resolution_rate - 0.75).abs() < 1e-9);
         assert!((populated.verifier_dismissal_rate - 0.4).abs() < 1e-9);
-        assert!((populated.dispute_escape_rate - 0.2).abs() < 1e-9);
     }
 }

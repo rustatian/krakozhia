@@ -1,4 +1,4 @@
-//! Multi-agent review audit state, specialist plans, deduplication, verification, and dispute DTOs.
+//! Multi-agent review audit state, specialist plans, deduplication, and verification DTOs.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -9,87 +9,8 @@ use serde::{Deserialize, Serialize};
 use crate::finding::{ReviewFinding, ReviewFindingLikelihood, ReviewFindingSeverity};
 use crate::is_zero_i32;
 
-const DEFAULT_REVIEW_MODEL: &str = "gemini-4-neon-high";
-
-fn default_review_model() -> String {
-    DEFAULT_REVIEW_MODEL.to_string()
-}
-
-/// Review depth level controlling specialist fan-out.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum ReviewDepth {
-    /// Single general finder pass plus verification.
-    Quick,
-    /// Planner with up to 4 specialist lenses (general finder on tiny diffs) plus verification.
-    #[default]
-    Standard,
-    /// Full specialist coverage across all applicable lenses plus verification.
-    Deep,
-}
-
-impl_str_enum!(ReviewDepth, "review depth", {
-    Quick => "quick",
-    Standard => "standard",
-    Deep => "deep",
-});
-
-/// Configurable model parameters for an audit pass.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReviewModelConfig {
-    #[serde(default = "default_review_model")]
-    pub planner_model: String,
-    #[serde(default = "default_review_model")]
-    pub reviewer_model: String,
-    #[serde(default = "default_review_model")]
-    pub deduplicator_model: String,
-    #[serde(default = "default_review_model")]
-    pub verifier_model: String,
-}
-
-impl Default for ReviewModelConfig {
-    fn default() -> Self {
-        Self {
-            planner_model: default_review_model(),
-            reviewer_model: default_review_model(),
-            deduplicator_model: default_review_model(),
-            verifier_model: default_review_model(),
-        }
-    }
-}
-
-impl ReviewModelConfig {
-    /// Builds a model config assigning one model to every audit stage.
-    pub fn all(model: impl Into<String>) -> Self {
-        let model = model.into();
-        Self {
-            planner_model: model.clone(),
-            reviewer_model: model.clone(),
-            deduplicator_model: model.clone(),
-            verifier_model: model,
-        }
-    }
-
-    /// Returns the configured model identifier for `step`, falling back to `DEFAULT_REVIEW_MODEL`.
-    pub fn model_for(&self, step: ReviewStep) -> &str {
-        let raw = match step {
-            ReviewStep::Planner => self.planner_model.trim(),
-            ReviewStep::Deduplicator => self.deduplicator_model.trim(),
-            ReviewStep::Verifier => self.verifier_model.trim(),
-            ReviewStep::General
-            | ReviewStep::CorrectnessSecurity
-            | ReviewStep::StandardsSimplification
-            | ReviewStep::TestsVerification
-            | ReviewStep::PerformanceSystems
-            | ReviewStep::InfraOps => self.reviewer_model.trim(),
-        };
-        if raw.is_empty() {
-            DEFAULT_REVIEW_MODEL
-        } else {
-            raw
-        }
-    }
-}
+/// Default reviewer model assigned to every audit step.
+pub const DEFAULT_REVIEW_MODEL: &str = "gemini-4-neon-high";
 
 /// Fixed catalog of specialist review lenses executed on reviewer workers.
 #[derive(
@@ -347,8 +268,6 @@ pub struct ReviewAuditSummary {
     pub dismissed_count: i32,
     #[serde(default, skip_serializing_if = "is_zero_i32")]
     pub unverified_count: i32,
-    #[serde(default, skip_serializing_if = "is_zero_i32")]
-    pub disputed_count: i32,
     pub approved_fix_count: i32,
     pub fixed_count: i32,
 }
@@ -360,8 +279,6 @@ pub struct ReviewAudit {
     pub review_id: String,
     pub revision: i32,
     pub mode: ReviewAuditMode,
-    #[serde(default)]
-    pub depth: ReviewDepth,
     /// Base revision number for delta audits.
     #[serde(default, skip_serializing_if = "is_zero_i32")]
     pub base_revision: i32,
@@ -403,23 +320,9 @@ pub struct ReviewAuditRun {
 }
 
 impl ReviewAuditRun {
-    /// Builds a queued run record with canonical metadata from `step` and `models`.
-    pub fn queued(
-        id: i64,
-        audit_id: &str,
-        step: ReviewStep,
-        models: &ReviewModelConfig,
-        now: DateTime<Utc>,
-    ) -> Self {
-        Self::queued_with_key(
-            id,
-            audit_id,
-            step.node_key(),
-            step,
-            step.label(),
-            models,
-            now,
-        )
+    /// Builds a queued run record with canonical metadata from `step`.
+    pub fn queued(id: i64, audit_id: &str, step: ReviewStep, now: DateTime<Utc>) -> Self {
+        Self::queued_with_key(id, audit_id, step.node_key(), step, step.label(), now)
     }
 
     /// Builds a queued run record with a custom batch node key and display label.
@@ -429,7 +332,6 @@ impl ReviewAuditRun {
         node_key: &str,
         step: ReviewStep,
         label: &str,
-        models: &ReviewModelConfig,
         now: DateTime<Utc>,
     ) -> Self {
         Self {
@@ -438,7 +340,7 @@ impl ReviewAuditRun {
             node_key: node_key.to_string(),
             node_kind: step.node_kind(),
             label: label.to_string(),
-            model: models.model_for(step).to_string(),
+            model: DEFAULT_REVIEW_MODEL.to_string(),
             status: ReviewAuditRunStatus::Queued,
             stage_message: "Queued".to_string(),
             updated_at: now,
@@ -491,15 +393,6 @@ pub struct AuditPlan {
     /// Omitted specialist lenses.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skipped: Vec<SkippedSpecialist>,
-}
-
-/// Per-finding dispute submitted by a coding agent with runtime or test proof.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct DisputeDecisionInput {
-    /// Finding identifier to dispute.
-    pub finding_id: i64,
-    /// Concrete runtime, source, or test proof showing why the finding is a false positive.
-    pub note: String,
 }
 
 /// Output produced by the Stage 2 deduplicator activity.
@@ -712,39 +605,8 @@ mod tests {
             assert_eq!(SpecialistLens::from_str(lens.as_str()), Ok(lens));
             assert_eq!(lens.to_step().node_key(), lens.as_str());
         }
-        let models = ReviewModelConfig::default();
-        assert_eq!(models.model_for(ReviewStep::Planner), DEFAULT_REVIEW_MODEL);
-        assert_eq!(
-            models.model_for(ReviewStep::CorrectnessSecurity),
-            DEFAULT_REVIEW_MODEL
-        );
-        assert_eq!(
-            models.model_for(ReviewStep::Deduplicator),
-            DEFAULT_REVIEW_MODEL
-        );
-        assert_eq!(models.model_for(ReviewStep::Verifier), DEFAULT_REVIEW_MODEL);
-        let custom = ReviewModelConfig {
-            planner_model: "p-mod".to_string(),
-            reviewer_model: "r-mod".to_string(),
-            deduplicator_model: "d-mod".to_string(),
-            verifier_model: "v-mod".to_string(),
-        };
-        assert_eq!(custom.model_for(ReviewStep::Planner), "p-mod");
-        assert_eq!(custom.model_for(ReviewStep::General), "r-mod");
-        assert_eq!(custom.model_for(ReviewStep::Deduplicator), "d-mod");
-        assert_eq!(custom.model_for(ReviewStep::Verifier), "v-mod");
-        let all_models = ReviewModelConfig::all("gemini-4-neon-xhigh");
-        assert_eq!(
-            all_models.model_for(ReviewStep::Verifier),
-            "gemini-4-neon-xhigh"
-        );
-        assert_eq!(
-            all_models.model_for(ReviewStep::Deduplicator),
-            "gemini-4-neon-xhigh"
-        );
-        for depth in [ReviewDepth::Quick, ReviewDepth::Standard, ReviewDepth::Deep] {
-            assert_eq!(ReviewDepth::from_str(depth.as_str()), Ok(depth));
-        }
+        let queued = ReviewAuditRun::queued(1, "aud-1", ReviewStep::Planner, Utc::now());
+        assert_eq!(queued.model, DEFAULT_REVIEW_MODEL);
         for verdict in [
             VerifierVerdictKind::Verified,
             VerifierVerdictKind::Dismissed,
