@@ -47,7 +47,7 @@
       "name": "redlamp-rules",
       "source": "kb/skills",
       "project": "redlamp",
-      "lenses": ["standards-simplification"]
+      "lenses": ["correctness-security", "standards-simplification", "tests-verification", "infra-ops"]
     },
     {
       "name": "use-modern-go",
