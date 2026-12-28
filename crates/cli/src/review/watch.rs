@@ -22,7 +22,7 @@ pub(super) async fn run_watch(
     let review_id = parse_review_id(&args.id)?;
     let timeout = parse_duration(&args.timeout)?;
     let result = poll_until(&review_id, temporal, timeout, |s| {
-        s.phase == ReviewPhase::AwaitingTriage || is_human_action_complete(s, args.ignore_approved)
+        is_human_action_complete(s, args.ignore_approved)
     })
     .await?;
 

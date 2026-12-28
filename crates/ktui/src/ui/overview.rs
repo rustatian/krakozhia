@@ -12,8 +12,9 @@ use crate::state::AppState;
 use super::RenderCache;
 use super::markdown::render_markdown;
 use super::theme::{
-    BG_PANEL, FG_ACCENT, FG_MUTED, border_style, muted_style, render_scrolled_lines,
-    render_vertical_scrollbar, scroll_title_suffix, truncate_chars, wrap_styled_lines,
+    BG_PANEL, FG_ACCENT, FG_MUTED, FG_WARNING, border_style, muted_style, render_scrolled_lines,
+    render_vertical_scrollbar, sanitize_terminal_text, scroll_title_suffix, truncate_chars,
+    wrap_styled_lines,
 };
 
 pub(super) fn render_overview(
@@ -62,6 +63,7 @@ pub(super) fn render_overview(
     let inner = base_block.inner(notes_area);
 
     let mut hasher = DefaultHasher::new();
+    detail_state.warnings.hash(&mut hasher);
     rev.step_summary_md.hash(&mut hasher);
     rev.summary_md.hash(&mut hasher);
     let content_hash = hasher.finish();
@@ -73,6 +75,26 @@ pub(super) fn render_overview(
         content_hash,
         || {
             let mut lines = Vec::new();
+            if !detail_state.warnings.is_empty() {
+                lines.push(Line::from(Span::styled(
+                    "Warnings",
+                    Style::new().fg(FG_WARNING).add_modifier(Modifier::BOLD),
+                )));
+                for warning in &detail_state.warnings {
+                    let single_line = warning
+                        .lines()
+                        .map(str::trim)
+                        .filter(|line| !line.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let clean = sanitize_terminal_text(&single_line);
+                    lines.push(Line::from(Span::styled(
+                        format!("- {clean}"),
+                        Style::new().fg(FG_WARNING),
+                    )));
+                }
+                lines.push(Line::default());
+            }
             if !rev.step_summary_md.trim().is_empty() {
                 lines.push(Line::from(Span::styled(
                     "Step Summary",

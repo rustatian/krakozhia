@@ -1,10 +1,11 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use krakozhia_protocol::audit::ReviewAuditStatus;
 use krakozhia_protocol::review::ReviewStatus;
 use ktui::state::{
-    AppState, ConfirmSendConfirmedModal, DetailState, DetailTab, FindingsPane, InboxStatusFilter,
-    ModalState, Route, SendConfirmedBlock, ToastLevel, approve_summary_disabled_reason,
-    build_review_graph_layout, is_blocking_audit_status, send_confirmed_block_reason,
-    sorted_confirmed_finding_ids,
+    AppState, ConfirmDismissFindingModal, ConfirmSendQueueModal, DetailState, DetailTab,
+    FindingsPane, InboxStatusFilter, ModalState, Route, SendQueueBlock, ToastLevel,
+    approve_summary_disabled_reason, build_review_graph_layout, dismiss_finding_disabled_reason,
+    is_blocking_audit_status, send_queue_block_reason, sorted_actionable_finding_ids,
 };
 
 use super::RuntimeEffect;
@@ -106,16 +107,27 @@ fn handle_modal_key(state: &mut AppState, key: KeyEvent, effects: &mut Vec<Runti
             }
             _ => state.modal = Some(ModalState::Search { query }),
         },
-        ModalState::ConfirmSendConfirmed(payload) => match key.code {
+        ModalState::ConfirmSendQueue(payload) => match key.code {
             KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
-                effects.push(RuntimeEffect::SendConfirmed {
+                effects.push(RuntimeEffect::SendQueue {
                     review_id: payload.review_id,
                     audit_id: payload.audit_id,
                     finding_ids: payload.finding_ids,
                 });
             }
             KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {}
-            _ => state.modal = Some(ModalState::ConfirmSendConfirmed(payload)),
+            _ => state.modal = Some(ModalState::ConfirmSendQueue(payload)),
+        },
+        ModalState::ConfirmDismissFinding(payload) => match key.code {
+            KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                effects.push(RuntimeEffect::DismissFinding {
+                    review_id: payload.review_id,
+                    audit_id: payload.audit_id,
+                    finding_id: payload.finding_id,
+                });
+            }
+            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {}
+            _ => state.modal = Some(ModalState::ConfirmDismissFinding(payload)),
         },
     }
 }
@@ -329,74 +341,127 @@ fn handle_graph_key(state: &mut AppState, key: KeyEvent) {
     }
 }
 
-fn handle_findings_key(state: &mut AppState, key: KeyEvent) {
-    if key.code == KeyCode::Char('S') {
-        let Some(detail_state) = state.detail.as_ref() else {
-            return;
-        };
-        let Some(detail) = detail_state.detail.as_ref() else {
-            return;
-        };
-        let Some(audit) = detail.latest_audit.as_ref() else {
-            state.set_toast(ToastLevel::Info, "No audit available.");
-            return;
-        };
-        let counts = detail_state.confirmed_send_counts();
-        if let Some(block) =
-            send_confirmed_block_reason(detail.review.status, audit.audit.status, counts.confirmed)
-        {
-            match block {
-                SendConfirmedBlock::Info(msg) => state.set_toast(ToastLevel::Info, msg),
-                SendConfirmedBlock::Warning(msg) => state.set_toast(ToastLevel::Warning, msg),
-            }
-            return;
-        }
-        let finding_ids = sorted_confirmed_finding_ids(&audit.findings);
-        state.modal = Some(ModalState::ConfirmSendConfirmed(Box::new(
-            ConfirmSendConfirmedModal {
-                review_id: detail.review.id.clone(),
-                audit_id: audit.audit.id.clone(),
-                finding_ids,
-                pending_count: counts.pending,
-            },
-        )));
-        return;
-    }
-
-    let Some(detail_state) = state.detail.as_mut() else {
+fn open_send_queue_modal(state: &mut AppState) {
+    let Some(detail_state) = state.detail.as_ref() else {
         return;
     };
+    let Some(detail) = detail_state.detail.as_ref() else {
+        return;
+    };
+    let Some(audit) = detail.latest_audit.as_ref() else {
+        state.set_toast(ToastLevel::Info, "No audit available.");
+        return;
+    };
+    let counts = detail_state.actionable_send_counts();
+    if let Some(block) =
+        send_queue_block_reason(detail.review.status, audit.audit.status, counts.total)
+    {
+        match block {
+            SendQueueBlock::Info(msg) => state.set_toast(ToastLevel::Info, msg),
+            SendQueueBlock::Warning(msg) => state.set_toast(ToastLevel::Warning, msg),
+        }
+        return;
+    }
+    let finding_ids = sorted_actionable_finding_ids(&audit.findings);
+    state.modal = Some(ModalState::ConfirmSendQueue(Box::new(
+        ConfirmSendQueueModal {
+            review_id: detail.review.id.clone(),
+            audit_id: audit.audit.id.clone(),
+            finding_ids,
+            unverified_count: counts.unverified,
+            disputed_count: counts.disputed,
+        },
+    )));
+}
+
+fn open_dismiss_finding_modal(state: &mut AppState) {
+    let Some(detail_state) = state.detail.as_ref() else {
+        return;
+    };
+    let Some(detail) = detail_state.detail.as_ref() else {
+        return;
+    };
+    let Some(audit) = detail.latest_audit.as_ref() else {
+        state.set_toast(ToastLevel::Info, "No audit available.");
+        return;
+    };
+    if detail.review.status.is_closed() {
+        state.set_toast(
+            ToastLevel::Warning,
+            "Cannot dismiss findings on a closed review.",
+        );
+        return;
+    }
+    if audit.audit.status != ReviewAuditStatus::AwaitingHuman {
+        state.set_toast(
+            ToastLevel::Info,
+            "Findings can only be dismissed while awaiting human review.",
+        );
+        return;
+    }
+    let Some(finding) = detail_state.selected_visible_finding() else {
+        state.set_toast(ToastLevel::Info, "No finding selected.");
+        return;
+    };
+    if let Some(reason) = dismiss_finding_disabled_reason(finding) {
+        state.set_toast(ToastLevel::Info, reason);
+        return;
+    }
+    state.modal = Some(ModalState::ConfirmDismissFinding(Box::new(
+        ConfirmDismissFindingModal {
+            review_id: detail.review.id.clone(),
+            audit_id: audit.audit.id.clone(),
+            finding_id: finding.id,
+            finding_title: finding.title.clone(),
+        },
+    )));
+}
+
+fn handle_findings_key(state: &mut AppState, key: KeyEvent) {
     match key.code {
+        KeyCode::Char('S') => open_send_queue_modal(state),
+        KeyCode::Char('d') => open_dismiss_finding_modal(state),
         KeyCode::Tab | KeyCode::BackTab => {
-            detail_state.findings_pane = detail_state.findings_pane.toggle();
+            if let Some(detail_state) = state.detail.as_mut() {
+                detail_state.findings_pane = detail_state.findings_pane.toggle();
+            }
         }
         KeyCode::Char('h') => {
-            detail_state.show_hidden_findings = !detail_state.show_hidden_findings;
-            detail_state.selected_finding_index = 0;
-            detail_state.detail_scroll = 0;
+            if let Some(detail_state) = state.detail.as_mut() {
+                detail_state.show_hidden_findings = !detail_state.show_hidden_findings;
+                detail_state.selected_finding_index = 0;
+                detail_state.detail_scroll = 0;
+            }
         }
         KeyCode::Char('c') => {
-            detail_state.findings_node_filter = None;
-            detail_state.selected_finding_index = 0;
-            detail_state.detail_scroll = 0;
+            if let Some(detail_state) = state.detail.as_mut() {
+                detail_state.findings_node_filter = None;
+                detail_state.selected_finding_index = 0;
+                detail_state.detail_scroll = 0;
+            }
         }
-        _ => match detail_state.findings_pane {
-            FindingsPane::List => {
-                let finding_count = detail_state.visible_findings_iter().count();
-                if let Some(next) =
-                    step_list_index(detail_state.selected_finding_index, finding_count, key)
-                    && next != detail_state.selected_finding_index
-                {
-                    detail_state.selected_finding_index = next;
-                    detail_state.detail_scroll = 0;
+        _ => {
+            let Some(detail_state) = state.detail.as_mut() else {
+                return;
+            };
+            match detail_state.findings_pane {
+                FindingsPane::List => {
+                    let finding_count = detail_state.visible_findings_iter().count();
+                    if let Some(next) =
+                        step_list_index(detail_state.selected_finding_index, finding_count, key)
+                        && next != detail_state.selected_finding_index
+                    {
+                        detail_state.selected_finding_index = next;
+                        detail_state.detail_scroll = 0;
+                    }
+                }
+                FindingsPane::Detail => {
+                    if let Some(next) = step_scroll_offset(detail_state.detail_scroll, key) {
+                        detail_state.detail_scroll = next;
+                    }
                 }
             }
-            FindingsPane::Detail => {
-                if let Some(next) = step_scroll_offset(detail_state.detail_scroll, key) {
-                    detail_state.detail_scroll = next;
-                }
-            }
-        },
+        }
     }
 }
 
@@ -413,7 +478,7 @@ mod tests {
     use krakozhia_protocol::audit::{
         ReviewAudit, ReviewAuditDetailResponse, ReviewAuditStatus, ReviewAuditSummary,
     };
-    use krakozhia_protocol::finding::{ReviewFinding, ReviewFindingTriageStatus};
+    use krakozhia_protocol::finding::{FindingVerificationStatus, ReviewFinding};
     use krakozhia_protocol::review::{Review, ReviewDetail, ReviewSummary};
 
     use super::*;
@@ -422,11 +487,11 @@ mod tests {
         KeyEvent::new(code, KeyModifiers::NONE)
     }
 
-    fn make_finding(id: i64, triage_status: ReviewFindingTriageStatus) -> ReviewFinding {
+    fn make_finding(id: i64, verification_status: FindingVerificationStatus) -> ReviewFinding {
         ReviewFinding {
             id,
             node_key: "general".to_string(),
-            triage_status,
+            verification_status,
             ..Default::default()
         }
     }
@@ -458,7 +523,7 @@ mod tests {
                     ..Default::default()
                 },
                 runs: Vec::new(),
-                findings: vec![make_finding(77, ReviewFindingTriageStatus::Confirmed)],
+                findings: vec![make_finding(77, FindingVerificationStatus::Verified)],
             }),
             ..Default::default()
         });
@@ -467,7 +532,7 @@ mod tests {
     }
 
     #[test]
-    fn findings_send_confirmed_opens_modal_and_dispatches_on_confirm() {
+    fn findings_send_queue_and_dismiss_dispatch_expected_effects() {
         let mut state =
             state_with_findings(ReviewStatus::Open, Some(ReviewAuditStatus::AwaitingHuman));
         if let Some(audit) = state
@@ -478,27 +543,53 @@ mod tests {
         {
             audit
                 .findings
-                .push(make_finding(78, ReviewFindingTriageStatus::Pending));
+                .push(make_finding(78, FindingVerificationStatus::Unverified));
+            audit
+                .findings
+                .push(make_finding(79, FindingVerificationStatus::Disputed));
         }
 
         assert!(handle_key_event(&mut state, key(KeyCode::Char('S'))).is_empty());
         assert_eq!(
             state.modal,
-            Some(ModalState::ConfirmSendConfirmed(Box::new(
-                ConfirmSendConfirmedModal {
+            Some(ModalState::ConfirmSendQueue(Box::new(
+                ConfirmSendQueueModal {
                     review_id: "rev_1".to_string(),
                     audit_id: "aud_1".to_string(),
-                    finding_ids: vec![77],
-                    pending_count: 1,
+                    finding_ids: vec![77, 78, 79],
+                    unverified_count: 1,
+                    disputed_count: 1,
                 }
             )))
         );
         assert_eq!(
             handle_key_event(&mut state, key(KeyCode::Enter)),
-            vec![RuntimeEffect::SendConfirmed {
+            vec![RuntimeEffect::SendQueue {
                 review_id: "rev_1".to_string(),
                 audit_id: "aud_1".to_string(),
-                finding_ids: vec![77],
+                finding_ids: vec![77, 78, 79],
+            }]
+        );
+        assert!(state.modal.is_none());
+
+        assert!(handle_key_event(&mut state, key(KeyCode::Char('d'))).is_empty());
+        assert_eq!(
+            state.modal,
+            Some(ModalState::ConfirmDismissFinding(Box::new(
+                ConfirmDismissFindingModal {
+                    review_id: "rev_1".to_string(),
+                    audit_id: "aud_1".to_string(),
+                    finding_id: 77,
+                    finding_title: String::new(),
+                }
+            )))
+        );
+        assert_eq!(
+            handle_key_event(&mut state, key(KeyCode::Char('y'))),
+            vec![RuntimeEffect::DismissFinding {
+                review_id: "rev_1".to_string(),
+                audit_id: "aud_1".to_string(),
+                finding_id: 77,
             }]
         );
         assert!(state.modal.is_none());

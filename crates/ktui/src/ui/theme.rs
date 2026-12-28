@@ -7,7 +7,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use krakozhia_protocol::audit::{ReviewAuditRunStatus, ReviewAuditStatus};
 use krakozhia_protocol::finding::{
-    ReviewFindingHumanDecision, ReviewFindingSeverity, ReviewFindingTriageStatus,
+    FindingVerificationStatus, ReviewFindingHumanDecision, ReviewFindingSeverity,
 };
 use krakozhia_protocol::review::ReviewStatus;
 
@@ -270,11 +270,14 @@ pub(super) const fn severity_badge(severity: ReviewFindingSeverity) -> Badge {
     }
 }
 
-pub(super) const fn triage_badge(status: ReviewFindingTriageStatus) -> Badge {
+pub(super) const fn verification_badge(status: FindingVerificationStatus) -> Badge {
     match status {
-        ReviewFindingTriageStatus::Confirmed => Badge::new("CONF", FG_SUCCESS),
-        ReviewFindingTriageStatus::Dismissed => Badge::new("DISM", FG_MUTED),
-        ReviewFindingTriageStatus::Pending => Badge::new("PEND", FG_ACCENT),
+        FindingVerificationStatus::Verified => Badge::new("VER", FG_SUCCESS),
+        FindingVerificationStatus::Unverified => Badge::new("UNVER", FG_WARNING),
+        FindingVerificationStatus::Disputed => Badge::new("DISPUTED", FG_ERROR),
+        FindingVerificationStatus::VerifierDismissed
+        | FindingVerificationStatus::HumanDismissed => Badge::new("DISM", FG_MUTED),
+        FindingVerificationStatus::Pending => Badge::new("PEND", FG_ACCENT),
     }
 }
 

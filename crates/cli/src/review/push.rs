@@ -23,6 +23,50 @@ pub(super) const MAX_MARKDOWN_FLAG_BYTES: usize = 256 * 1024;
 struct PushTarget {
     review_id: String,
     revision: i32,
+    prior_base_sha: Option<String>,
+    prior_head_sha: Option<String>,
+    existing_models: Option<ReviewModelConfig>,
+}
+
+async fn resolve_push_target(
+    existing_id: Option<&str>,
+    force_full: bool,
+    temporal: &ReviewTemporalClient,
+) -> Result<PushTarget> {
+    let Some(id) = existing_id else {
+        let short = &Uuid::new_v4().simple().to_string()[..12];
+        return Ok(PushTarget {
+            review_id: format!("rev-{short}"),
+            revision: 1,
+            prior_base_sha: None,
+            prior_head_sha: None,
+            existing_models: None,
+        });
+    };
+
+    let current = temporal
+        .get_state(id)
+        .await
+        .with_context(|| format!("load existing review {id}"))?;
+    if current.detail.review.status.is_closed() {
+        bail!("cannot push a revision to closed review {id}");
+    }
+    if current.phase == ReviewPhase::Reviewing {
+        bail!("cannot push a revision while review {id} has an active audit");
+    }
+    let prior_base_sha = (!force_full)
+        .then(|| current.detail.revision.base_sha.trim().to_string())
+        .filter(|sha| !sha.is_empty());
+    let prior_head_sha = (!force_full)
+        .then(|| current.detail.revision.head_sha.trim().to_string())
+        .filter(|sha| !sha.is_empty());
+    Ok(PushTarget {
+        review_id: id.to_string(),
+        revision: current.detail.review.current_revision + 1,
+        prior_base_sha,
+        prior_head_sha,
+        existing_models: Some(current.models),
+    })
 }
 
 pub(super) async fn run_push(
@@ -32,7 +76,6 @@ pub(super) async fn run_push(
     artifacts: &ArtifactStore,
     stdout: &mut (dyn Write + Send),
 ) -> Result<()> {
-    let model_override = non_empty(args.model.as_deref()).map(|m| resolve_model_config(Some(m)));
     let fixed_finding_ids = parse_id_list(&args.fixed)?;
     let timeout = parse_duration(&args.timeout)?;
     let existing_id = non_empty(args.review.as_deref())
@@ -51,33 +94,18 @@ pub(super) async fn run_push(
         if !step_summary_md.is_empty() {
             bail!("--step-summary requires --review");
         }
+        if args.full {
+            bail!("--full requires --review");
+        }
     }
 
-    let target = match &existing_id {
-        Some(id) => {
-            let current = temporal
-                .get_state(id)
-                .await
-                .with_context(|| format!("load existing review {id}"))?;
-            if current.detail.review.status.is_closed() {
-                bail!("cannot push a revision to closed review {id}");
-            }
-            if current.phase == ReviewPhase::Reviewing {
-                bail!("cannot push a revision while review {id} has an active audit");
-            }
-            PushTarget {
-                review_id: id.clone(),
-                revision: current.detail.review.current_revision + 1,
-            }
-        }
-        None => {
-            let short = &Uuid::new_v4().simple().to_string()[..12];
-            PushTarget {
-                review_id: format!("rev-{short}"),
-                revision: 1,
-            }
-        }
-    };
+    let target = resolve_push_target(existing_id.as_deref(), args.full, temporal).await?;
+    let model_override = resolve_model_config(
+        target.existing_models.as_ref(),
+        args.model.as_deref(),
+        args.deduplicator_model.as_deref(),
+        args.verifier_model.as_deref(),
+    );
 
     let summary_md = match non_empty(args.summary_file.as_deref()) {
         Some(path) => {
@@ -101,10 +129,15 @@ pub(super) async fn run_push(
         range: args.range,
         working_tree: args.working_tree,
         title: args.title.clone(),
+        prior_base_sha: target.prior_base_sha,
+        prior_head_sha: target.prior_head_sha,
     })
     .await?;
 
-    let gate = evaluate_diff_gate(&snap.snapshot_input.meta.changed_files);
+    let gate = evaluate_diff_gate(
+        &snap.snapshot_input.meta.changed_files,
+        &snap.snapshot_input.meta.delta_changed_files,
+    );
 
     let attempt = &Uuid::new_v4().simple().to_string()[..12];
     let snapshot_key =
@@ -129,12 +162,13 @@ pub(super) async fn run_push(
                 step_summary_md,
                 snapshot_key: snapshot_key.to_string(),
                 gate,
+                depth: args.depth,
+                force_full: args.full,
                 added_lines: snap.added_lines,
                 deleted_lines: snap.deleted_lines,
                 file_count: snap.file_count,
                 models: model_override,
                 fixed_finding_ids,
-                ..Default::default()
             };
             match temporal.push_revision(&id, &input).await {
                 Ok(state) => state,
@@ -148,6 +182,7 @@ pub(super) async fn run_push(
         }
         None => {
             let now = Utc::now();
+            let depth = args.depth.unwrap_or_default();
             let input = ReviewWorkflowInput {
                 review_id: target.review_id.clone(),
                 project: snap.project.clone(),
@@ -161,11 +196,11 @@ pub(super) async fn run_push(
                 summary_md,
                 snapshot_key: snapshot_key.to_string(),
                 gate,
+                depth,
                 added_lines: snap.added_lines,
                 deleted_lines: snap.deleted_lines,
                 file_count: snap.file_count,
                 models: model_override.unwrap_or_default(),
-                ..Default::default()
             };
             let initial_memo = ReviewSummary {
                 review: Review {
@@ -177,10 +212,10 @@ pub(super) async fn run_push(
                     base_ref: snap.base_ref,
                     base_sha: snap.base_sha,
                     status: ReviewStatus::Open,
+                    depth,
                     current_revision: 1,
                     created_at: now,
                     updated_at: now,
-                    ..Default::default()
                 },
                 file_count: snap.file_count,
                 added_lines: snap.added_lines,
@@ -232,11 +267,29 @@ pub(super) const fn should_delete_snapshot_on_error(err: &TemporalClientError) -
     }
 }
 
-pub(super) fn resolve_model_config(override_model: Option<&str>) -> ReviewModelConfig {
-    let Some(model) = non_empty(override_model) else {
-        return ReviewModelConfig::default();
+pub(super) fn resolve_model_config(
+    existing_models: Option<&ReviewModelConfig>,
+    override_model: Option<&str>,
+    deduplicator_model: Option<&str>,
+    verifier_model: Option<&str>,
+) -> Option<ReviewModelConfig> {
+    let base_override = non_empty(override_model);
+    let dedup_override = non_empty(deduplicator_model);
+    let verifier_override = non_empty(verifier_model);
+    if base_override.is_none() && dedup_override.is_none() && verifier_override.is_none() {
+        return None;
+    }
+    let mut cfg = match base_override {
+        Some(model) => ReviewModelConfig::all(model),
+        None => existing_models.cloned().unwrap_or_default(),
     };
-    ReviewModelConfig::all(model)
+    if let Some(model) = dedup_override {
+        cfg.deduplicator_model = model.to_string();
+    }
+    if let Some(model) = verifier_override {
+        cfg.verifier_model = model.to_string();
+    }
+    Some(cfg)
 }
 
 pub(super) fn read_markdown_file(raw_path: &str, flag_name: &str) -> Result<String> {

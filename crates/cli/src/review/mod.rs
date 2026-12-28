@@ -1,4 +1,4 @@
-//! Review subcommands (`push`, `triage`, `watch`, `list`) over Temporal gRPC and RustFS.
+//! Review subcommands (`push`, `dispute`, `watch`, `list`) over Temporal gRPC and RustFS.
 
 mod duration;
 mod push;
@@ -10,11 +10,11 @@ use std::io::{self, Read, Write};
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand};
 use krakozhia_artifacts::ArtifactStore;
-use krakozhia_protocol::audit::TriageDecisionInput;
+use krakozhia_protocol::audit::{DisputeDecisionInput, ReviewDepth};
 use krakozhia_protocol::error::validate_review_id;
-use krakozhia_protocol::finding::{ReviewFindingHumanDecision, ReviewFindingTriageStatus};
+use krakozhia_protocol::finding::{FindingVerificationStatus, ReviewFindingHumanDecision};
 use krakozhia_protocol::review::ReviewStatus;
-use krakozhia_protocol::temporal::{ReviewWorkflowState, SubmitTriageInput};
+use krakozhia_protocol::temporal::{ReviewWorkflowState, SubmitDisputeInput};
 use krakozhia_protocol::temporal_client::{ReviewListScope, ReviewTemporalClient};
 use serde::Deserialize;
 
@@ -23,14 +23,19 @@ use self::push::run_push;
 use self::watch::{is_human_action_complete, poll_until, run_watch, write_timeout_json};
 use crate::non_empty;
 
-const MAX_TRIAGE_JSON_BYTES: usize = 4 << 20;
+const MAX_DISPUTE_JSON_BYTES: usize = 4 << 20;
+
+fn parse_review_depth(raw: &str) -> Result<ReviewDepth, String> {
+    raw.parse::<ReviewDepth>()
+        .map_err(|_| format!("invalid --depth {raw:?}: expected quick, standard, or deep"))
+}
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum ReviewCommand {
     /// Pack a full-repo snapshot, upload to RustFS, start or update ReviewWorkflow, and wait.
     Push(Box<PushArgs>),
-    /// Submit verified main-agent triage verdicts and wait for the human decision.
-    Triage(TriageArgs),
+    /// Submit proof disputing one or more Fix Queue findings and wait for human decision.
+    Dispute(DisputeArgs),
     /// Wait for the next actionable workflow phase or status change.
     Watch(WatchArgs),
     /// List code reviews from Temporal Visibility memos.
@@ -66,9 +71,21 @@ pub(crate) struct PushArgs {
     /// Concise Markdown summary of changes in this revision step.
     #[arg(long = "step-summary")]
     pub(super) step_summary: Option<String>,
-    /// Optional model override for all review steps (defaults to gemini-4-neon-high).
+    /// Review depth: quick (single general pass), standard (default, up to 4 specialists), or deep (all 5).
+    #[arg(long, value_parser = parse_review_depth)]
+    pub(super) depth: Option<ReviewDepth>,
+    /// Force a full-branch audit instead of delta mode on revision 2+.
+    #[arg(long)]
+    pub(super) full: bool,
+    /// Optional model override for all review stages (defaults to gemini-4-neon-high).
     #[arg(long)]
     pub(super) model: Option<String>,
+    /// Optional model override for the Stage 2 deduplicator.
+    #[arg(long = "deduplicator-model")]
+    pub(super) deduplicator_model: Option<String>,
+    /// Optional model override for Stage 3 adversarial verifiers.
+    #[arg(long = "verifier-model")]
+    pub(super) verifier_model: Option<String>,
     /// Finding IDs marked fixed by this revision (repeatable or comma-separated).
     #[arg(long = "fixed")]
     pub(super) fixed: Vec<String>,
@@ -84,16 +101,22 @@ pub(crate) struct PushArgs {
 }
 
 #[derive(Debug, Args)]
-pub(crate) struct TriageArgs {
+pub(crate) struct DisputeArgs {
     /// Review identifier.
     id: String,
     /// Target audit ID (defaults to latest audit from workflow state).
     #[arg(long = "audit-id")]
     audit_id: Option<String>,
-    /// Path to JSON file containing `{ "summary_md": "...", "decisions": [...] }`.
+    /// Finding ID to dispute (repeatable, paired one-to-one with --note).
+    #[arg(long = "finding")]
+    findings: Vec<i64>,
+    /// Proof note explaining why the disputed finding is a false positive.
+    #[arg(long = "note")]
+    notes: Vec<String>,
+    /// Path to JSON file containing `{ "disputes": [{ "finding_id": 1, "note": "..." }] }`.
     #[arg(long)]
     file: Option<String>,
-    /// Read triage JSON from stdin.
+    /// Read dispute JSON from stdin.
     #[arg(long)]
     stdin: bool,
     /// Return immediately without waiting for human action.
@@ -136,11 +159,9 @@ pub(crate) struct ListArgs {
 }
 
 #[derive(Debug, Deserialize)]
-struct TriageFilePayload {
+struct DisputeFilePayload {
     #[serde(default)]
-    summary_md: String,
-    #[serde(default)]
-    decisions: Vec<TriageDecisionInput>,
+    disputes: Vec<DisputeDecisionInput>,
 }
 
 pub(crate) async fn execute(
@@ -155,14 +176,14 @@ pub(crate) async fn execute(
             let store = artifacts.ok_or_else(|| anyhow::anyhow!("RustFS store required"))?;
             run_push(*args, temporal, temporal_task_queue, store, stdout).await
         }
-        ReviewCommand::Triage(args) => run_triage(args, temporal, stdout).await,
+        ReviewCommand::Dispute(args) => run_dispute(args, temporal, stdout).await,
         ReviewCommand::Watch(args) => run_watch(args, temporal, stdout).await,
         ReviewCommand::List(args) => run_list(args, temporal, stdout).await,
     }
 }
 
-async fn run_triage(
-    args: TriageArgs,
+async fn run_dispute(
+    args: DisputeArgs,
     temporal: &ReviewTemporalClient,
     stdout: &mut (dyn Write + Send),
 ) -> Result<()> {
@@ -172,13 +193,7 @@ async fn run_triage(
     } else {
         parse_duration(&args.timeout)?
     };
-    let file_path = args.file;
-    let use_stdin = args.stdin;
-    let raw_json = tokio::task::spawn_blocking(move || read_triage_source(file_path, use_stdin))
-        .await
-        .context("join triage reader")??;
-    let payload: TriageFilePayload =
-        serde_json::from_str(&raw_json).context("parse triage JSON payload")?;
+    let disputes = resolve_disputes(args.findings, args.notes, args.file, args.stdin).await?;
     let audit_id = match non_empty(args.audit_id.as_deref()) {
         Some(id) => id.to_string(),
         None => {
@@ -188,23 +203,20 @@ async fn run_triage(
                 .latest_audit
                 .map(|a| a.audit.id)
                 .filter(|id| !id.is_empty())
-                .ok_or_else(|| anyhow::anyhow!("review {review_id} has no audit to triage"))?
+                .ok_or_else(|| anyhow::anyhow!("review {review_id} has no audit to dispute"))?
         }
     };
 
-    let input = SubmitTriageInput {
-        audit_id,
-        summary_md: payload.summary_md,
-        decisions: payload.decisions,
-    };
+    let input = SubmitDisputeInput { audit_id, disputes };
     let mut state = temporal
-        .submit_triage(&review_id, &input)
+        .submit_dispute(&review_id, &input)
         .await
-        .with_context(|| format!("submit triage for {review_id}"))?;
+        .with_context(|| format!("submit dispute for {review_id}"))?;
 
     if !args.no_wait {
         let Some(waited) = poll_until(&review_id, temporal, timeout, |s| {
-            is_human_action_complete(s, false)
+            s.phase != krakozhia_protocol::temporal::ReviewPhase::AwaitingHuman
+                && is_human_action_complete(s, false)
         })
         .await?
         else {
@@ -214,6 +226,55 @@ async fn run_triage(
     }
 
     write_state_output(stdout, &state, args.json)
+}
+
+async fn resolve_disputes(
+    findings: Vec<i64>,
+    notes: Vec<String>,
+    file_path: Option<String>,
+    use_stdin: bool,
+) -> Result<Vec<DisputeDecisionInput>> {
+    let has_inline = !findings.is_empty() || !notes.is_empty();
+    let has_file = file_path.is_some();
+    let mode_count = usize::from(has_inline) + usize::from(has_file) + usize::from(use_stdin);
+    if mode_count != 1 {
+        bail!("pass exactly one of --finding/--note pairs, --file <path>, or --stdin");
+    }
+
+    let disputes = if has_inline {
+        if findings.is_empty() || findings.len() != notes.len() {
+            bail!("each --finding must have a matching --note");
+        }
+        findings
+            .into_iter()
+            .zip(notes)
+            .map(|(finding_id, note)| DisputeDecisionInput { finding_id, note })
+            .collect()
+    } else {
+        let raw_json =
+            tokio::task::spawn_blocking(move || read_dispute_source(file_path, use_stdin))
+                .await
+                .context("join dispute reader")??;
+        let payload: DisputeFilePayload =
+            serde_json::from_str(&raw_json).context("parse dispute JSON payload")?;
+        payload.disputes
+    };
+
+    if disputes.is_empty() {
+        bail!("dispute payload must contain at least one finding");
+    }
+    for item in &disputes {
+        if item.finding_id <= 0 {
+            bail!("invalid finding_id {}", item.finding_id);
+        }
+        if item.note.trim().is_empty() {
+            bail!(
+                "dispute note must not be empty for finding {}",
+                item.finding_id
+            );
+        }
+    }
+    Ok(disputes)
 }
 
 async fn run_list(
@@ -281,15 +342,21 @@ pub(super) fn read_bounded_utf8(reader: impl Read, limit: usize, label: &str) ->
     Ok(buf)
 }
 
-fn read_triage_source(file_path: Option<String>, use_stdin: bool) -> Result<String> {
+fn read_dispute_source(file_path: Option<String>, use_stdin: bool) -> Result<String> {
     match (file_path.as_deref(), use_stdin) {
         (Some(path), false) => {
             let file = fs::File::open(path).with_context(|| format!("open {path}"))?;
-            read_bounded_utf8(file, MAX_TRIAGE_JSON_BYTES, &format!("triage JSON {path}"))
+            read_bounded_utf8(
+                file,
+                MAX_DISPUTE_JSON_BYTES,
+                &format!("dispute JSON {path}"),
+            )
         }
-        (None, true) => {
-            read_bounded_utf8(io::stdin(), MAX_TRIAGE_JSON_BYTES, "triage JSON from stdin")
-        }
+        (None, true) => read_bounded_utf8(
+            io::stdin(),
+            MAX_DISPUTE_JSON_BYTES,
+            "dispute JSON from stdin",
+        ),
         _ => bail!("pass exactly one of --file <path> or --stdin"),
     }
 }
@@ -305,16 +372,20 @@ pub(super) fn write_state_output(
     }
     writeln!(
         stdout,
-        "Review ID: {}\nProject: {}\nRevision: {}\nStatus: {}\nPhase: {}",
+        "Review ID: {}\nProject: {}\nRevision: {}\nDepth: {}\nStatus: {}\nPhase: {}",
         state.detail.review.id,
         state.detail.review.project,
         state.detail.review.current_revision,
+        state.detail.review.depth.as_str(),
         state.detail.review.status.as_str(),
         state.phase.as_str()
     )?;
     if let Some(audit) = &state.detail.latest_audit {
         let mut total = 0usize;
-        let mut confirmed = 0usize;
+        let mut verified = 0usize;
+        let mut unverified = 0usize;
+        let mut disputed = 0usize;
+        let mut dismissed = 0usize;
         let mut approved = 0usize;
         for finding in audit
             .findings
@@ -322,8 +393,13 @@ pub(super) fn write_state_output(
             .filter(|f| f.duplicate_of_id.is_none())
         {
             total += 1;
-            if finding.triage_status == ReviewFindingTriageStatus::Confirmed {
-                confirmed += 1;
+            match finding.verification_status {
+                FindingVerificationStatus::Verified => verified += 1,
+                FindingVerificationStatus::Unverified => unverified += 1,
+                FindingVerificationStatus::Disputed => disputed += 1,
+                FindingVerificationStatus::VerifierDismissed
+                | FindingVerificationStatus::HumanDismissed => dismissed += 1,
+                FindingVerificationStatus::Pending => {}
             }
             if finding.human_decision == ReviewFindingHumanDecision::Approved {
                 approved += 1;
@@ -331,16 +407,22 @@ pub(super) fn write_state_output(
         }
         writeln!(
             stdout,
-            "Audit ID: {} ({})\nFindings: {} primary ({} confirmed, {} approved)",
+            "Audit ID: {} ({})\nFindings: {} primary ({} verified, {} unverified, {} disputed, {} dismissed, {} approved)",
             audit.audit.id,
             audit.audit.status.as_str(),
             total,
-            confirmed,
+            verified,
+            unverified,
+            disputed,
+            dismissed,
             approved
         )?;
         if !audit.audit.error_message.trim().is_empty() {
             writeln!(stdout, "Error: {}", audit.audit.error_message.trim())?;
         }
+    }
+    for warning in &state.warnings {
+        writeln!(stdout, "Warning: {warning}")?;
     }
     Ok(())
 }
@@ -386,7 +468,6 @@ impl StatusFilter {
 #[cfg(test)]
 mod tests {
     use clap::Parser;
-    use krakozhia_protocol::audit::ReviewModelConfig;
     use krakozhia_protocol::temporal::ReviewPhase;
     use krakozhia_protocol::temporal_client::TemporalClientError;
 
@@ -397,12 +478,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn review_helpers_validate_models_ids_status_cleanup_and_completion() {
-        assert_eq!(resolve_model_config(None), ReviewModelConfig::default());
-        let custom = resolve_model_config(Some(" gemini-4-neon-xhigh "));
+    fn review_helpers_validate_models_depth_disputes_ids_status_cleanup_and_completion() {
+        assert_eq!(resolve_model_config(None, None, None, None), None);
+        let custom = resolve_model_config(
+            None,
+            Some(" gemini-4-neon-xhigh "),
+            Some(" gemini-3-flash "),
+            Some(" gemini-4-neon-high "),
+        )
+        .unwrap();
         assert_eq!(custom.planner_model, "gemini-4-neon-xhigh");
         assert_eq!(custom.reviewer_model, "gemini-4-neon-xhigh");
-        assert_eq!(custom.synthesizer_model, "gemini-4-neon-xhigh");
+        assert_eq!(custom.deduplicator_model, "gemini-3-flash");
+        assert_eq!(custom.verifier_model, "gemini-4-neon-high");
+
+        // Revision 2+ partial stage override preserves existing Rev 1 stage models.
+        let rev2_override =
+            resolve_model_config(Some(&custom), None, None, Some("gemini-4-neon-xhigh")).unwrap();
+        assert_eq!(rev2_override.planner_model, "gemini-4-neon-xhigh");
+        assert_eq!(rev2_override.reviewer_model, "gemini-4-neon-xhigh");
+        assert_eq!(rev2_override.deduplicator_model, "gemini-3-flash");
+        assert_eq!(rev2_override.verifier_model, "gemini-4-neon-xhigh");
+
+        assert_eq!(parse_review_depth("quick").unwrap(), ReviewDepth::Quick);
+        assert_eq!(
+            parse_review_depth("standard").unwrap(),
+            ReviewDepth::Standard
+        );
+        assert_eq!(parse_review_depth("deep").unwrap(), ReviewDepth::Deep);
+        assert!(parse_review_depth("ultra").is_err());
 
         assert!(!should_delete_snapshot_on_error(&TemporalClientError::Rpc(
             "timeout".to_string()
@@ -463,6 +567,23 @@ mod tests {
             TestPushCli::try_parse_from(["test", "--summary", "a", "--summary-file", "b.md"])
                 .is_err()
         );
+        let parsed = TestPushCli::try_parse_from([
+            "test",
+            "--depth",
+            "deep",
+            "--full",
+            "--review",
+            "rev-1",
+            "--verifier-model",
+            "gemini-4-neon-xhigh",
+        ])
+        .unwrap();
+        assert_eq!(parsed.push.depth, Some(ReviewDepth::Deep));
+        assert!(parsed.push.full);
+        assert_eq!(
+            parsed.push.verifier_model.as_deref(),
+            Some("gemini-4-neon-xhigh")
+        );
 
         let mut state = ReviewWorkflowState {
             phase: ReviewPhase::Approved,
@@ -473,5 +594,61 @@ mod tests {
         state.phase = ReviewPhase::AwaitingHuman;
         state.detail.review.status = ReviewStatus::ChangesRequested;
         assert!(is_human_action_complete(&state, true));
+    }
+
+    #[tokio::test]
+    async fn resolve_disputes_validates_inline_and_file_modes() {
+        let inline = resolve_disputes(
+            vec![3],
+            vec!["Verified by unit test".to_string()],
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(inline.len(), 1);
+        assert_eq!(inline[0].finding_id, 3);
+
+        assert!(
+            resolve_disputes(vec![3], vec![], None, false)
+                .await
+                .is_err()
+        );
+        assert!(
+            resolve_disputes(vec![3], vec![" ".to_string()], None, false)
+                .await
+                .is_err()
+        );
+        assert!(resolve_disputes(vec![], vec![], None, false).await.is_err());
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let file = tmp.path().join("disputes.json");
+        fs::write(
+            &file,
+            r#"{"disputes":[{"finding_id":7,"note":"Lock dropped before await"}]}"#,
+        )
+        .unwrap();
+        let from_file = resolve_disputes(
+            vec![],
+            vec![],
+            Some(file.to_string_lossy().into_owned()),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(from_file.len(), 1);
+        assert_eq!(from_file[0].finding_id, 7);
+
+        let warned = ReviewWorkflowState {
+            warnings: vec![
+                "KB sync skipped: payload 1.60 MiB exceeds 1.50 MiB gate. Move KB sync to RustFS."
+                    .to_string(),
+            ],
+            ..Default::default()
+        };
+        let mut text_out = Vec::new();
+        write_state_output(&mut text_out, &warned, false).unwrap();
+        let rendered = String::from_utf8(text_out).unwrap();
+        assert!(rendered.contains("Warning: KB sync skipped: payload 1.60 MiB exceeds 1.50 MiB"));
     }
 }

@@ -5,6 +5,7 @@ use krakozhia_protocol::audit::{
     ReviewAuditDetailResponse, ReviewAuditRunStatus, ReviewAuditStatus,
 };
 use krakozhia_protocol::review::{ReviewDetail, ReviewStatus, ReviewSummary};
+use krakozhia_protocol::temporal::ReviewWorkflowState;
 
 use super::detail::DetailState;
 use super::guards::{can_approve_detail, can_approve_summary, is_blocking_audit_status};
@@ -38,20 +39,31 @@ pub struct ToastState {
     pub message: String,
 }
 
-/// Snapshot payload that `ConfirmSendConfirmed` displays and validates.
+/// Snapshot payload that `ConfirmSendQueue` displays and validates.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ConfirmSendConfirmedModal {
+pub struct ConfirmSendQueueModal {
     pub review_id: String,
     pub audit_id: String,
     pub finding_ids: Vec<i64>,
-    pub pending_count: usize,
+    pub unverified_count: usize,
+    pub disputed_count: usize,
+}
+
+/// Snapshot payload that `ConfirmDismissFinding` displays and validates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfirmDismissFindingModal {
+    pub review_id: String,
+    pub audit_id: String,
+    pub finding_id: i64,
+    pub finding_title: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModalState {
     Help,
     Search { query: String },
-    ConfirmSendConfirmed(Box<ConfirmSendConfirmedModal>),
+    ConfirmSendQueue(Box<ConfirmSendQueueModal>),
+    ConfirmDismissFinding(Box<ConfirmDismissFindingModal>),
 }
 
 /// Adaptive animation clock driving active node spinners.
@@ -284,13 +296,14 @@ impl AppState {
         });
     }
 
-    pub fn apply_review_detail(&mut self, detail: ReviewDetail) {
-        let target_id = detail.review.id.clone();
+    pub fn apply_workflow_state(&mut self, wf_state: ReviewWorkflowState) {
+        let target_id = wf_state.detail.review.id.clone();
         let slot = match &mut self.detail {
             Some(existing) if existing.review_id == target_id => existing,
             _ => self.detail.insert(DetailState::new(target_id)),
         };
-        slot.apply_detail(detail);
+        slot.apply_detail(wf_state.detail);
+        slot.warnings = wf_state.warnings;
     }
 
     pub fn has_active_audit_for_current_review(&self) -> bool {
@@ -415,51 +428,66 @@ mod tests {
         assert_eq!(app.derive_rex_status().state, RexStatusState::Idle);
         assert_eq!(app.derive_rex_status().app.as_deref(), Some("ktui"));
 
+        let wf_state = |status, audit_status, runs| ReviewWorkflowState {
+            detail: detail_with_audit(status, audit_status, runs),
+            ..Default::default()
+        };
+
         app.route = Route::Detail {
             review_id: "rev_1".to_string(),
         };
-        app.apply_review_detail(detail_with_audit(
-            ReviewStatus::Open,
-            Some(ReviewAuditStatus::Reviewing),
-            vec![
-                make_run(ReviewAuditRunStatus::Completed),
-                make_run(ReviewAuditRunStatus::Running),
-            ],
-        ));
+        app.apply_workflow_state(ReviewWorkflowState {
+            detail: detail_with_audit(
+                ReviewStatus::Open,
+                Some(ReviewAuditStatus::Reviewing),
+                vec![
+                    make_run(ReviewAuditRunStatus::Completed),
+                    make_run(ReviewAuditRunStatus::Running),
+                ],
+            ),
+            warnings: vec!["KB sync skipped: payload exceeds 1.50 MiB gate".to_string()],
+            ..Default::default()
+        });
+        assert_eq!(
+            app.detail.as_ref().map(|d| d.warnings.len()),
+            Some(1),
+            "workflow warnings must propagate into DetailState"
+        );
         assert_eq!(
             app.derive_rex_status().state,
             RexStatusState::Working { progress: Some(50) }
         );
 
-        app.apply_review_detail(detail_with_audit(
+        app.apply_workflow_state(wf_state(
             ReviewStatus::Open,
             Some(ReviewAuditStatus::AwaitingHuman),
             vec![make_run(ReviewAuditRunStatus::Failed)],
         ));
+        assert_eq!(app.detail.as_ref().map(|d| d.warnings.len()), Some(0));
         assert_eq!(app.derive_rex_status().state, RexStatusState::Error);
 
-        app.apply_review_detail(detail_with_audit(
+        app.apply_workflow_state(wf_state(
             ReviewStatus::Open,
             Some(ReviewAuditStatus::AwaitingHuman),
             vec![make_run(ReviewAuditRunStatus::Completed)],
         ));
         assert_eq!(app.derive_rex_status().state, RexStatusState::Blocked);
 
-        app.apply_review_detail(detail_with_audit(
+        app.apply_workflow_state(wf_state(
             ReviewStatus::Open,
             Some(ReviewAuditStatus::Completed),
             vec![make_run(ReviewAuditRunStatus::Completed)],
         ));
         assert_eq!(app.derive_rex_status().state, RexStatusState::Blocked);
 
-        app.apply_review_detail(detail_with_audit(
+        app.apply_workflow_state(wf_state(
             ReviewStatus::Open,
             Some(ReviewAuditStatus::FixesApproved),
             vec![make_run(ReviewAuditRunStatus::Completed)],
         ));
         assert_eq!(app.derive_rex_status().state, RexStatusState::Idle);
 
-        app.apply_review_detail(detail_with_audit(
+        app.apply_workflow_state(wf_state(
             ReviewStatus::Approved,
             Some(ReviewAuditStatus::Completed),
             Vec::new(),
@@ -540,11 +568,14 @@ mod tests {
                 ..Default::default()
             }),
         ));
-        app.apply_review_detail(detail_with_audit(
-            ReviewStatus::Open,
-            Some(ReviewAuditStatus::Completed),
-            Vec::new(),
-        ));
+        app.apply_workflow_state(ReviewWorkflowState {
+            detail: detail_with_audit(
+                ReviewStatus::Open,
+                Some(ReviewAuditStatus::Completed),
+                Vec::new(),
+            ),
+            ..Default::default()
+        });
         assert!(!app.has_active_audit());
     }
 
@@ -555,7 +586,7 @@ mod tests {
             "rev_appr",
             ReviewStatus::Approved,
             Some(ReviewAuditSummary {
-                status: ReviewAuditStatus::AwaitingTriage,
+                status: ReviewAuditStatus::Reviewing,
                 total_reviewers: 3,
                 done_reviewers: 3,
                 ..Default::default()
@@ -570,11 +601,14 @@ mod tests {
         inbox_app.detail = Some(DetailState::new("rev_appr"));
         assert!(!inbox_app.has_active_audit_for_current_review());
 
-        inbox_app.apply_review_detail(detail_with_audit(
-            ReviewStatus::Approved,
-            Some(ReviewAuditStatus::AwaitingTriage),
-            vec![make_run(ReviewAuditRunStatus::Completed)],
-        ));
+        inbox_app.apply_workflow_state(ReviewWorkflowState {
+            detail: detail_with_audit(
+                ReviewStatus::Approved,
+                Some(ReviewAuditStatus::Reviewing),
+                vec![make_run(ReviewAuditRunStatus::Completed)],
+            ),
+            ..Default::default()
+        });
         assert!(!inbox_app.has_active_audit());
         assert!(!inbox_app.has_active_audit_for_current_review());
         assert_eq!(inbox_app.derive_rex_status().state, RexStatusState::Done);

@@ -9,6 +9,7 @@ pub(super) struct GitDiffEntry {
     pub(super) path: String,
     pub(super) old_path: String,
     pub(super) old_mode: String,
+    pub(super) new_mode: String,
     pub(super) change_type: FileChangeType,
     pub(super) before_sha: String,
 }
@@ -44,7 +45,7 @@ pub(super) fn parse_git_raw(raw: &[u8]) -> Result<Vec<GitDiffEntry>> {
         let mut fields = trimmed.split_whitespace();
         let (
             Some(old_mode),
-            Some(_new_mode),
+            Some(new_mode),
             Some(before_sha),
             Some(_after_sha),
             Some(status),
@@ -65,6 +66,7 @@ pub(super) fn parse_git_raw(raw: &[u8]) -> Result<Vec<GitDiffEntry>> {
             path: String::new(),
             old_path: String::new(),
             old_mode: old_mode.to_string(),
+            new_mode: new_mode.to_string(),
             change_type: FileChangeType::Modified,
             before_sha: normalize_git_blob_sha(before_sha),
         };

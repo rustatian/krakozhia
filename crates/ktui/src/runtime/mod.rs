@@ -56,10 +56,15 @@ pub(super) enum RuntimeEffect {
         review_id: String,
         audit_id: String,
     },
-    SendConfirmed {
+    SendQueue {
         review_id: String,
         audit_id: String,
         finding_ids: Vec<i64>,
+    },
+    DismissFinding {
+        review_id: String,
+        audit_id: String,
+        finding_id: i64,
     },
 }
 

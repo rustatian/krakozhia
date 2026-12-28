@@ -1,6 +1,6 @@
 //! Full-repo tracked file collection, `before/` snapshots, and bounded diffs.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
@@ -14,12 +14,17 @@ use super::cat_file::{CatFileTarget, run_cat_file_batch, run_git_bytes_bounded};
 use super::parse::{GitDiffEntry, GitNumstatEntry, parse_git_null_list};
 use super::refs::run_git_bytes;
 
+pub(super) struct UntrackedDiffPatch {
+    pub(super) path: String,
+    pub(super) patch: String,
+}
+
 pub(super) struct RepoFilesCollection {
     pub(super) files: Vec<SnapshotFileEntry>,
     pub(super) skipped_count: usize,
     pub(super) omitted_by_path: HashMap<String, String>,
     pub(super) untracked_meta: Vec<UntrackedFileMeta>,
-    pub(super) untracked_diff_patch: String,
+    pub(super) untracked_patches: Vec<UntrackedDiffPatch>,
 }
 
 pub(super) struct BeforeCollection {
@@ -92,7 +97,7 @@ pub(super) async fn collect_commit_repo_files(
         skipped_count: skipped + batch.skipped_count,
         omitted_by_path,
         untracked_meta: Vec::new(),
-        untracked_diff_patch: String::new(),
+        untracked_patches: Vec::new(),
     })
 }
 
@@ -150,12 +155,13 @@ pub(super) async fn collect_before_files(
     })
 }
 
-/// Runs a bounded `git diff` and appends synthesized unified diffs for untracked files.
+/// Runs a bounded `git diff` and appends synthesized unified diffs for untracked files not already in the diff.
 pub(super) async fn collect_diff_patch(
     repo_root: &Path,
     base_sha: &str,
     head_sha: Option<&str>,
-    untracked_diff_patch: &str,
+    untracked_patches: &[UntrackedDiffPatch],
+    seen_changed: &HashSet<String>,
 ) -> Result<String> {
     let mut diff_args = vec![
         "-c",
@@ -178,13 +184,16 @@ pub(super) async fn collect_diff_patch(
         .await
         .context("git diff")?;
     let mut diff_patch = String::from_utf8_lossy(&raw_patch).into_owned();
-    if !untracked_diff_patch.is_empty() {
+    for entry in untracked_patches {
+        if seen_changed.contains(&entry.path) || entry.patch.is_empty() {
+            continue;
+        }
         let needs_newline = !diff_patch.is_empty() && !diff_patch.ends_with('\n');
         let sep = usize::from(needs_newline);
         if diff_patch
             .len()
             .saturating_add(sep)
-            .saturating_add(untracked_diff_patch.len())
+            .saturating_add(entry.patch.len())
             > MAX_SNAPSHOT_METADATA_BYTES
         {
             bail!("diff.patch exceeds {MAX_SNAPSHOT_METADATA_BYTES} bytes limit");
@@ -192,7 +201,7 @@ pub(super) async fn collect_diff_patch(
         if needs_newline {
             diff_patch.push('\n');
         }
-        diff_patch.push_str(untracked_diff_patch);
+        diff_patch.push_str(&entry.patch);
     }
     Ok(diff_patch)
 }

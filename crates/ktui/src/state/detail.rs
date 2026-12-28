@@ -1,16 +1,18 @@
-use krakozhia_protocol::finding::{ReviewFinding, ReviewFindingTriageStatus};
+use krakozhia_protocol::finding::{FindingVerificationStatus, ReviewFinding};
 use krakozhia_protocol::review::ReviewDetail;
 
 use super::guards::{
-    finding_matches_node_filter, is_actionable_finding, is_audit_findings_cleared,
+    finding_matches_node_filter, is_audit_findings_cleared, is_dismissable_finding,
     is_finding_visible_by_default,
 };
 
-/// Counts actionable primary unfixed findings relevant to `S:Send Confirmed`.
+/// Counts actionable primary unfixed findings relevant to `S:Send Queue`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct ConfirmedSendCounts {
-    pub confirmed: usize,
-    pub pending: usize,
+pub struct ActionableSendCounts {
+    pub total: usize,
+    pub verified: usize,
+    pub unverified: usize,
+    pub disputed: usize,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -54,6 +56,7 @@ pub struct DetailState {
     pub review_id: String,
     pub active_tab: DetailTab,
     pub detail: Option<ReviewDetail>,
+    pub warnings: Vec<String>,
     pub selected_finding_index: usize,
     pub selected_graph_node_index: usize,
     pub findings_node_filter: Option<String>,
@@ -69,6 +72,7 @@ impl DetailState {
             review_id: review_id.into(),
             active_tab: DetailTab::Graph,
             detail: None,
+            warnings: Vec::new(),
             selected_finding_index: 0,
             selected_graph_node_index: 0,
             findings_node_filter: None,
@@ -115,9 +119,21 @@ impl DetailState {
         })
     }
 
-    /// Counts actionable confirmed and pending findings for the loaded audit.
-    pub fn confirmed_send_counts(&self) -> ConfirmedSendCounts {
-        let mut counts = ConfirmedSendCounts::default();
+    /// Returns the currently selected visible finding, if any.
+    pub fn selected_visible_finding(&self) -> Option<&ReviewFinding> {
+        let mut last = None;
+        for (idx, finding) in self.visible_findings_iter().enumerate() {
+            if idx == self.selected_finding_index {
+                return Some(finding);
+            }
+            last = Some(finding);
+        }
+        last
+    }
+
+    /// Counts actionable verified, unverified, and disputed findings for the loaded audit.
+    pub fn actionable_send_counts(&self) -> ActionableSendCounts {
+        let mut counts = ActionableSendCounts::default();
         let Some(audit) = self.detail.as_ref().and_then(|d| d.latest_audit.as_ref()) else {
             return counts;
         };
@@ -125,13 +141,25 @@ impl DetailState {
             return counts;
         }
         for finding in &audit.findings {
-            if !is_actionable_finding(finding) {
+            if !is_dismissable_finding(finding) {
                 continue;
             }
-            match finding.triage_status {
-                ReviewFindingTriageStatus::Confirmed => counts.confirmed += 1,
-                ReviewFindingTriageStatus::Pending => counts.pending += 1,
-                ReviewFindingTriageStatus::Dismissed => {}
+            match finding.verification_status {
+                FindingVerificationStatus::Verified => {
+                    counts.verified += 1;
+                    counts.total += 1;
+                }
+                FindingVerificationStatus::Unverified => {
+                    counts.unverified += 1;
+                    counts.total += 1;
+                }
+                FindingVerificationStatus::Disputed => {
+                    counts.disputed += 1;
+                    counts.total += 1;
+                }
+                FindingVerificationStatus::Pending
+                | FindingVerificationStatus::VerifierDismissed
+                | FindingVerificationStatus::HumanDismissed => {}
             }
         }
         counts
@@ -172,7 +200,6 @@ impl DetailState {
 mod tests {
     use super::*;
     use krakozhia_protocol::audit::{ReviewAudit, ReviewAuditDetailResponse, ReviewAuditStatus};
-    use krakozhia_protocol::finding::ReviewFindingTriageStatus;
     use krakozhia_protocol::review::Review;
 
     fn detail_with_findings(status: ReviewAuditStatus, count: i64) -> ReviewDetail {
@@ -195,7 +222,7 @@ mod tests {
                     .map(|id| ReviewFinding {
                         id,
                         node_key: "general".to_string(),
-                        triage_status: ReviewFindingTriageStatus::Confirmed,
+                        verification_status: FindingVerificationStatus::Verified,
                         ..Default::default()
                     })
                     .collect(),
@@ -228,15 +255,16 @@ mod tests {
     }
 
     #[test]
-    fn confirmed_send_counts_filters_actionable_and_cleared_audits() {
-        let make_finding = |id, triage_status, duplicate_of_id, fixed_in_revision| ReviewFinding {
-            id,
-            node_key: "general".to_string(),
-            triage_status,
-            duplicate_of_id,
-            fixed_in_revision,
-            ..Default::default()
-        };
+    fn actionable_send_counts_filters_statuses_and_cleared_audits() {
+        let make_finding =
+            |id, verification_status, duplicate_of_id, fixed_in_revision| ReviewFinding {
+                id,
+                node_key: "general".to_string(),
+                verification_status,
+                duplicate_of_id,
+                fixed_in_revision,
+                ..Default::default()
+            };
         let state_with_audit = |status, findings| {
             let mut state = DetailState::new("rev_1");
             state.apply_detail(ReviewDetail {
@@ -262,20 +290,22 @@ mod tests {
         };
 
         let findings = vec![
-            make_finding(1, ReviewFindingTriageStatus::Confirmed, None, 0),
-            make_finding(2, ReviewFindingTriageStatus::Confirmed, None, 0),
-            make_finding(3, ReviewFindingTriageStatus::Pending, None, 0),
-            make_finding(4, ReviewFindingTriageStatus::Dismissed, None, 0),
-            make_finding(5, ReviewFindingTriageStatus::Confirmed, Some(1), 0),
-            make_finding(6, ReviewFindingTriageStatus::Confirmed, None, 2),
+            make_finding(1, FindingVerificationStatus::Verified, None, 0),
+            make_finding(2, FindingVerificationStatus::Unverified, None, 0),
+            make_finding(3, FindingVerificationStatus::Disputed, None, 0),
+            make_finding(4, FindingVerificationStatus::VerifierDismissed, None, 0),
+            make_finding(5, FindingVerificationStatus::Verified, Some(1), 0),
+            make_finding(6, FindingVerificationStatus::Verified, None, 2),
         ];
 
         let active = state_with_audit(ReviewAuditStatus::AwaitingHuman, findings.clone());
         assert_eq!(
-            active.confirmed_send_counts(),
-            ConfirmedSendCounts {
-                confirmed: 2,
-                pending: 1,
+            active.actionable_send_counts(),
+            ActionableSendCounts {
+                total: 3,
+                verified: 1,
+                unverified: 1,
+                disputed: 1,
             }
         );
 
@@ -285,8 +315,8 @@ mod tests {
         ] {
             let state = state_with_audit(cleared, findings.clone());
             assert_eq!(
-                state.confirmed_send_counts(),
-                ConfirmedSendCounts::default(),
+                state.actionable_send_counts(),
+                ActionableSendCounts::default(),
                 "{cleared:?}"
             );
         }
