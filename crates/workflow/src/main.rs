@@ -3,7 +3,7 @@
 use anyhow::{Context, Result, anyhow};
 use krakozhia_protocol::temporal::{DEFAULT_TEMPORAL_NAMESPACE, WORKFLOW_QUEUE};
 use krakozhia_protocol::temporal_client::connect_temporal_client;
-use krakozhia_workflow::audit_pass::AuditPassWorkflow;
+use krakozhia_workflow::kb_sync::KbSyncActivities;
 use krakozhia_workflow::review::ReviewWorkflow;
 use temporalio_sdk::{Runtime, Worker, WorkerOptions};
 use tracing_subscriber::EnvFilter;
@@ -19,6 +19,10 @@ async fn main() -> Result<()> {
         .unwrap_or_else(|| DEFAULT_TEMPORAL_NAMESPACE.to_string());
     let task_queue = env_non_empty("KRAKOZHIA_TEMPORAL_TASK_QUEUE")
         .unwrap_or_else(|| WORKFLOW_QUEUE.to_string());
+    let kb_url = env_non_empty("KRAKOZHIA_KB_URL");
+
+    let kb_activities = KbSyncActivities::new(kb_url.clone())
+        .context("failed to build krakozhia-kb HTTP client")?;
 
     let runtime = Runtime::from_current_tokio(Default::default())
         .map_err(|err| anyhow!("init temporal runtime: {err}"))?;
@@ -28,8 +32,7 @@ async fn main() -> Result<()> {
     let worker_options = WorkerOptions::new(&task_queue)
         .register_workflow::<ReviewWorkflow>()
         .map_err(|err| anyhow!("register ReviewWorkflow: {err}"))?
-        .register_workflow::<AuditPassWorkflow>()
-        .map_err(|err| anyhow!("register AuditPassWorkflow: {err}"))?
+        .register_activities(kb_activities)
         .build();
     let worker = Worker::new(&runtime, client, worker_options)
         .map_err(|err| anyhow!("create temporal worker: {err}"))?;
@@ -38,6 +41,7 @@ async fn main() -> Result<()> {
         temporal_address = %address,
         temporal_namespace = %namespace,
         task_queue = %task_queue,
+        kb_sync_enabled = kb_url.is_some(),
         "krakozhia-workflow polling"
     );
 

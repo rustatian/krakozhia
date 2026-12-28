@@ -1,5 +1,6 @@
-//! Entity workflow `ReviewWorkflow` for review state and `AuditPassWorkflow` execution.
+//! Entity workflow `ReviewWorkflow` with in-process audit pass execution and trusted KB history sync.
 
+pub(crate) mod payload_gate;
 pub(crate) mod render;
 mod state;
 #[cfg(test)]
@@ -7,6 +8,7 @@ mod tests;
 mod validate;
 
 use std::error::Error as StdError;
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use krakozhia_protocol::audit::{ReviewAuditDetailResponse, ReviewModelConfig};
@@ -14,23 +16,29 @@ use krakozhia_protocol::review::{
     Review, ReviewDetail, ReviewRevision, ReviewRevisionInfo, ReviewStatus,
 };
 use krakozhia_protocol::temporal::{
-    AuditPassWorkflowInput, AuditPassWorkflowOutput, AuditProgress, CancelAuditInput,
-    PushRevisionInput, QUERY_GET_STATE, REVIEW_MEMO_KEY, ReviewWorkflowInput, ReviewWorkflowOutput,
-    ReviewWorkflowState, SIGNAL_AUDIT_PROGRESS, SubmitFixPlanInput, SubmitTriageInput,
-    UPDATE_CANCEL_AUDIT, UPDATE_PUSH_REVISION, UPDATE_STATUS, UPDATE_SUBMIT_FIX_PLAN,
-    UPDATE_SUBMIT_TRIAGE, UpdateReviewStatusInput, WORKFLOW_REVIEW, audit_pass_workflow_id,
+    AuditPassWorkflowInput, CancelAuditInput, ERR_TYPE_INVALID_INPUT, PushRevisionInput,
+    QUERY_GET_STATE, REVIEW_MEMO_KEY, ReviewWorkflowInput, ReviewWorkflowOutput,
+    ReviewWorkflowState, SubmitDisputeInput, SubmitFixPlanInput, UPDATE_CANCEL_AUDIT,
+    UPDATE_PUSH_REVISION, UPDATE_STATUS, UPDATE_SUBMIT_DISPUTE, UPDATE_SUBMIT_FIX_PLAN,
+    UpdateReviewStatusInput, WORKFLOW_REVIEW,
 };
-use temporalio_common::MemoValue;
+use temporalio_common::{MemoValue, RetryPolicy};
 use temporalio_macros::{workflow, workflow_methods};
 use temporalio_sdk::{
-    ChildWorkflowCancellationType, ChildWorkflowOptions, ParentClosePolicy, SyncWorkflowContext,
+    ActivityCancellationType, ActivityCloseTimeouts, ActivityOptions, SyncWorkflowContext,
     WorkflowCancellationToken, WorkflowContext, WorkflowContextView, WorkflowResult,
     WorkflowTermination,
 };
 
+use self::payload_gate::{GateAction, PayloadGate, check_payload_gate};
 use self::state::{AuditedSnapshotBaseline, EnqueueAuditRequest};
-use crate::audit_pass::AuditPassWorkflow;
+use crate::audit_pass::{TemporalAuditOps, execute_audit_pass};
+use crate::kb_sync::KbSyncActivities;
 use crate::system_time_to_utc;
+
+const KB_SYNC_SCHEDULE_TO_CLOSE: Duration = Duration::from_secs(150);
+const KB_SYNC_START_TO_CLOSE: Duration = Duration::from_secs(20);
+const KB_SYNC_MAX_ATTEMPTS: u32 = 5;
 
 pub(crate) type BoxErr = Box<dyn StdError + Send + Sync>;
 
@@ -38,14 +46,19 @@ pub(crate) fn val_err(msg: impl Into<String>) -> BoxErr {
     msg.into().into()
 }
 
-/// Entity workflow that owns one review, its revisions, audits, findings, and triage state.
+/// Entity workflow that owns one review, its revisions, in-process audit passes, disputes, and KB sync.
 #[workflow]
 pub struct ReviewWorkflow {
     pub(crate) detail: ReviewDetail,
     pub(crate) models: ReviewModelConfig,
-    pub(crate) prior_audit: Option<ReviewAuditDetailResponse>,
+    pub(crate) revision_history: Vec<ReviewRevision>,
+    pub(crate) audit_history: Vec<ReviewAuditDetailResponse>,
     pub(crate) last_audited_baseline: Option<AuditedSnapshotBaseline>,
     pub(crate) pending_audit: Option<AuditPassWorkflowInput>,
+    pub(crate) kb_sync_needed: bool,
+    pub(crate) audit_warnings: Vec<String>,
+    pub(crate) state_payload_warning: Option<String>,
+    pub(crate) kb_sync_warnings: Vec<String>,
     pub(crate) active_cancel: Option<WorkflowCancellationToken>,
     pub(crate) cancel_reason: String,
     pub(crate) next_finding_id: i64,
@@ -68,13 +81,6 @@ impl ReviewWorkflow {
         self.snapshot_state()
     }
 
-    #[signal(name = SIGNAL_AUDIT_PROGRESS)]
-    pub fn audit_progress(&mut self, ctx: &mut SyncWorkflowContext<Self>, progress: AuditProgress) {
-        if self.apply_audit_progress(progress) {
-            self.sync_memo_sync(ctx);
-        }
-    }
-
     #[update_validator(push_revision)]
     fn validate_push_revision(
         &self,
@@ -93,22 +99,22 @@ impl ReviewWorkflow {
         self.apply_update(ctx, |wf, now| wf.apply_push_revision(now, input))
     }
 
-    #[update_validator(submit_triage)]
-    fn validate_submit_triage(
+    #[update_validator(submit_dispute)]
+    fn validate_submit_dispute(
         &self,
         _ctx: &WorkflowContextView,
-        input: &SubmitTriageInput,
+        input: &SubmitDisputeInput,
     ) -> Result<(), BoxErr> {
-        self.check_submit_triage(input)
+        self.check_submit_dispute(input)
     }
 
-    #[update(name = UPDATE_SUBMIT_TRIAGE)]
-    pub fn submit_triage(
+    #[update(name = UPDATE_SUBMIT_DISPUTE)]
+    pub fn submit_dispute(
         &mut self,
         ctx: &mut SyncWorkflowContext<Self>,
-        input: SubmitTriageInput,
+        input: SubmitDisputeInput,
     ) -> ReviewWorkflowState {
-        self.apply_update(ctx, |wf, now| wf.apply_submit_triage(now, input))
+        self.apply_update(ctx, |wf, now| wf.apply_submit_dispute(now, input))
     }
 
     #[update_validator(submit_fix_plan)]
@@ -170,17 +176,20 @@ impl ReviewWorkflow {
         sync_memo(ctx);
 
         loop {
+            if let Some(audit_input) = ctx.state_mut(|s| s.pending_audit.take()) {
+                run_inlined_audit_pass(ctx, audit_input).await?;
+                sync_memo(ctx);
+            }
+
+            while ctx.state_mut(|s| std::mem::take(&mut s.kb_sync_needed)) {
+                run_kb_sync(ctx).await?;
+            }
+
             if ctx.state(Self::is_closed) {
                 break;
             }
 
-            if let Some(child_input) = ctx.state_mut(|s| s.pending_audit.take()) {
-                run_child_audit_pass(ctx, child_input).await?;
-                sync_memo(ctx);
-                continue;
-            }
-
-            ctx.wait_condition(|s| s.pending_audit.is_some() || s.is_closed())
+            ctx.wait_condition(|s| s.pending_audit.is_some() || s.kb_sync_needed || s.is_closed())
                 .await?;
         }
 
@@ -219,8 +228,8 @@ impl ReviewWorkflow {
             summary_md: input.summary_md,
             step_summary_md: String::new(),
             snapshot_origin: input.snapshot_origin,
+            depth: input.depth,
             created_at: now,
-            ..Default::default()
         };
         let review = Review {
             id: review_id,
@@ -231,23 +240,28 @@ impl ReviewWorkflow {
             base_ref: input.base_ref,
             base_sha: input.base_sha,
             status: ReviewStatus::Open,
+            depth: input.depth,
             current_revision: 1,
             created_at: now,
             updated_at: now,
-            ..Default::default()
         };
 
         let mut wf = Self {
             detail: ReviewDetail {
                 review,
                 revisions: vec![rev_info],
-                revision,
+                revision: revision.clone(),
                 latest_audit: None,
             },
             models: input.models,
-            prior_audit: None,
+            revision_history: vec![revision],
+            audit_history: Vec::new(),
             last_audited_baseline: None,
             pending_audit: None,
+            kb_sync_needed: false,
+            audit_warnings: Vec::new(),
+            state_payload_warning: None,
+            kb_sync_warnings: Vec::new(),
             active_cancel: None,
             cancel_reason: String::new(),
             next_finding_id: 1,
@@ -262,22 +276,24 @@ impl ReviewWorkflow {
             EnqueueAuditRequest {
                 snapshot_key: input.snapshot_key,
                 base: None,
-                prior_triage_md: String::new(),
+                prior_decisions_md: String::new(),
                 gate: input.gate,
+                depth: input.depth,
             },
         );
+        wf.refresh_state_payload_warning();
         wf
     }
 }
 
-fn sync_memo(ctx: &WorkflowContext<ReviewWorkflow>) {
+pub(crate) fn sync_memo(ctx: &WorkflowContext<ReviewWorkflow>) {
     let summary = ctx.state(ReviewWorkflow::build_summary);
     let _ = ctx.upsert_memo([(REVIEW_MEMO_KEY, Some(MemoValue::new(summary)))]);
 }
 
-async fn run_child_audit_pass(
+async fn run_inlined_audit_pass(
     ctx: &mut WorkflowContext<ReviewWorkflow>,
-    child_input: AuditPassWorkflowInput,
+    audit_input: AuditPassWorkflowInput,
 ) -> WorkflowResult<()> {
     let audit_cancel = ctx.cancellation_token().child_token();
     ctx.state_mut(|s| {
@@ -285,47 +301,92 @@ async fn run_child_audit_pass(
         s.cancel_reason.clear();
     });
 
-    let snapshot_key = child_input.ctx.snapshot_key.clone();
-    let child_wf_id = audit_pass_workflow_id(&child_input.ctx.review_id, &child_input.ctx.audit_id);
-    let opts = ChildWorkflowOptions::builder()
-        .workflow_id(child_wf_id)
-        .parent_close_policy(ParentClosePolicy::RequestCancel)
-        .cancel_type(ChildWorkflowCancellationType::WaitCancellationCompleted)
-        .cancellation_token(audit_cancel)
-        .build();
-
-    let cancelled_output = || AuditPassWorkflowOutput {
-        cancelled: true,
-        ..Default::default()
+    let snapshot_key = audit_input.ctx.snapshot_key.clone();
+    let ops = TemporalAuditOps {
+        ctx,
+        cancel: audit_cancel,
     };
-    let outcome = match ctx
-        .start_child_workflow(AuditPassWorkflow::run, child_input, opts)
-        .await
-    {
-        Ok(started) => match started.result().await {
-            Ok(output) => Ok(output),
-            Err(err) if err.as_cancelled().is_some() => Ok(cancelled_output()),
-            Err(err) => Err(err.to_string()),
-        },
-        Err(err) if err.as_cancelled().is_some() => Ok(cancelled_output()),
-        Err(err) => Err(err.to_string()),
-    };
+    let execution = execute_audit_pass(&ops, &audit_input).await;
 
     ctx.state_mut(|s| {
         s.active_cancel = None;
     });
 
     let now = system_time_to_utc(ctx.workflow_time());
-    match outcome {
-        Ok(output) => {
-            if output.cancelled && ctx.cancellation_token().is_cancelled() {
+    if execution.output.cancelled && ctx.cancellation_token().is_cancelled() {
+        return Err(WorkflowTermination::cancelled());
+    }
+    ctx.state_mut(|s| {
+        s.finalize_audit_results(&snapshot_key, execution.output, execution.warnings, now)
+    });
+    Ok(())
+}
+
+fn kb_sync_activity_options(ctx: &WorkflowContext<ReviewWorkflow>) -> ActivityOptions {
+    ActivityOptions::with_close_timeouts(ActivityCloseTimeouts::ScheduleAndStartToClose {
+        schedule_to_close: KB_SYNC_SCHEDULE_TO_CLOSE,
+        start_to_close: KB_SYNC_START_TO_CLOSE,
+    })
+    .cancellation_token(ctx.cancellation_token())
+    .cancellation_type(ActivityCancellationType::TryCancel)
+    .retry_policy(
+        RetryPolicy::builder()
+            .initial_interval(Duration::from_secs(2))
+            .backoff_coefficient(2.0)
+            .maximum_interval(Duration::from_secs(30))
+            .maximum_attempts(KB_SYNC_MAX_ATTEMPTS)
+            .non_retryable_error_types(vec![ERR_TYPE_INVALID_INPUT.to_string()])
+            .build(),
+    )
+    .build()
+}
+
+async fn run_kb_sync(ctx: &mut WorkflowContext<ReviewWorkflow>) -> WorkflowResult<()> {
+    let payload = ctx.state(ReviewWorkflow::build_kb_sync_payload);
+    let mut warnings = Vec::new();
+    let run_activity = match check_payload_gate("KB sync", &payload, GateAction::SkipActivity) {
+        PayloadGate::Ok => true,
+        PayloadGate::Warn(msg) => {
+            warnings.push(msg);
+            true
+        }
+        PayloadGate::Exceeded(msg) => {
+            warnings.push(msg);
+            false
+        }
+    };
+
+    if !warnings.is_empty() && !ctx.is_replaying() {
+        for warning in &warnings {
+            tracing::warn!(%warning, "krakozhia-kb review sync payload gate triggered");
+        }
+    }
+
+    if run_activity {
+        let opts = kb_sync_activity_options(ctx);
+        if let Err(err) = ctx
+            .execute_activity(KbSyncActivities::sync_review_to_kb, payload, opts)
+            .await
+        {
+            if ctx.cancellation_token().is_cancelled() || err.as_cancelled().is_some() {
                 return Err(WorkflowTermination::cancelled());
             }
-            ctx.state_mut(|s| s.finalize_audit_results(&snapshot_key, output, now));
+            // KB sync is non-blocking so a brief KB outage never blocks a review.
+            if !ctx.is_replaying() {
+                tracing::warn!(error = %err, "krakozhia-kb review sync failed");
+            }
+            let msg = if ctx.state(ReviewWorkflow::is_closed) {
+                "KB sync failed while closing review. Review state in Temporal is complete, but krakozhia-kb is stale."
+            } else {
+                "KB sync failed. Review state stays in Temporal and will retry on the next update."
+            };
+            warnings.push(msg.to_string());
         }
-        Err(err) => {
-            ctx.state_mut(|s| s.finalize_audit_error(&err, now));
-        }
+    }
+
+    let memo_changed = ctx.state_mut(|s| s.set_kb_sync_warnings(warnings));
+    if memo_changed {
+        sync_memo(ctx);
     }
     Ok(())
 }
