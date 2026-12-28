@@ -9,7 +9,6 @@ use std::fmt::Write as _;
 use krakozhia_protocol::finding::{
     FindingVerificationStatus, ReviewFinding, ReviewFindingReference,
 };
-use krakozhia_protocol::kb::validate_kb_project_slug;
 use krakozhia_protocol::truncate_utf8;
 use sha2::{Digest, Sha256};
 use sqlx::Row;
@@ -21,42 +20,6 @@ pub use search::KbReviewSearchParams;
 pub use sync::{ExistingFindingEmbedding, FindingEmbeddingUpdate};
 
 const MAX_EMBED_SEARCH_TEXT_BYTES: usize = 6 * 1024;
-
-/// Normalizes a review's project field into a valid `kb_projects.slug`.
-pub(crate) fn normalize_review_project_slug(raw: &str) -> String {
-    if let Ok(valid) = validate_kb_project_slug(raw) {
-        return valid;
-    }
-    let mut cleaned = String::new();
-    let mut prev_dot = false;
-    for ch in raw.trim().chars() {
-        let lower = ch.to_ascii_lowercase();
-        let mapped = if lower.is_ascii_alphanumeric() || matches!(lower, '_' | '-') {
-            prev_dot = false;
-            lower
-        } else if lower == '.' {
-            if prev_dot || cleaned.is_empty() {
-                continue;
-            }
-            prev_dot = true;
-            '.'
-        } else if !cleaned.is_empty() && !cleaned.ends_with('-') {
-            prev_dot = false;
-            '-'
-        } else {
-            continue;
-        };
-        if cleaned.is_empty() && !mapped.is_ascii_alphanumeric() {
-            continue;
-        }
-        cleaned.push(mapped);
-        if cleaned.len() >= 64 {
-            break;
-        }
-    }
-    let trimmed = cleaned.trim_end_matches(['.', '-']);
-    validate_kb_project_slug(trimmed).unwrap_or_else(|_| "general".to_string())
-}
 
 /// Prepared search text and SHA-256 content hash for one review finding.
 pub(crate) struct FindingSearchText {
@@ -138,25 +101,4 @@ pub(crate) fn decode_finding_row(row: &PgRow) -> Result<ReviewFinding, StoreErro
         created_at: row.get("created_at"),
         updated_at: row.get("updated_at"),
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn normalize_review_project_slug_sanitizes_unusual_names() {
-        let cases = [
-            ("krakozhia", "krakozhia"),
-            ("redlamp.me", "redlamp.me"),
-            ("reflection_read", "reflection_read"),
-            ("My Repo / Name", "my-repo-name"),
-            ("a..b", "a.b"),
-            ("---", "general"),
-            ("", "general"),
-        ];
-        for (input, want) in cases {
-            assert_eq!(normalize_review_project_slug(input), want, "input={input}");
-        }
-    }
 }

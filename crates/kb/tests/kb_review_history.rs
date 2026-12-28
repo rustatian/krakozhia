@@ -501,3 +501,224 @@ async fn review_history_http_sync_reembed_skip_search_and_stats_mcp() {
     let _ = mock_handle.await;
     db.drop_schema().await;
 }
+
+#[tokio::test]
+async fn review_sync_resolves_canonical_project_and_avoids_collisions() {
+    use sha2::{Digest, Sha256};
+
+    let long_repo = "very-long-organization-name/service-component-boundary-extra-repo";
+    let long_hash = hex::encode(Sha256::digest(long_repo.as_bytes()));
+    let long_hash8 = &long_hash[..8];
+    let long_hashed_1 =
+        format!("very-long-organization-name-service-component-boundary-{long_hash8}");
+    let long_hashed_2 =
+        format!("very-long-organization-name-service-component-boundar-{long_hash8}-2");
+    assert_eq!(long_hashed_2.len(), 64);
+
+    let db = TestDb::new().await;
+    for (slug, repo) in [
+        ("benchmarks", "rapira-rs/benchmarks"),
+        ("flyhr-ai", ""),
+        ("c", "x/c"),
+        ("raw-c", "x/raw-c"),
+        ("a-b-c", "a/b-c"),
+        ("service-component-boundary-extra-repo", "x/r1"),
+        (
+            "very-long-organization-name-service-component-boundary-extra-rep",
+            "x/r2",
+        ),
+        (long_hashed_1.as_str(), "x/r3"),
+    ] {
+        db.store
+            .upsert_kb_project(&krakozhia_protocol::kb::UpsertKbProjectRequest {
+                slug: slug.to_string(),
+                name: slug.to_string(),
+                parent_slug: None,
+                description: String::new(),
+                repo_full_name: repo.to_string(),
+                metadata_json: json!({}),
+            })
+            .await
+            .unwrap();
+    }
+
+    let state = AppState {
+        store: db.store.clone(),
+        metrics: Arc::new(MetricsRegistry::new()),
+        embedder: Arc::new(GeminiEmbedder::new("http://127.0.0.1:9", None).unwrap()),
+        version: "test".to_string(),
+    };
+    let server = RunningServer::start(state).await;
+
+    let abc_hash = hex::encode(Sha256::digest(b"a-b/c"));
+    let abc_hashed_slug = format!("a-b-c-{}", &abc_hash[..8]);
+
+    let cases = [
+        (
+            "rev-canon-1",
+            "rapira-benchmarks",
+            "Rapira-RS/Benchmarks",
+            "benchmarks",
+        ),
+        (
+            "rev-canon-2",
+            "wrong-folder",
+            "rapira-rs/contract",
+            "contract",
+        ),
+        (
+            "rev-canon-3",
+            "benchmarks",
+            "roadrunner-server/benchmarks",
+            "roadrunner-server-benchmarks",
+        ),
+        ("rev-canon-4", "general", "org/general", "org-general"),
+        ("rev-canon-5", "local-sandbox", "", "local-sandbox"),
+        (
+            "rev-canon-6",
+            "flyhr-ai",
+            "rustatian/flyhr-ai",
+            "rustatian-flyhr-ai",
+        ),
+        (
+            "rev-canon-7",
+            "other-bench",
+            "other-org/benchmarks",
+            "other-bench",
+        ),
+        ("rev-canon-8", "raw-c", "a-b/c", abc_hashed_slug.as_str()),
+        ("rev-canon-9", "---", "", "general"),
+        (
+            "rev-canon-10",
+            "service-component-boundary-extra-repo",
+            long_repo,
+            long_hashed_2.as_str(),
+        ),
+    ];
+
+    for (review_id, raw_project, repo_full_name, expected_slug) in cases {
+        let mut payload = sample_payload(Utc::now());
+        payload.review.id = review_id.to_string();
+        payload.review.project = raw_project.to_string();
+        payload.review.repo_full_name = repo_full_name.to_string();
+        payload.revisions[0].review_id = review_id.to_string();
+        if review_id == "rev-canon-1" {
+            let audit_id = format!("{review_id}-a1");
+            payload.audits[0].audit.id = audit_id.clone();
+            payload.audits[0].audit.review_id = review_id.to_string();
+            payload.audits[0].runs.clear();
+            payload.audits[0].findings.truncate(1);
+            payload.audits[0].findings[0].audit_id = audit_id;
+            payload.audits[0].findings[0].review_id = review_id.to_string();
+        } else {
+            payload.audits.clear();
+        }
+
+        let resp = server
+            .client
+            .post(format!("{}{}", server.base_url, KB_REVIEW_SYNC_PATH))
+            .json(&payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "case {review_id}");
+        let out: KbReviewSyncResponse = resp.json().await.unwrap();
+        assert_eq!(out.project_slug, expected_slug, "case {review_id}");
+    }
+
+    let make_conc = |id: &str| {
+        let mut payload = sample_payload(Utc::now());
+        payload.review.id = id.to_string();
+        payload.review.project = "widget".to_string();
+        payload.review.repo_full_name = "concurrent-org/widget".to_string();
+        payload.revisions[0].review_id = id.to_string();
+        payload.audits.clear();
+        payload
+    };
+    let conc_url = format!("{}{}", server.base_url, KB_REVIEW_SYNC_PATH);
+    let (r1, r2) = tokio::join!(
+        server
+            .client
+            .post(&conc_url)
+            .json(&make_conc("rev-conc-1"))
+            .send(),
+        server
+            .client
+            .post(&conc_url)
+            .json(&make_conc("rev-conc-2"))
+            .send(),
+    );
+    let r1 = r1.unwrap();
+    let r2 = r2.unwrap();
+    assert_eq!(r1.status(), StatusCode::OK);
+    assert_eq!(r2.status(), StatusCode::OK);
+    let o1: KbReviewSyncResponse = r1.json().await.unwrap();
+    let o2: KbReviewSyncResponse = r2.json().await.unwrap();
+    assert_eq!(o1.project_slug, "widget");
+    assert_eq!(o2.project_slug, "widget");
+
+    let projects = db.store.list_kb_projects(None).await.unwrap();
+    let flyhr = projects.iter().find(|p| p.slug == "flyhr-ai").unwrap();
+    assert_eq!(flyhr.repo_full_name, "");
+    let general = projects.iter().find(|p| p.slug == "general").unwrap();
+    assert_eq!(general.repo_full_name, "");
+    let widget_count = projects
+        .iter()
+        .filter(|p| {
+            p.repo_full_name
+                .eq_ignore_ascii_case("concurrent-org/widget")
+        })
+        .count();
+    assert_eq!(widget_count, 1);
+
+    let mut slugs: Vec<&str> = projects.iter().map(|p| p.slug.as_str()).collect();
+    slugs.sort_unstable();
+    let mut expected = vec![
+        "a-b-c",
+        abc_hashed_slug.as_str(),
+        "benchmarks",
+        "c",
+        "contract",
+        "flyhr-ai",
+        "general",
+        "local-sandbox",
+        long_hashed_1.as_str(),
+        long_hashed_2.as_str(),
+        "org-general",
+        "other-bench",
+        "raw-c",
+        "roadrunner-server-benchmarks",
+        "rustatian-flyhr-ai",
+        "service-component-boundary-extra-repo",
+        "very-long-organization-name-service-component-boundary-extra-rep",
+        "widget",
+    ];
+    expected.sort_unstable();
+    assert_eq!(slugs, expected);
+
+    let stats_json = server
+        .call_tool(
+            1,
+            "kb_review_stats",
+            json!({ "project_slug": "benchmarks" }),
+        )
+        .await;
+    let stats: KbReviewStatsResponse = serde_json::from_value(stats_json).unwrap();
+    assert_eq!(stats.total_reviews, 1);
+    assert_eq!(stats.by_project[0].key, "benchmarks");
+
+    let search_json = server
+        .call_tool(
+            2,
+            "kb_search_reviews",
+            json!({ "project_slug": "benchmarks" }),
+        )
+        .await;
+    let search: KbReviewSearchResponse = serde_json::from_value(search_json).unwrap();
+    assert_eq!(search.hits.len(), 1);
+    assert_eq!(search.hits[0].review_id, "rev-canon-1");
+    assert_eq!(search.hits[0].project_slug, "benchmarks");
+
+    server.stop().await;
+    db.drop_schema().await;
+}

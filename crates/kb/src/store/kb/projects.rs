@@ -24,6 +24,36 @@ WITH RECURSIVE ancestors AS (
 )
 SELECT EXISTS (SELECT 1 FROM ancestors WHERE slug = $2)";
 
+/// Acquires the schema-scoped advisory lock serializing `kb_projects` writes.
+pub(crate) async fn lock_kb_projects_tx(
+    tx: &mut Transaction<'_, Postgres>,
+) -> Result<(), StoreError> {
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(hashtext('krakozhia_kb_projects_hierarchy:' || current_schema()))",
+    )
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+/// Finds the existing project slug owning `repo_full_name` (case-insensitive).
+pub(crate) async fn find_kb_project_slug_by_repo<'e, E>(
+    executor: E,
+    repo_full_name: &str,
+) -> Result<Option<String>, StoreError>
+where
+    E: sqlx::PgExecutor<'e>,
+{
+    let slug = sqlx::query_scalar(
+        "SELECT slug FROM kb_projects
+         WHERE repo_full_name <> '' AND lower(repo_full_name) = lower($1)",
+    )
+    .bind(repo_full_name)
+    .fetch_optional(executor)
+    .await?;
+    Ok(slug)
+}
+
 impl Store {
     /// Lists knowledge base projects ordered by slug, optionally filtered by `parent_slug`.
     pub async fn list_kb_projects(
@@ -71,11 +101,16 @@ impl Store {
         validate_json_object(&req.metadata_json, "metadata_json", false).map_err(api_err)?;
 
         let mut tx = self.pool.begin().await?;
-        sqlx::query(
-            "SELECT pg_advisory_xact_lock(hashtext('krakozhia_kb_projects_hierarchy:' || current_schema()))",
-        )
-        .execute(&mut *tx)
-        .await?;
+        lock_kb_projects_tx(&mut tx).await?;
+        if !repo_full_name.is_empty()
+            && let Some(existing_slug) =
+                find_kb_project_slug_by_repo(&mut *tx, &repo_full_name).await?
+            && existing_slug != slug
+        {
+            return Err(StoreError::InvalidArgument(format!(
+                "repo_full_name \"{repo_full_name}\" is already assigned to project \"{existing_slug}\""
+            )));
+        }
         if let Some(parent) = parent_slug.as_deref() {
             ensure_valid_parent(&mut tx, &slug, parent).await?;
         }

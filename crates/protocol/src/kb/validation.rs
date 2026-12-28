@@ -9,7 +9,7 @@ use crate::error::ApiError;
 
 const KB_MAX_TAGS: usize = 32;
 const KB_MAX_TAG_BYTES: usize = 64;
-const KB_MAX_SLUG_BYTES: usize = 64;
+pub const KB_MAX_SLUG_BYTES: usize = 64;
 
 /// Validates and normalizes a knowledge base project slug.
 pub fn validate_kb_project_slug(raw: &str) -> Result<String, ApiError> {
@@ -39,6 +39,38 @@ pub fn validate_kb_project_slug(raw: &str) -> Result<String, ApiError> {
         ));
     }
     Ok(slug)
+}
+
+/// Sanitizes an arbitrary project name into a valid knowledge base project slug.
+pub fn sanitize_kb_project_slug(raw: &str) -> Option<String> {
+    if let Ok(valid) = validate_kb_project_slug(raw) {
+        return Some(valid);
+    }
+    let mut cleaned = String::new();
+    for ch in raw.trim().chars() {
+        let lower = ch.to_ascii_lowercase();
+        let mapped = match lower {
+            'a'..='z' | '0'..='9' => lower,
+            '_' | '-' if !cleaned.is_empty() => lower,
+            '.' if !cleaned.is_empty() && !cleaned.ends_with('.') => '.',
+            '_' | '-' | '.' => continue,
+            _ if !cleaned.is_empty() && !cleaned.ends_with('-') => '-',
+            _ => continue,
+        };
+        cleaned.push(mapped);
+        if cleaned.len() >= KB_MAX_SLUG_BYTES {
+            break;
+        }
+    }
+    let trimmed = cleaned.trim_end_matches(['.', '-']);
+    validate_kb_project_slug(trimmed).ok()
+}
+
+/// Derives the canonical project slug from an `owner/repo` string.
+pub fn repo_slug_from_full_name(raw_repo_full_name: &str) -> Option<String> {
+    let normalized = crate::review::normalize_repo_full_name(raw_repo_full_name);
+    let (_, repo) = normalized.split_once('/')?;
+    sanitize_kb_project_slug(repo)
 }
 
 /// Normalizes, validates, deduplicates, and sorts knowledge base tags.
@@ -199,5 +231,52 @@ mod tests {
         assert_eq!(deltas[0].delta_pct, Some(25.0));
         assert_eq!(deltas[1].metric, "zero");
         assert_eq!(deltas[1].delta_pct, None);
+    }
+
+    #[test]
+    fn sanitize_kb_project_slug_normalizes_unusual_names() {
+        let cases = [
+            ("krakozhia", Some("krakozhia")),
+            ("redlamp.me", Some("redlamp.me")),
+            ("reflection_read", Some("reflection_read")),
+            ("My Repo / Name", Some("my-repo-name")),
+            ("a..b", Some("a.b")),
+            ("---", None),
+            ("", None),
+            (".github", Some("github")),
+            ("a-.", Some("a-.")),
+            ("a..b-.", Some("a.b")),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(
+                sanitize_kb_project_slug(input).as_deref(),
+                expected,
+                "input={input}"
+            );
+        }
+    }
+
+    #[test]
+    fn repo_slug_from_full_name_derives_canonical_repo_slug() {
+        let cases = [
+            ("rapira-rs/benchmarks", Some("benchmarks")),
+            ("rustatian/redlamp.me", Some("redlamp.me")),
+            ("rustatian/reflection_read", Some("reflection_read")),
+            ("rapira-rs/rapira-rs.github.io", Some("rapira-rs.github.io")),
+            ("roadrunner-server/aws-lambda", Some("aws-lambda")),
+            ("Rustatian/Redlamp.Me.git", Some("redlamp.me")),
+            ("owner/.github", Some("github")),
+            ("owner/a..b", Some("a.b")),
+            ("", None),
+            ("not-a-repo", None),
+            ("owner/---", None),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(
+                repo_slug_from_full_name(input).as_deref(),
+                expected,
+                "input={input}"
+            );
+        }
     }
 }

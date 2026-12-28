@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use krakozhia_protocol::kb::{KB_REVIEW_SYNC_PATH, KbReviewSyncPayload};
+use krakozhia_protocol::kb::{KB_REVIEW_SYNC_PATH, KbReviewSyncPayload, KbReviewSyncResponse};
 use krakozhia_protocol::temporal::{ACTIVITY_SYNC_REVIEW_TO_KB, ERR_TYPE_INVALID_INPUT};
 use krakozhia_protocol::truncate_utf8;
 use reqwest::StatusCode;
@@ -42,9 +42,9 @@ impl KbSyncActivities {
     pub(crate) async fn send_sync(
         &self,
         payload: &KbReviewSyncPayload,
-    ) -> Result<(), ActivityError> {
+    ) -> Result<Option<String>, ActivityError> {
         let Some(base_url) = self.kb_base_url.as_deref() else {
-            return Ok(());
+            return Ok(None);
         };
         let url = format!("{base_url}{KB_REVIEW_SYNC_PATH}");
         let resp = self
@@ -59,7 +59,24 @@ impl KbSyncActivities {
 
         let status = resp.status();
         if status.is_success() {
-            return Ok(());
+            let body = resp.bytes().await.unwrap_or_default();
+            return match serde_json::from_slice::<KbReviewSyncResponse>(&body) {
+                Ok(parsed) => {
+                    let slug = parsed.project_slug.trim();
+                    if slug.is_empty() {
+                        Ok(None)
+                    } else {
+                        Ok(Some(slug.to_string()))
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "failed to decode krakozhia-kb review sync response"
+                    );
+                    Ok(None)
+                }
+            };
         }
         let body = resp.text().await.unwrap_or_default();
         let trimmed = body.trim();
@@ -89,7 +106,7 @@ impl KbSyncActivities {
         self: Arc<Self>,
         _ctx: ActivityContext,
         payload: KbReviewSyncPayload,
-    ) -> Result<(), ActivityError> {
+    ) -> Result<Option<String>, ActivityError> {
         self.send_sync(&payload).await
     }
 }
@@ -124,12 +141,32 @@ mod tests {
 
         // Disabled URL is a clean no-op.
         let disabled = KbSyncActivities::new(None).unwrap();
-        assert!(disabled.send_sync(&payload).await.is_ok());
+        assert_eq!(disabled.send_sync(&payload).await.unwrap(), None);
 
-        // HTTP 200 succeeds.
-        let ok_url = serve_one("200 OK", r#"{"review_id":"rev-1"}"#).await;
+        // HTTP 200 returns the canonical project_slug when non-empty.
+        let ok_url = serve_one(
+            "200 OK",
+            r#"{"review_id":"rev-1","project_slug":"benchmarks","revisions_synced":1,"audits_synced":1,"findings_synced":2,"embedded_findings":2}"#,
+        )
+        .await;
         let ok_client = KbSyncActivities::new(Some(ok_url)).unwrap();
-        assert!(ok_client.send_sync(&payload).await.is_ok());
+        assert_eq!(
+            ok_client.send_sync(&payload).await.unwrap(),
+            Some("benchmarks".to_string())
+        );
+
+        // HTTP 200 with empty, whitespace, partial, malformed, or empty body returns None.
+        for body in [
+            r#"{"review_id":"rev-1","project_slug":"","revisions_synced":0,"audits_synced":0,"findings_synced":0,"embedded_findings":0}"#,
+            r#"{"review_id":"rev-1","project_slug":"   ","revisions_synced":0,"audits_synced":0,"findings_synced":0,"embedded_findings":0}"#,
+            r#"{"review_id":"rev-1","project_slug":"benchmarks"}"#,
+            "not-json",
+            "",
+        ] {
+            let url = serve_one("200 OK", body).await;
+            let client = KbSyncActivities::new(Some(url)).unwrap();
+            assert_eq!(client.send_sync(&payload).await.unwrap(), None, "{body}");
+        }
 
         // HTTP 400 is non-retryable ApplicationFailure.
         let bad_url = serve_one("400 Bad Request", "invalid review id").await;

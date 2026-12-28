@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use krakozhia_artifacts::MAX_SNAPSHOT_METADATA_BYTES;
+use krakozhia_protocol::kb::{repo_slug_from_full_name, sanitize_kb_project_slug};
 use krakozhia_protocol::review::normalize_repo_full_name;
 
 use super::ReviewOptions;
@@ -136,13 +137,18 @@ pub(super) async fn resolve_workspace(repo_root: &Path) -> WorkspaceIdentity {
         .await
         .unwrap_or_default();
 
-    let dir_name = main_root
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("general");
+    let repo_full_name = parse_github_remote_url(&origin_url);
+    let project = repo_slug_from_full_name(&repo_full_name)
+        .or_else(|| {
+            main_root
+                .file_name()
+                .and_then(|s| s.to_str())
+                .and_then(sanitize_kb_project_slug)
+        })
+        .unwrap_or_else(|| "general".to_string());
     WorkspaceIdentity {
-        project: sanitize_project_name(dir_name),
-        repo_full_name: parse_github_remote_url(&origin_url),
+        project,
+        repo_full_name,
     }
 }
 
@@ -164,15 +170,6 @@ fn parse_github_remote_url(raw_url: &str) -> String {
         return String::new();
     };
     normalize_repo_full_name(path.trim_matches('/'))
-}
-
-fn sanitize_project_name(name: &str) -> String {
-    let replaced = name.trim().replace(['/', ' '], "-");
-    if replaced.is_empty() || replaced == "." || replaced == ".." {
-        "general".to_string()
-    } else {
-        replaced
-    }
 }
 
 #[cfg(test)]
@@ -225,7 +222,53 @@ mod tests {
         );
 
         let id = resolve_workspace(&wt_dir).await;
-        assert_eq!(id.project, "my-project");
+        assert_eq!(id.project, "krakozhia");
         assert_eq!(id.repo_full_name, "rustatian/krakozhia");
+    }
+
+    #[tokio::test]
+    async fn resolve_workspace_derives_project_from_github_remote_or_dir_name() {
+        let cases = [
+            (
+                "rapira-benchmarks",
+                Some("git@github.com:rapira-rs/benchmarks.git"),
+                "benchmarks",
+                "rapira-rs/benchmarks",
+            ),
+            (
+                "redlamp-me",
+                Some("https://github.com/rustatian/redlamp.me.git"),
+                "redlamp.me",
+                "rustatian/redlamp.me",
+            ),
+            ("local-tool", None, "local-tool", ""),
+            (
+                "local-tool",
+                Some("git@gitlab.com:org/tool.git"),
+                "local-tool",
+                "",
+            ),
+            ("My Local..Tool", None, "my-local.tool", ""),
+        ];
+
+        for (dir_name, remote_url, expected_project, expected_repo) in cases {
+            let tmp = TempDir::new().unwrap();
+            let repo_dir = tmp.path().join(dir_name);
+            std::fs::create_dir_all(&repo_dir).unwrap();
+            git(&repo_dir, &["init", "-b", "main"]);
+            if let Some(url) = remote_url {
+                git(&repo_dir, &["remote", "add", "origin", url]);
+            }
+
+            let id = resolve_workspace(&repo_dir).await;
+            assert_eq!(
+                id.project, expected_project,
+                "dir={dir_name}, remote={remote_url:?}"
+            );
+            assert_eq!(
+                id.repo_full_name, expected_repo,
+                "dir={dir_name}, remote={remote_url:?}"
+            );
+        }
     }
 }

@@ -21,6 +21,10 @@ const MIGRATIONS: &[Migration] = &[
         version: "045_review_history.sql",
         sql: include_str!("migrations/045_review_history.sql"),
     },
+    Migration {
+        version: "046_canonical_project_slugs.sql",
+        sql: include_str!("migrations/046_canonical_project_slugs.sql"),
+    },
 ];
 
 impl Store {
@@ -33,7 +37,7 @@ impl Store {
             .execute(&mut *conn)
             .await?;
 
-        let result = apply_migrations(&mut conn).await;
+        let result = apply_migrations(&mut conn, MIGRATIONS).await;
 
         let unlock_res = tokio::time::timeout(
             Duration::from_secs(5),
@@ -59,7 +63,10 @@ impl Store {
     }
 }
 
-async fn apply_migrations(conn: &mut PgConnection) -> Result<(), StoreError> {
+async fn apply_migrations(
+    conn: &mut PgConnection,
+    migrations: &[Migration],
+) -> Result<(), StoreError> {
     conn.execute(
         "CREATE TABLE IF NOT EXISTS schema_migrations (
             version TEXT PRIMARY KEY,
@@ -68,7 +75,7 @@ async fn apply_migrations(conn: &mut PgConnection) -> Result<(), StoreError> {
     )
     .await?;
 
-    for migration in MIGRATIONS {
+    for migration in migrations {
         let exists: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = $1)",
         )
@@ -101,6 +108,9 @@ async fn apply_migrations(conn: &mut PgConnection) -> Result<(), StoreError> {
 
 #[cfg(test)]
 mod tests {
+    use sqlx::Row;
+
+    use super::{MIGRATIONS, apply_migrations};
     use crate::store::test_support::TestDb;
 
     #[tokio::test]
@@ -131,6 +141,259 @@ mod tests {
                 "schema_migrations",
             ]
         );
+        db.drop_schema().await;
+    }
+
+    #[tokio::test]
+    async fn migrate_046_canonicalizes_and_merges_projects() {
+        let db = TestDb::new_unmigrated().await;
+        let mut conn = db.store.pool().acquire().await.expect("acquire conn");
+        apply_migrations(&mut conn, &MIGRATIONS[..2])
+            .await
+            .expect("apply 044 and 045");
+        drop(conn);
+
+        sqlx::query(
+            "INSERT INTO kb_projects (slug, name, parent_slug, description, repo_full_name, metadata_json, created_at, updated_at) VALUES
+             ('rapira', 'Rapira', NULL, 'Rapira runtime', 'rapira-rs/rapira', '{}'::jsonb, '2026-12-20T00:00:00Z', '2026-12-20T00:00:00Z'),
+             ('rapira-benchmarks', 'Rapira Benchmarks', 'rapira', 'Bench harness', 'rapira-rs/benchmarks', '{}'::jsonb, '2026-12-21T00:00:00Z', '2026-12-21T00:00:00Z'),
+             ('redlamp-me', 'Redlamp.me', NULL, 'Algorithms platform', 'rustatian/redlamp.me', '{\"tier\":\"core\",\"donor_shared\":\"d1\",\"shared\":\"d1\"}'::jsonb, '2026-12-24T00:00:00Z', '2026-12-24T00:00:00Z'),
+             ('redlamp-legacy', 'redlamp-legacy', 'rapira', '', 'Rustatian/Redlamp.Me', '{\"legacy\":\"kept\",\"donor_shared\":\"d2\",\"shared\":\"d2\"}'::jsonb, '2026-12-20T00:00:00Z', '2026-12-29T00:00:00Z'),
+             ('redlamp.me', 'redlamp.me', NULL, '', 'rustatian/redlamp.me', '{\"extra\":\"yes\",\"shared\":\"target\"}'::jsonb, '2026-12-28T00:00:00Z', '2026-12-28T00:00:00Z'),
+             ('parent-old', 'Parent Old', NULL, 'Parent desc', 'org/parent-repo', '{}'::jsonb, '2026-12-20T00:00:00Z', '2026-12-20T00:00:00Z'),
+             ('child-old', 'Child Old', 'parent-old', 'Child desc', 'org/child-repo', '{}'::jsonb, '2026-12-21T00:00:00Z', '2026-12-21T00:00:00Z'),
+             ('surviving-child', 'Surviving Child', 'parent-old', 'Non-repo child', '', '{}'::jsonb, '2026-12-22T00:00:00Z', '2026-12-22T00:00:00Z'),
+             ('a-tools', 'A Tools', NULL, 'Org A tools', 'org-a/tools', '{}'::jsonb, '2026-12-22T00:00:00Z', '2026-12-22T00:00:00Z'),
+             ('a-tools-dup', 'a-tools-dup', NULL, '', 'org-a/tools', '{}'::jsonb, '2026-12-23T00:00:00Z', '2026-12-23T00:00:00Z'),
+             ('b-tools', 'B Tools', NULL, 'Org B tools', 'org-b/tools', '{}'::jsonb, '2026-12-22T00:00:00Z', '2026-12-22T00:00:00Z'),
+             ('general', 'General', NULL, 'Non-repo general', '', '{}'::jsonb, '2026-12-20T00:00:00Z', '2026-12-20T00:00:00Z'),
+             ('org-general', 'Org General', NULL, 'Repo named general', 'org/general', '{}'::jsonb, '2026-12-23T00:00:00Z', '2026-12-23T00:00:00Z'),
+             ('cyc-a', 'cyc-a', NULL, '', 'org/cyc-a', '{}'::jsonb, '2026-12-23T00:00:00Z', '2026-12-23T00:00:00Z'),
+             ('cyc-a-old', 'Cyc A', 'cyc-b', 'A', 'org/cyc-a', '{}'::jsonb, '2026-12-22T00:00:00Z', '2026-12-22T00:00:00Z'),
+             ('cyc-b', 'cyc-b', NULL, '', 'org/cyc-b', '{}'::jsonb, '2026-12-23T00:00:00Z', '2026-12-23T00:00:00Z'),
+             ('cyc-b-old', 'Cyc B', 'cyc-a', 'B', 'org/cyc-b', '{}'::jsonb, '2026-12-22T00:00:00Z', '2026-12-22T00:00:00Z'),
+             ('self-repo', 'self-repo', NULL, '', 'org/self-repo', '{}'::jsonb, '2026-12-23T00:00:00Z', '2026-12-23T00:00:00Z'),
+             ('self-old', 'Self', 'self-repo', 'Self desc', 'org/self-repo', '{}'::jsonb, '2026-12-22T00:00:00Z', '2026-12-22T00:00:00Z'),
+             ('keep-b', 'keep-b', NULL, '', 'org/keep-b', '{}'::jsonb, '2026-12-23T00:00:00Z', '2026-12-23T00:00:00Z'),
+             ('keep-a', 'Keep A', 'keep-b', 'Keep A desc', 'org/keep-a', '{}'::jsonb, '2026-12-22T00:00:00Z', '2026-12-22T00:00:00Z'),
+             ('keep-b-old', 'Keep B', 'keep-a', 'Keep B desc', 'org/keep-b', '{}'::jsonb, '2026-12-22T00:00:00Z', '2026-12-22T00:00:00Z')",
+        )
+        .execute(db.store.pool())
+        .await
+        .expect("seed projects");
+
+        let old_doc_id: uuid::Uuid = sqlx::query_scalar(
+            "INSERT INTO kb_documents (project_slug, kind, title, source_ref, body_md, content_sha256, created_at, updated_at)
+             VALUES ('redlamp-me', 'doc', 'Old Shared Doc', 'shared/doc', 'old', 'sha2', '2026-12-24T00:00:00Z', '2026-12-24T00:00:00Z')
+             RETURNING id",
+        )
+        .fetch_one(db.store.pool())
+        .await
+        .expect("seed old shared doc");
+        let new_doc_id: uuid::Uuid = sqlx::query_scalar(
+            "INSERT INTO kb_documents (project_slug, kind, title, source_ref, body_md, content_sha256, created_at, updated_at)
+             VALUES ('redlamp.me', 'doc', 'New Shared Doc', 'shared/doc', 'new', 'sha3', '2026-12-28T00:00:00Z', '2026-12-28T00:00:00Z')
+             RETURNING id",
+        )
+        .fetch_one(db.store.pool())
+        .await
+        .expect("seed new shared doc");
+        sqlx::query(
+            "INSERT INTO kb_documents (project_slug, kind, title, source_ref, body_md, content_sha256, created_at, updated_at) VALUES
+             ('rapira-benchmarks', 'doc', 'Bench Plan', 'benchmarks/plan', 'body', 'sha1', '2026-12-21T00:00:00Z', '2026-12-21T00:00:00Z'),
+             ('redlamp-me', 'doc', 'Unique Redlamp Doc', 'redlamp/unique', 'uniq', 'sha4', '2026-12-24T00:00:00Z', '2026-12-24T00:00:00Z'),
+             ('a-tools-dup', 'doc', 'Dup Tools Doc', 'tools/dup', 'dup', 'sha5', '2026-12-23T00:00:00Z', '2026-12-23T00:00:00Z')",
+        )
+        .execute(db.store.pool())
+        .await
+        .expect("seed docs");
+        sqlx::query(
+            "INSERT INTO kb_chunks (doc_id, chunk_index, heading, content) VALUES
+             ($1, 0, 'Old', 'old chunk'),
+             ($2, 0, 'New', 'new chunk')",
+        )
+        .bind(old_doc_id)
+        .bind(new_doc_id)
+        .execute(db.store.pool())
+        .await
+        .expect("seed chunks");
+
+        sqlx::query(
+            "INSERT INTO kb_benchmarks (project_slug, suite, name, metrics_json) VALUES
+             ('rapira-benchmarks', 'ci', 'default', '{\"rps\":100}'::jsonb),
+             ('redlamp-me', 'ui', 'fps', '{\"fps\":60}'::jsonb)",
+        )
+        .execute(db.store.pool())
+        .await
+        .expect("seed benchmarks");
+
+        sqlx::query(
+            "INSERT INTO kb_reviews (id, project_slug, repo_full_name, title, status, depth, created_at, updated_at) VALUES
+             ('rev-bench-1', 'rapira-benchmarks', 'rapira-rs/benchmarks', 'Bench review', 'open', 'standard', '2026-12-28T00:00:00Z', '2026-12-28T00:00:00Z'),
+             ('rev-redlamp-1', 'redlamp.me', 'rustatian/redlamp.me', 'Redlamp review', 'approved', 'standard', '2026-12-28T00:00:00Z', '2026-12-28T00:00:00Z')",
+        )
+        .execute(db.store.pool())
+        .await
+        .expect("seed reviews");
+
+        db.store.migrate().await.expect("apply migration 046");
+        db.store
+            .migrate()
+            .await
+            .expect("re-running migrate must be idempotent");
+
+        let slugs: Vec<String> =
+            sqlx::query_scalar("SELECT slug FROM kb_projects ORDER BY slug COLLATE \"C\" ASC")
+                .fetch_all(db.store.pool())
+                .await
+                .unwrap();
+        assert_eq!(
+            slugs,
+            vec![
+                "a-tools",
+                "b-tools",
+                "benchmarks",
+                "child-repo",
+                "cyc-a",
+                "cyc-b",
+                "general",
+                "keep-a",
+                "keep-b",
+                "org-general",
+                "parent-repo",
+                "rapira",
+                "redlamp.me",
+                "self-repo",
+                "surviving-child",
+            ]
+        );
+
+        let bench = sqlx::query(
+            "SELECT name, parent_slug, description FROM kb_projects WHERE slug = 'benchmarks'",
+        )
+        .fetch_one(db.store.pool())
+        .await
+        .unwrap();
+        assert_eq!(bench.get::<String, _>("name"), "Rapira Benchmarks");
+        assert_eq!(
+            bench.get::<Option<String>, _>("parent_slug").as_deref(),
+            Some("rapira")
+        );
+        assert_eq!(bench.get::<String, _>("description"), "Bench harness");
+
+        let redlamp = sqlx::query(
+            "SELECT name, parent_slug, description, metadata_json, created_at, updated_at
+             FROM kb_projects WHERE slug = 'redlamp.me'",
+        )
+        .fetch_one(db.store.pool())
+        .await
+        .unwrap();
+        assert_eq!(redlamp.get::<String, _>("name"), "Redlamp.me");
+        assert_eq!(
+            redlamp.get::<Option<String>, _>("parent_slug").as_deref(),
+            Some("rapira")
+        );
+        assert_eq!(
+            redlamp.get::<String, _>("description"),
+            "Algorithms platform"
+        );
+        let meta: sqlx::types::Json<serde_json::Value> = redlamp.get("metadata_json");
+        assert_eq!(
+            meta.0,
+            serde_json::json!({
+                "tier": "core",
+                "legacy": "kept",
+                "donor_shared": "d1",
+                "extra": "yes",
+                "shared": "target"
+            })
+        );
+        assert_eq!(
+            redlamp
+                .get::<chrono::DateTime<chrono::Utc>, _>("created_at")
+                .to_rfc3339(),
+            "2026-12-20T00:00:00+00:00"
+        );
+        assert_eq!(
+            redlamp
+                .get::<chrono::DateTime<chrono::Utc>, _>("updated_at")
+                .to_rfc3339(),
+            "2026-12-29T00:00:00+00:00"
+        );
+
+        let parents: Vec<(String, Option<String>)> = sqlx::query_as(
+            "SELECT slug, parent_slug FROM kb_projects
+             WHERE slug IN ('child-repo', 'surviving-child', 'cyc-a', 'cyc-b', 'self-repo', 'keep-a', 'keep-b')
+             ORDER BY slug COLLATE \"C\" ASC",
+        )
+        .fetch_all(db.store.pool())
+        .await
+        .unwrap();
+        assert_eq!(
+            parents,
+            vec![
+                ("child-repo".to_string(), Some("parent-repo".to_string())),
+                ("cyc-a".to_string(), None),
+                ("cyc-b".to_string(), None),
+                ("keep-a".to_string(), Some("keep-b".to_string())),
+                ("keep-b".to_string(), None),
+                ("self-repo".to_string(), None),
+                (
+                    "surviving-child".to_string(),
+                    Some("parent-repo".to_string())
+                ),
+            ]
+        );
+
+        let redlamp_doc_titles: Vec<String> = sqlx::query_scalar(
+            "SELECT title FROM kb_documents WHERE project_slug = 'redlamp.me' ORDER BY source_ref ASC",
+        )
+        .fetch_all(db.store.pool())
+        .await
+        .unwrap();
+        assert_eq!(
+            redlamp_doc_titles,
+            vec!["Unique Redlamp Doc", "New Shared Doc"]
+        );
+
+        let chunk_contents: Vec<String> =
+            sqlx::query_scalar("SELECT content FROM kb_chunks ORDER BY content ASC")
+                .fetch_all(db.store.pool())
+                .await
+                .unwrap();
+        assert_eq!(chunk_contents, vec!["new chunk"]);
+
+        let bench_counts = sqlx::query(
+            "SELECT
+                (SELECT COUNT(*) FROM kb_documents WHERE project_slug = 'benchmarks') AS docs,
+                (SELECT COUNT(*) FROM kb_documents WHERE project_slug = 'a-tools') AS tools_docs,
+                (SELECT COUNT(*) FROM kb_benchmarks WHERE project_slug = 'benchmarks') AS benches,
+                (SELECT COUNT(*) FROM kb_reviews WHERE project_slug = 'benchmarks') AS reviews,
+                (SELECT COUNT(*) FROM kb_benchmarks WHERE project_slug = 'redlamp.me') AS rl_benches,
+                (SELECT COUNT(*) FROM kb_reviews WHERE project_slug = 'redlamp.me') AS rl_reviews",
+        )
+        .fetch_one(db.store.pool())
+        .await
+        .unwrap();
+        assert_eq!(bench_counts.get::<i64, _>("docs"), 1);
+        assert_eq!(bench_counts.get::<i64, _>("tools_docs"), 1);
+        assert_eq!(bench_counts.get::<i64, _>("benches"), 1);
+        assert_eq!(bench_counts.get::<i64, _>("reviews"), 1);
+        assert_eq!(bench_counts.get::<i64, _>("rl_benches"), 1);
+        assert_eq!(bench_counts.get::<i64, _>("rl_reviews"), 1);
+
+        let dup_err = sqlx::query(
+            "INSERT INTO kb_projects (slug, name, repo_full_name) VALUES ('dup-bench', 'Dup', 'RAPIRA-RS/BENCHMARKS')",
+        )
+        .execute(db.store.pool())
+        .await
+        .expect_err("unique repo_full_name index must reject case-insensitive duplicate");
+        let code = dup_err
+            .as_database_error()
+            .and_then(|e| e.code())
+            .unwrap_or_default();
+        assert_eq!(code.as_ref(), "23505");
+
         db.drop_schema().await;
     }
 }
