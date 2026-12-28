@@ -6,19 +6,17 @@ WHERE status = 'changes_requested';
 
 DO $$
 DECLARE
-    constraint_name TEXT;
+    rec RECORD;
 BEGIN
-    FOR constraint_name IN
-        SELECT c.conname
+    FOR rec IN
+        SELECT c.oid, c.conname
         FROM pg_constraint c
-        JOIN pg_class t ON t.oid = c.conrelid
-        JOIN pg_namespace n ON n.oid = t.relnamespace
-        WHERE n.nspname = current_schema()
-          AND t.relname = 'kb_reviews'
+        WHERE c.conrelid = format('%I.kb_reviews', current_schema())::regclass
           AND c.contype = 'c'
-          AND pg_get_constraintdef(c.oid) LIKE '%status%'
     LOOP
-        EXECUTE format('ALTER TABLE kb_reviews DROP CONSTRAINT %I', constraint_name);
+        IF pg_get_constraintdef(rec.oid) LIKE '%status%' THEN
+            EXECUTE format('ALTER TABLE kb_reviews DROP CONSTRAINT %I', rec.conname);
+        END IF;
     END LOOP;
 END $$;
 
@@ -42,19 +40,17 @@ WHERE verification_status = 'disputed';
 
 DO $$
 DECLARE
-    constraint_name TEXT;
+    rec RECORD;
 BEGIN
-    FOR constraint_name IN
-        SELECT c.conname
+    FOR rec IN
+        SELECT c.oid, c.conname
         FROM pg_constraint c
-        JOIN pg_class t ON t.oid = c.conrelid
-        JOIN pg_namespace n ON n.oid = t.relnamespace
-        WHERE n.nspname = current_schema()
-          AND t.relname = 'kb_review_findings'
+        WHERE c.conrelid = format('%I.kb_review_findings', current_schema())::regclass
           AND c.contype = 'c'
-          AND pg_get_constraintdef(c.oid) LIKE '%verification_status%'
     LOOP
-        EXECUTE format('ALTER TABLE kb_review_findings DROP CONSTRAINT %I', constraint_name);
+        IF pg_get_constraintdef(rec.oid) LIKE '%verification_status%' THEN
+            EXECUTE format('ALTER TABLE kb_review_findings DROP CONSTRAINT %I', rec.conname);
+        END IF;
     END LOOP;
 END $$;
 
