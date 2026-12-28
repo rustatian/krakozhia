@@ -1,22 +1,20 @@
 ---
 name: rapira-rules
-description: Engineering, verification, release, docs, and packaging rules for rapira, rapira-windows, and rapira-rs.github.io. Use when working in any Rapira repository.
+description: Cross-repo engineering, docs, packaging, and verification rules for rapira, rapira-windows, and rapira-rs.github.io. Use when working in any Rapira repository.
 ---
 
-# Rapira Rules
+# Rapira Cross-Repo Rules
 
 - Only mention `php-src` when citing external sources or behaviors; do not mention competing projects such as FrankenPHP in documentation or communications.
-- Always verify assumptions directly against core dependency sources (`php-src` under `third-party/`, Temporal `sdk-rust`, `hyper`, `tokio`, `connectrpc`, `crossbeam`, `mimalloc`, and Rust `std`) instead of relying on memory.
+- Use local `third-party/php-src` (or standard prefixes under `~/.local/share/`) for PHP source and builds; do not place PHP builds in scratch folders.
 - Name configuration limit keys with the `<resource>_limit_<unit>` pattern (for example `memory_limit_mb` and `key_limit_bytes`), not `max_*`.
-- Keep all issues and subtasks in the main `rapira` repository even when they target external repositories.
-- Whenever code, config, CLI flags, PHP APIs, or observable behavior change in `rapira`, check and update the English-only docs in `rapira-rs/rapira-rs.github.io` (`static/{ru,es,zh,pl}/` are static redirects).
-- Keep Distroless images in `rapira-rs/rapira` so final assembly reuses existing Trixie PHP build stages.
-- Maintain the Windows port in `rapira-windows` instead of mixing Windows and Unix code via cfg flags in the main repo.
-- Use `third-party/php-src` (or standard prefixes under `~/.local/share/`) for PHP source and builds; do not place PHP builds in scratch folders.
-- Do not use NTS PHP for new work. Exclude Intel macOS (arm64 only on macOS). Publish PGO profiles only for Linux (`x86-64` and `arm64`).
-- Keep `rapira php` restricted to classic blocking PHP execution. Never expose server plugin classes, server Tokio runtimes, or Temporal bindings in `rapira php`; keep Temporal strictly in `rapira serve`. Never break existing PHP contracts.
-- During releases, update `rapira-rs.github.io/data/roadmap/{meta,en}.toml` to match shipped and active GitHub milestones.
+- Keep all issues and subtasks in the main `rapira-rs/rapira` repository even when they target external repositories.
+- Whenever code, config, CLI flags, PHP APIs, or observable behavior change in `rapira`, check and update the English docs in `rapira-rs/rapira-rs.github.io`.
 - In `rapira-rs.github.io`, frame library examples as general principles for the technology class rather than tying rules to one library.
+- Keep Distroless images in `rapira-rs/rapira` so final assembly reuses existing Trixie PHP build stages.
+- Maintain the Windows port in `rapira-windows` instead of mixing Windows and Unix code via `cfg` flags in the main repo.
+- Do not use NTS PHP for new work. Exclude Intel macOS (arm64 only on macOS). Publish PGO profiles only for Linux (`x86-64` and `arm64`).
+- Keep `rapira php` restricted to classic blocking PHP execution. Never expose server plugin classes, server Tokio runtimes, or Temporal bindings in `rapira php`; keep Temporal strictly in `rapira serve`.
 
 ## Verification: Linux, E2E, Miri, and Valgrind
 

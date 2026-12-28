@@ -44,12 +44,6 @@
       "lenses": ["correctness-security", "standards-simplification", "tests-verification", "infra-ops"]
     },
     {
-      "name": "redlamp-rules",
-      "source": "kb/skills",
-      "project": "redlamp",
-      "lenses": ["correctness-security", "standards-simplification", "tests-verification", "infra-ops"]
-    },
-    {
       "name": "use-modern-go",
       "source": "$AGENTS_SKILLS",
       "languages": ["go"],
@@ -66,7 +60,7 @@
     {
       "name": "temporal-developer",
       "source": "$AGENTS_SKILLS",
-      "languages": ["go", "rust", "yaml"],
+      "languages": ["go", "rust"],
       "path_patterns": ["**/*temporal*", "**/*workflow*", "**/workflows/**", "**/temporal/**"],
       "lenses": ["correctness-security", "standards-simplification"]
     },
@@ -74,7 +68,7 @@
       "name": "temporal-observability",
       "source": "$AGENTS_SKILLS",
       "languages": ["go", "rust", "yaml"],
-      "path_patterns": ["**/*temporal*", "**/*workflow*", "**/workflows/**", "**/temporal/**"],
+      "path_patterns": ["**/*temporal*", "**/temporal/**"],
       "lenses": ["infra-ops", "standards-simplification"]
     },
     {
@@ -88,19 +82,19 @@
       "name": "swiftdata-pro",
       "source": "$AGENTS_SKILLS",
       "languages": ["swift"],
-      "path_patterns": ["**/*.swift"],
+      "path_patterns": ["**/*Model*.swift", "**/*Store*.swift", "**/*Data*.swift", "**/*Schema*.swift", "**/*Migration*.swift", "**/Models/**/*.swift", "**/Persistence/**/*.swift"],
       "lenses": ["correctness-security", "standards-simplification"]
     },
     {
       "name": "github-actions-hardening",
-      "source": "$AGENTS_SKILLS",
+      "source": "kb/skills",
       "languages": ["yaml"],
       "path_patterns": [".github/workflows/**"],
       "lenses": ["correctness-security", "infra-ops"]
     },
     {
       "name": "kubernetes-skill",
-      "source": "$AGENTS_SKILLS",
+      "source": "kb/skills",
       "languages": ["yaml"],
       "path_patterns": ["**/deployment*.yaml", "**/service*.yaml", "**/statefulset*.yaml", "deploy/k8s/**", "k8s/**", "**/manifests/**"],
       "lenses": ["correctness-security", "infra-ops"]
@@ -109,28 +103,28 @@
       "name": "terraform-test",
       "source": "$AGENTS_SKILLS",
       "languages": ["terraform"],
-      "path_patterns": ["**/*.tftest.hcl", "**/terraform/**"],
+      "path_patterns": ["**/*.tftest.hcl"],
       "lenses": ["tests-verification", "infra-ops"]
     },
     {
       "name": "aws-iam",
       "source": "$AGENTS_SKILLS",
       "languages": ["terraform", "json", "yaml"],
-      "path_patterns": ["**/*iam*", "**/*policy*.json", "**/*.tf", "**/terraform/**"],
+      "path_patterns": ["**/*iam*", "**/*policy*.json", "**/*role*.tf"],
       "lenses": ["correctness-security", "infra-ops"]
     },
     {
       "name": "securing-s3-buckets",
-      "source": "$AGENTS_SKILLS",
+      "source": "kb/skills",
       "languages": ["terraform", "json", "yaml"],
-      "path_patterns": ["**/*s3*", "**/*.tf", "**/terraform/**"],
+      "path_patterns": ["**/*s3*", "**/*bucket*"],
       "lenses": ["correctness-security", "infra-ops"]
     },
     {
       "name": "route53",
-      "source": "$AGENTS_SKILLS",
+      "source": "kb/skills",
       "languages": ["terraform", "yaml"],
-      "path_patterns": ["**/*route53*", "**/*dns*", "**/*.tf", "**/terraform/**"],
+      "path_patterns": ["**/*route53*", "**/*dns*"],
       "lenses": ["infra-ops"]
     },
     {
@@ -149,7 +143,7 @@
     },
     {
       "name": "siderolabs",
-      "source": "$AGENTS_SKILLS",
+      "source": "kb/skills",
       "languages": ["yaml"],
       "path_patterns": ["**/*omni*", "**/*talos*", "**/talconfig*", "**/talos/**"],
       "lenses": ["infra-ops"]
@@ -158,21 +152,21 @@
       "name": "swiftui-specialist",
       "source": "$AGENTS_SKILLS/xcode-skills",
       "languages": ["swift"],
-      "path_patterns": ["**/*.swift"],
+      "path_patterns": ["**/*View*.swift", "**/*Screen*.swift", "**/*Sheet*.swift", "**/*App.swift", "**/Views/**/*.swift", "**/UI/**/*.swift"],
       "lenses": ["standards-simplification", "performance-systems"]
     },
     {
       "name": "swiftui-whats-new-27",
       "source": "$AGENTS_SKILLS/xcode-skills",
       "languages": ["swift"],
-      "path_patterns": ["**/*.swift"],
+      "path_patterns": ["**/*View*.swift", "**/*Screen*.swift", "**/*Toolbar*.swift", "**/Views/**/*.swift"],
       "lenses": ["standards-simplification"]
     },
     {
       "name": "app-resizability",
-      "source": "$AGENTS_SKILLS/xcode-skills",
+      "source": "kb/skills",
       "languages": ["swift"],
-      "path_patterns": ["**/*.swift"],
+      "path_patterns": ["**/*ViewController*.swift", "**/*Delegate*.swift", "**/*Scene*.swift", "**/*Window*.swift", "**/*Layout*.swift"],
       "lenses": ["standards-simplification"]
     },
     {
@@ -186,7 +180,7 @@
       "name": "xctrace",
       "source": "$AGENTS_SKILLS/xcode-skills",
       "languages": ["swift"],
-      "path_patterns": ["**/*.swift"],
+      "path_patterns": ["**/*.trace", "**/*.atrc", "**/*Benchmark*.swift", "**/*Perf*.swift"],
       "lenses": ["performance-systems"]
     }
   ]

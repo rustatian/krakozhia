@@ -92,6 +92,8 @@ class RequireLanguageSkillsHookTest(unittest.TestCase):
         swift_rules = str(home / ".agents/skills/swift-rules/SKILL.md")
         swiftdata_pro = str(home / ".agents/skills/swiftdata-pro/SKILL.md")
         swiftui_spec = str(home / ".agents/skills/xcode-skills/swiftui-specialist/SKILL.md")
+        app_resizability = str(home / ".agents/skills/app-resizability/SKILL.md")
+        excluded_xcode = str(home / ".agents/skills/xcode-skills/app-intents-specialist/SKILL.md")
         modern_go_cmd = f"sh {home / '.agents/skills/use-modern-go/scripts/run-tool.sh'} list --file-path foo.go"
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -223,6 +225,34 @@ class RequireLanguageSkillsHookTest(unittest.TestCase):
                     "swift_with_xcode_skill_allows",
                     "/repo/App/View.swift",
                     [make_read_entry(swift_rules), make_read_entry(swiftui_spec)],
+                    "allow",
+                    [],
+                ),
+                (
+                    "swift_with_app_resizability_allows",
+                    "/repo/App/ViewController.swift",
+                    [make_read_entry(swift_rules), make_read_entry(app_resizability)],
+                    "allow",
+                    [],
+                ),
+                (
+                    "swift_with_excluded_xcode_skill_denies",
+                    "/repo/App/View.swift",
+                    [make_read_entry(swift_rules), make_read_entry(excluded_xcode)],
+                    "deny",
+                    ["Swift/Xcode skill"],
+                ),
+                (
+                    "xcconfig_with_only_swift_rules_allows",
+                    "/repo/Config/Debug.xcconfig",
+                    [make_read_entry(swift_rules)],
+                    "allow",
+                    [],
+                ),
+                (
+                    "pbxproj_with_only_swift_rules_allows",
+                    "/repo/App.xcodeproj/project.pbxproj",
+                    [make_read_entry(swift_rules)],
                     "allow",
                     [],
                 ),

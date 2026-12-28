@@ -1,12 +1,11 @@
 ---
 name: docs-and-pr-rules
-description: Documentation formatting, commenting, verification, SVG alignment, GitHub PR/issue hygiene, CI container, and shell scripting rules. Use when writing docs, comments, PRs, CI workflows, or shell scripts.
+description: Documentation formatting, commenting, verification, SVG alignment, GitHub PR/issue hygiene, release-please handling, CI container, and shell scripting rules. Use when writing docs, comments, PRs, CI workflows, or shell scripts.
 ---
 
-# Documentation, PR, CI, and Shell Rules
+# Documentation, PR, Release, CI, and Shell Rules
 
 - Never hard-wrap prose in documentation or PR descriptions: keep one paragraph on one line and one bullet on one line.
-- Do not use em-dashes or en-dashes; use a hyphen (`-`) or a colon (`:`).
 - Keep documentation code samples focused on clear API usage without micro-optimizations or boilerplate recovery; place performance notes outside code blocks.
 - State technical comment constraints positively (avoid "deliberately not X" or "instead of Y") and append verified documentation links for non-obvious terms.
 - Write articles and docs in present tense as if already released unless asked for announcement wording. Avoid conditional phrasing such as "Once vX.Y is released" or "plans to add".
@@ -17,6 +16,8 @@ description: Documentation formatting, commenting, verification, SVG alignment, 
 - Keep PR bodies as short, single-line STE bullets scoped strictly to the PR.
 - Validate automated and bot review comments against real code paths: skip speculative suggestions, resolve bot threads without replying, and treat zero-comment quota notices as non-blocking.
 - When consolidating multiple Dependabot PRs into one target PR, merge `origin/master` and each included Dependabot branch with `git merge --no-ff --no-commit <ref> && git commit -s -S -m "..."` so merge commits stay signed and GitHub marks the consolidated PRs as merged on merge; close any skipped Dependabot PRs with `gh pr close <N> --delete-branch` without posting a comment.
+- `release-please`: do not push to the default branch while a `release-please` PR is open, because `release-please` overwrites curated notes. Keep the exact PR header, both `---` delimiters, version heading, footer, and `autorelease: pending` label. If `release-please` logs `"Pull request body did not match"`, restore the delimiters with `gh pr edit --body-file` and rerun the release workflow.
+- Cancelled macOS CI on `CHANGELOG.md`-only curation commits: when a `macos-*` job cancels from hosted runner capacity (`runner_id: 0`, `steps: []`), do not rerun macOS PR jobs. Verify that the commit modifies only `CHANGELOG.md`, the immediately preceding commit with identical code already passed macOS CI, and all Linux, lint, and security checks passed on HEAD, then report that status explicitly.
 - Run CI job containers with `--init` so PID 1 reaps orphaned worker processes instead of leaving zombies.
 - In GitHub Actions jobs that call a local action (`uses: ./.github/actions/<name>`), ensure the last preceding workspace-root `actions/checkout` (omitted `path`, `.`, or `./`) omits `ref` and `repository` overrides and includes `.github/actions/<name>` when `sparse-checkout` is set.
 - Never assign to `status` in shell commands (`status` is read-only in `zsh`); use `rc=$?` instead.

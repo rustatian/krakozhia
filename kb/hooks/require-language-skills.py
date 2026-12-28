@@ -19,7 +19,11 @@ PATH_ARG_KEYS = ("Path", "path", "TargetFile", "target_file")
 SWIFT_DOMAIN_PREFIXES = (
     ".agents/skills/swift-concurrency-pro/",
     ".agents/skills/swiftdata-pro/",
-    ".agents/skills/xcode-skills/",
+    ".agents/skills/app-resizability/",
+    ".agents/skills/xcode-skills/modernize-tests/",
+    ".agents/skills/xcode-skills/swiftui-specialist/",
+    ".agents/skills/xcode-skills/swiftui-whats-new-27/",
+    ".agents/skills/xcode-skills/xctrace/",
 )
 
 MODERN_GO_MARKERS = (
@@ -162,7 +166,13 @@ def has_read_suffix(reads: set[str], suffix: str) -> bool:
     return any(path == suffix or path.endswith("/" + suffix) for path in reads)
 
 
-def find_missing(lang: str, reads: set[str], has_swift_skill: bool, has_modern_go_run: bool) -> list[str]:
+def find_missing(
+    lang: str,
+    reads: set[str],
+    has_swift_skill: bool,
+    has_modern_go_run: bool,
+    require_swift_domain: bool,
+) -> list[str]:
     missing: list[str] = []
     if lang == "rust":
         if not has_read_suffix(reads, "rust-c-rules/SKILL.md"):
@@ -177,7 +187,7 @@ def find_missing(lang: str, reads: set[str], has_swift_skill: bool, has_modern_g
     elif lang == "swift":
         if not has_read_suffix(reads, "swift-rules/SKILL.md"):
             missing.append("~/.agents/skills/swift-rules/SKILL.md")
-        if not has_swift_skill:
+        if require_swift_domain and not has_swift_skill:
             missing.append("at least one task-relevant Swift/Xcode skill under ~/.agents/skills/")
     return missing
 
@@ -208,7 +218,8 @@ def main() -> int:
     except OSError:
         return emit({})
 
-    missing = find_missing(lang, reads, has_swift_skill, has_modern_go_run)
+    require_swift_domain = Path(target_path).suffix.lower() == ".swift"
+    missing = find_missing(lang, reads, has_swift_skill, has_modern_go_run, require_swift_domain)
     if not missing:
         return emit({})
 
