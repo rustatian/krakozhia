@@ -16,7 +16,7 @@ SELECT f.review_id, r.project_slug, r.title AS review_title,
        f.finding_id, f.audit_id, f.revision, f.node_key, f.found_by_nodes,
        f.category, f.severity, f.original_severity, f.verification_status,
        f.human_decision, f.fixed_in_revision, f.file_path, f.start_line, f.end_line,
-       f.title, f.body_md, f.verifier_note, f.dispute_note,
+       f.title, f.body_md, f.verifier_note,
        1.0::float8 AS score, f.created_at
 FROM kb_review_findings f
 JOIN kb_reviews r ON r.id = f.review_id
@@ -37,7 +37,7 @@ macro_rules! review_search_sql {
                        f.finding_id, f.audit_id, f.revision, f.node_key, f.found_by_nodes,
                        f.category, f.severity, f.original_severity, f.verification_status,
                        f.human_decision, f.fixed_in_revision, f.file_path, f.start_line, f.end_line,
-                       f.title, f.body_md, f.verifier_note, f.dispute_note,
+                       f.title, f.body_md, f.verifier_note,
                        f.search_text, f.tsv, f.embedding, f.created_at
                 FROM kb_review_findings f
                 JOIN kb_reviews r ON r.id = f.review_id
@@ -92,7 +92,7 @@ macro_rules! review_search_sql {
                    f.finding_id, f.audit_id, f.revision, f.node_key, f.found_by_nodes,
                    f.category, f.severity, f.original_severity, f.verification_status,
                    f.human_decision, f.fixed_in_revision, f.file_path, f.start_line, f.end_line,
-                   f.title, f.body_md, f.verifier_note, f.dispute_note,
+                   f.title, f.body_md, f.verifier_note,
                    fu.score, f.created_at
             FROM fused fu
             JOIN filtered f
@@ -227,7 +227,6 @@ fn decode_search_hit(row: &PgRow) -> Result<KbReviewSearchHit, StoreError> {
         title: row.get("title"),
         body_md: row.get("body_md"),
         verifier_note: row.get("verifier_note"),
-        dispute_note: row.get("dispute_note"),
         score: row.get("score"),
         created_at: row.get("created_at"),
     })

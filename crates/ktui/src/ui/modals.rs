@@ -7,7 +7,7 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use crate::state::{AppState, ModalState};
 
 use super::theme::{
-    FG_ACCENT, FG_ERROR, FG_SUCCESS, FG_WARNING, focused_border_style, muted_style, panel_style,
+    FG_ACCENT, FG_SUCCESS, FG_WARNING, focused_border_style, muted_style, panel_style,
     render_scrolled_lines, render_vertical_scrollbar, sanitize_terminal_text, scroll_title_suffix,
     wrap_styled_lines,
 };
@@ -34,7 +34,6 @@ pub(super) fn render_modal(
             area,
             payload.finding_ids.len(),
             payload.unverified_count,
-            payload.disputed_count,
         ),
         ModalState::ConfirmDismissFinding(payload) => {
             render_confirm_dismiss_finding(frame, area, payload.finding_id, &payload.finding_title)
@@ -196,7 +195,6 @@ fn render_confirm_send_queue(
     area: Rect,
     actionable_count: usize,
     unverified_count: usize,
-    disputed_count: usize,
 ) {
     let popup_w = (area.width.saturating_mul(64) / 100)
         .max(52)
@@ -219,14 +217,6 @@ fn render_confirm_send_queue(
             format!("Note: {unverified_count} unverified finding(s) included."),
             Style::new().fg(FG_WARNING),
         )));
-    }
-    if disputed_count > 0 {
-        lines.push(Line::from(Span::styled(
-            format!("Note: {disputed_count} disputed finding(s) will be re-approved."),
-            Style::new().fg(FG_ERROR),
-        )));
-    }
-    if unverified_count > 0 || disputed_count > 0 {
         lines.push(Line::default());
     }
     lines.push(Line::from(Span::styled(controls, muted_style())));

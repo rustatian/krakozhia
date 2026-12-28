@@ -3,10 +3,9 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-use krakozhia::gitdiff::{ReviewOptions, collect_review_snapshot};
+use krakozhia::gitdiff::{ReviewOptions, collect_review_snapshot, resolve_repo_context};
 use krakozhia::{RunEnv, run};
 use krakozhia_artifacts::MAX_SNAPSHOT_FILE_BYTES;
-use krakozhia_protocol::review::{FileChangeType, SnapshotOrigin};
 use tempfile::TempDir;
 
 struct CliRunOutput {
@@ -49,6 +48,7 @@ fn init_test_repo() -> TempDir {
 async fn run_cli(args: &[&str]) -> CliRunOutput {
     let owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
     let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
     let result = {
         let mut env = RunEnv {
             temporal_address: None,
@@ -56,6 +56,7 @@ async fn run_cli(args: &[&str]) -> CliRunOutput {
             temporal_task_queue: None,
             s3_endpoint: None,
             stdout: &mut stdout,
+            stderr: &mut stderr,
         };
         run(&owned, &mut env).await
     };
@@ -90,16 +91,20 @@ async fn gitdiff_collects_full_repo_before_diff_and_skips_ignored_and_oversized(
     run_git(repo.path(), &["add", "."]);
     run_git(repo.path(), &["commit", "-m", "feat: add snapshot files"]);
     let head_sha = run_git(repo.path(), &["rev-parse", "HEAD"]);
+    let repo_ctx = resolve_repo_context(Some(repo.path()))
+        .await
+        .expect("resolve repo context");
 
-    let committed = collect_review_snapshot(&ReviewOptions {
-        work_dir: Some(repo.path().to_path_buf()),
-        range: Some(format!("{base_sha}..{head_sha}")),
-        ..Default::default()
-    })
+    let committed = collect_review_snapshot(
+        repo_ctx.clone(),
+        &ReviewOptions {
+            base: Some(base_sha.clone()),
+            ..Default::default()
+        },
+    )
     .await
     .expect("collect committed snapshot");
 
-    assert_eq!(committed.snapshot_origin, SnapshotOrigin::Commit);
     let repo_paths: HashMap<&str, &[u8]> = committed
         .snapshot_input
         .repo_files
@@ -135,39 +140,7 @@ async fn gitdiff_collects_full_repo_before_diff_and_skips_ignored_and_oversized(
     assert_eq!(changed_by_path["bin.dat"].omitted_reason, "binary");
     assert_eq!(changed_by_path["big.txt"].omitted_reason, "too_large");
 
-    // Working-tree mode includes untracked non-ignored files and excludes ignored files.
-    fs::write(repo.path().join("untracked.rs"), "pub fn hi() {}\n").expect("write untracked");
-    fs::write(repo.path().join("ignored.log"), "noise\n").expect("write ignored");
-    let wt = collect_review_snapshot(&ReviewOptions {
-        work_dir: Some(repo.path().to_path_buf()),
-        working_tree: true,
-        base: Some("main".to_string()),
-        ..Default::default()
-    })
-    .await
-    .expect("collect working-tree snapshot");
-
-    assert_eq!(wt.snapshot_origin, SnapshotOrigin::WorkingTree);
-    let wt_repo: HashMap<&str, &[u8]> = wt
-        .snapshot_input
-        .repo_files
-        .iter()
-        .map(|f| (f.rel_path.as_str(), f.content.as_slice()))
-        .collect();
-    assert_eq!(wt_repo["untracked.rs"], b"pub fn hi() {}\n");
-    assert_eq!(wt_repo["unchanged.rs"], b"pub fn base() {}\n");
-    assert!(!wt_repo.contains_key("ignored.log"));
-    assert!(wt.snapshot_input.diff_patch.contains("+++ b/untracked.rs"));
-    assert!(
-        wt.snapshot_input
-            .meta
-            .changed_files
-            .iter()
-            .any(|f| f.path == "untracked.rs" && f.change_type == FileChangeType::Added)
-    );
-
     // Revision 2 delta collection computes delta.patch against prior_head_sha and falls back cleanly on unknown SHAs.
-    fs::remove_file(repo.path().join("untracked.rs")).expect("remove untracked");
     fs::write(
         repo.path().join("app.rs"),
         "fn main() { println!(\"v2\"); }\n",
@@ -175,15 +148,15 @@ async fn gitdiff_collects_full_repo_before_diff_and_skips_ignored_and_oversized(
     .expect("update app");
     run_git(repo.path(), &["add", "app.rs"]);
     run_git(repo.path(), &["commit", "-m", "fix: v2 delta"]);
-    let rev2_head = run_git(repo.path(), &["rev-parse", "HEAD"]);
 
-    let rev2 = collect_review_snapshot(&ReviewOptions {
-        work_dir: Some(repo.path().to_path_buf()),
-        range: Some(format!("{base_sha}..{rev2_head}")),
-        prior_base_sha: Some(base_sha.clone()),
-        prior_head_sha: Some(head_sha.clone()),
-        ..Default::default()
-    })
+    let rev2 = collect_review_snapshot(
+        repo_ctx.clone(),
+        &ReviewOptions {
+            base: Some(base_sha.clone()),
+            prior_base_sha: Some(base_sha.clone()),
+            prior_head_sha: Some(head_sha.clone()),
+        },
+    )
     .await
     .expect("collect rev2 delta snapshot");
     assert_eq!(rev2.snapshot_input.meta.prior_head_sha, head_sha);
@@ -201,26 +174,28 @@ async fn gitdiff_collects_full_repo_before_diff_and_skips_ignored_and_oversized(
     );
 
     // Rebase onto a different base_sha falls back cleanly to Full instead of diffing upstream commits.
-    let rebased = collect_review_snapshot(&ReviewOptions {
-        work_dir: Some(repo.path().to_path_buf()),
-        range: Some(format!("{base_sha}..{rev2_head}")),
-        prior_base_sha: Some("1111111111111111111111111111111111111111".to_string()),
-        prior_head_sha: Some(head_sha.clone()),
-        ..Default::default()
-    })
+    let rebased = collect_review_snapshot(
+        repo_ctx.clone(),
+        &ReviewOptions {
+            base: Some(base_sha.clone()),
+            prior_base_sha: Some("1111111111111111111111111111111111111111".to_string()),
+            prior_head_sha: Some(head_sha.clone()),
+        },
+    )
     .await
     .expect("rebased branch must fall back cleanly");
     assert!(rebased.snapshot_input.delta_patch.is_none());
     assert!(rebased.snapshot_input.meta.delta_changed_files.is_empty());
 
     // Unreachable prior SHA falls back cleanly to Full (delta_patch = None) instead of failing.
-    let missing_prior = collect_review_snapshot(&ReviewOptions {
-        work_dir: Some(repo.path().to_path_buf()),
-        range: Some(format!("{base_sha}..{rev2_head}")),
-        prior_base_sha: Some(base_sha.clone()),
-        prior_head_sha: Some("deadbeefdeadbeefdeadbeefdeadbeefdeadbeef".to_string()),
-        ..Default::default()
-    })
+    let missing_prior = collect_review_snapshot(
+        repo_ctx,
+        &ReviewOptions {
+            base: Some(base_sha.clone()),
+            prior_base_sha: Some(base_sha.clone()),
+            prior_head_sha: Some("deadbeefdeadbeefdeadbeefdeadbeefdeadbeef".to_string()),
+        },
+    )
     .await
     .expect("missing prior commit must fall back cleanly");
     assert!(missing_prior.snapshot_input.delta_patch.is_none());
@@ -231,40 +206,6 @@ async fn gitdiff_collects_full_repo_before_diff_and_skips_ignored_and_oversized(
             .meta
             .delta_changed_files
             .is_empty()
-    );
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn working_tree_mode_does_not_follow_intermediate_directory_symlinks() {
-    let repo = init_test_repo();
-    let outside = TempDir::new().expect("create outside dir");
-    fs::write(outside.path().join("secret.txt"), "outside-secret\n").expect("write outside");
-
-    // Track a normal directory in git, then replace it on disk with a symlink outside repo_root.
-    fs::create_dir_all(repo.path().join("linked")).expect("create linked dir");
-    fs::write(repo.path().join("linked/secret.txt"), "inside\n").expect("write inside");
-    run_git(repo.path(), &["add", "linked/secret.txt"]);
-    run_git(repo.path(), &["commit", "-m", "add linked dir"]);
-
-    fs::remove_dir_all(repo.path().join("linked")).expect("remove dir");
-    std::os::unix::fs::symlink(outside.path(), repo.path().join("linked")).expect("symlink dir");
-    fs::write(repo.path().join("README.md"), "touched\n").expect("touch readme");
-
-    let wt = collect_review_snapshot(&ReviewOptions {
-        work_dir: Some(repo.path().to_path_buf()),
-        working_tree: true,
-        base: Some("main".to_string()),
-        ..Default::default()
-    })
-    .await
-    .expect("collect working tree");
-    assert!(
-        !wt.snapshot_input
-            .repo_files
-            .iter()
-            .any(|f| f.rel_path == "linked/secret.txt"),
-        "must not read files through intermediate directory symlink"
     );
 }
 
@@ -308,13 +249,13 @@ async fn skills_upload_dry_run_packs_manifest_with_overlay() {
         "--manifest",
         manifest_path.to_str().unwrap(),
         "--dry-run",
-        "--json",
     ])
     .await;
     assert!(out.result.is_ok(), "skills upload failed: {:?}", out.result);
-    let parsed: serde_json::Value = serde_json::from_str(&out.stdout).expect("parse json");
-    assert_eq!(parsed["dry_run"], true);
-    assert_eq!(parsed["key"], "skills/bundle.tar.zst");
-    assert_eq!(parsed["skill_count"], 2);
-    assert!(parsed["archive_bytes"].as_u64().unwrap() > 0);
+    assert!(
+        out.stdout
+            .contains("[dry-run] skills bundle ready: key=skills/bundle.tar.zst skills=2 bytes="),
+        "unexpected stdout: {}",
+        out.stdout
+    );
 }

@@ -6,6 +6,7 @@ use futures::StreamExt as _;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use temporalio_client::errors::{WorkflowQueryError, WorkflowStartError, WorkflowUpdateError};
+use temporalio_client::tonic::{Code, Status};
 use temporalio_client::{
     Client, ClientOptions, Connection, ConnectionOptions, TlsOptions, UntypedQuery, UntypedUpdate,
     UntypedWorkflow, Url, WorkflowExecuteUpdateOptions, WorkflowIdConflictPolicy,
@@ -22,15 +23,12 @@ use crate::error::validate_review_id;
 use crate::review::ReviewSummary;
 use crate::temporal::{
     CancelAuditInput, DEFAULT_TEMPORAL_NAMESPACE, PushRevisionInput, QUERY_GET_STATE,
-    REVIEW_MEMO_KEY, ReviewWorkflowInput, ReviewWorkflowState, SubmitDisputeInput,
-    SubmitFixPlanInput, UPDATE_CANCEL_AUDIT, UPDATE_PUSH_REVISION, UPDATE_STATUS,
-    UPDATE_SUBMIT_DISPUTE, UPDATE_SUBMIT_FIX_PLAN, UpdateReviewStatusInput, WORKFLOW_QUEUE,
-    WORKFLOW_REVIEW,
+    REVIEW_MEMO_KEY, ReviewWorkflowInput, ReviewWorkflowState, SubmitFixPlanInput,
+    UPDATE_CANCEL_AUDIT, UPDATE_PUSH_REVISION, UPDATE_STATUS, UPDATE_SUBMIT_FIX_PLAN,
+    UpdateReviewStatusInput, WORKFLOW_QUEUE, WORKFLOW_REVIEW,
 };
 
 const MAX_LIST_SCAN_LIMIT: usize = 500;
-const GRPC_CODE_NOT_FOUND: i32 = 5;
-const GRPC_CODE_FAILED_PRECONDITION: i32 = 9;
 
 /// Visibility execution status scope for `list_reviews`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -40,8 +38,6 @@ pub enum ReviewListScope {
     RunningOnly,
     /// Include only normally completed (`approved`) workflows.
     CompletedOnly,
-    /// Include running and normally completed (`approved`) workflows.
-    RunningAndCompleted,
 }
 
 impl ReviewListScope {
@@ -53,9 +49,6 @@ impl ReviewListScope {
             Self::CompletedOnly => {
                 format!("WorkflowType = '{WORKFLOW_REVIEW}' AND ExecutionStatus = 'Completed'")
             }
-            Self::RunningAndCompleted => format!(
-                "WorkflowType = '{WORKFLOW_REVIEW}' AND (ExecutionStatus = 'Running' OR ExecutionStatus = 'Completed')"
-            ),
         }
     }
 }
@@ -83,7 +76,7 @@ pub enum TemporalClientError {
     NotFound(String),
     #[error("review workflow already completed: {0}")]
     AlreadyCompleted(String),
-    #[error("review update rejected: {0}")]
+    #[error("temporal request rejected: {0}")]
     Rejected(String),
     #[error("temporal rpc error: {0}")]
     Rpc(String),
@@ -275,16 +268,6 @@ impl ReviewTemporalClient {
             .await
     }
 
-    /// Submits coding-agent disputes with runtime or test proof.
-    pub async fn submit_dispute(
-        &self,
-        review_id: &str,
-        input: &SubmitDisputeInput,
-    ) -> Result<ReviewWorkflowState, TemporalClientError> {
-        self.exec_update(review_id, UPDATE_SUBMIT_DISPUTE, input)
-            .await
-    }
-
     /// Submits human fix-queue decisions.
     pub async fn submit_fix_plan(
         &self,
@@ -295,7 +278,7 @@ impl ReviewTemporalClient {
             .await
     }
 
-    /// Transitions the review lifecycle status (approve, reopen, or request changes).
+    /// Transitions the review lifecycle status (approve or reopen).
     pub async fn update_status(
         &self,
         review_id: &str,
@@ -376,22 +359,34 @@ fn review_workflow_id(raw: &str) -> Result<String, TemporalClientError> {
 fn map_query_error(wf_id: &str, err: WorkflowQueryError) -> TemporalClientError {
     match err {
         WorkflowQueryError::NotFound(_) => TemporalClientError::NotFound(wf_id.to_string()),
+        WorkflowQueryError::Rejected { status } => TemporalClientError::Rejected(format!(
+            "query rejected for {wf_id}: workflow status {status:?}"
+        )),
         WorkflowQueryError::PayloadConversion(e) => TemporalClientError::Payload(e.to_string()),
-        other => TemporalClientError::Rpc(other.to_string()),
+        WorkflowQueryError::Rpc(status) => map_grpc_status(wf_id, &status),
+        other => TemporalClientError::Rejected(other.to_string()),
     }
 }
 
-fn map_grpc_status(wf_id: &str, code: i32, message: &str, display: String) -> TemporalClientError {
-    match code {
-        GRPC_CODE_NOT_FOUND => TemporalClientError::NotFound(wf_id.to_string()),
-        GRPC_CODE_FAILED_PRECONDITION
-            if message
+fn map_grpc_status(wf_id: &str, status: &Status) -> TemporalClientError {
+    match status.code() {
+        Code::NotFound => TemporalClientError::NotFound(wf_id.to_string()),
+        Code::FailedPrecondition
+            if status
+                .message()
                 .to_ascii_lowercase()
                 .contains("workflow execution already completed") =>
         {
             TemporalClientError::AlreadyCompleted(wf_id.to_string())
         }
-        _ => TemporalClientError::Rpc(display),
+        Code::InvalidArgument
+        | Code::AlreadyExists
+        | Code::PermissionDenied
+        | Code::OutOfRange
+        | Code::Unimplemented
+        | Code::DataLoss
+        | Code::Unauthenticated => TemporalClientError::Rejected(status.to_string()),
+        _ => TemporalClientError::Rpc(status.to_string()),
     }
 }
 
@@ -407,12 +402,7 @@ fn map_update_error(wf_id: &str, err: WorkflowUpdateError) -> TemporalClientErro
             }
         }
         WorkflowUpdateError::PayloadConversion(e) => TemporalClientError::Payload(e.to_string()),
-        WorkflowUpdateError::Rpc(status) => map_grpc_status(
-            wf_id,
-            status.code() as i32,
-            status.message(),
-            status.to_string(),
-        ),
+        WorkflowUpdateError::Rpc(status) => map_grpc_status(wf_id, &status),
         other => TemporalClientError::Rpc(other.to_string()),
     }
 }
@@ -454,10 +444,6 @@ mod tests {
             ReviewListScope::CompletedOnly.visibility_query(),
             "WorkflowType = 'ReviewWorkflow' AND ExecutionStatus = 'Completed'"
         );
-        assert_eq!(
-            ReviewListScope::RunningAndCompleted.visibility_query(),
-            "WorkflowType = 'ReviewWorkflow' AND (ExecutionStatus = 'Running' OR ExecutionStatus = 'Completed')"
-        );
         assert_eq!(effective_list_scan_limit(0), MAX_LIST_SCAN_LIMIT);
         assert_eq!(effective_list_scan_limit(100), 100);
         assert_eq!(effective_list_scan_limit(500), MAX_LIST_SCAN_LIMIT);
@@ -478,5 +464,102 @@ mod tests {
             decoded.is_ok(),
             "unit query input must decode as (), got: {decoded:?}"
         );
+    }
+
+    #[test]
+    fn map_query_error_classifies_permanent_and_transient_errors() {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum ExpectedKind {
+            NotFound,
+            AlreadyCompleted,
+            Rejected,
+            Rpc,
+        }
+
+        let cases = [
+            (
+                "not found variant",
+                WorkflowQueryError::NotFound(Status::not_found("missing")),
+                ExpectedKind::NotFound,
+            ),
+            (
+                "rejected variant",
+                WorkflowQueryError::Rejected { status: None },
+                ExpectedKind::Rejected,
+            ),
+            (
+                "completed precondition",
+                WorkflowQueryError::Rpc(Status::new(
+                    Code::FailedPrecondition,
+                    "Workflow execution already completed",
+                )),
+                ExpectedKind::AlreadyCompleted,
+            ),
+            (
+                "failed precondition",
+                WorkflowQueryError::Rpc(Status::new(
+                    Code::FailedPrecondition,
+                    "no poller seen for task queue recently",
+                )),
+                ExpectedKind::Rpc,
+            ),
+            (
+                "invalid argument",
+                WorkflowQueryError::Rpc(Status::new(Code::InvalidArgument, "bad arg")),
+                ExpectedKind::Rejected,
+            ),
+            (
+                "permission denied",
+                WorkflowQueryError::Rpc(Status::new(Code::PermissionDenied, "denied")),
+                ExpectedKind::Rejected,
+            ),
+            (
+                "unauthenticated",
+                WorkflowQueryError::Rpc(Status::new(Code::Unauthenticated, "no auth")),
+                ExpectedKind::Rejected,
+            ),
+            (
+                "unimplemented",
+                WorkflowQueryError::Rpc(Status::new(Code::Unimplemented, "missing rpc")),
+                ExpectedKind::Rejected,
+            ),
+            (
+                "unavailable",
+                WorkflowQueryError::Rpc(Status::new(Code::Unavailable, "reset")),
+                ExpectedKind::Rpc,
+            ),
+            (
+                "deadline exceeded",
+                WorkflowQueryError::Rpc(Status::new(Code::DeadlineExceeded, "timeout")),
+                ExpectedKind::Rpc,
+            ),
+            (
+                "resource exhausted",
+                WorkflowQueryError::Rpc(Status::new(Code::ResourceExhausted, "throttled")),
+                ExpectedKind::Rpc,
+            ),
+            (
+                "internal",
+                WorkflowQueryError::Rpc(Status::new(Code::Internal, "transient internal")),
+                ExpectedKind::Rpc,
+            ),
+            (
+                "other",
+                WorkflowQueryError::Other("unexpected".into()),
+                ExpectedKind::Rejected,
+            ),
+        ];
+
+        for (name, err, expected) in cases {
+            let mapped = map_query_error("review-rev-1", err);
+            let actual = match mapped {
+                TemporalClientError::NotFound(_) => ExpectedKind::NotFound,
+                TemporalClientError::AlreadyCompleted(_) => ExpectedKind::AlreadyCompleted,
+                TemporalClientError::Rejected(_) => ExpectedKind::Rejected,
+                TemporalClientError::Rpc(_) => ExpectedKind::Rpc,
+                other => panic!("{name}: unexpected mapped error {other:?}"),
+            };
+            assert_eq!(actual, expected, "{name}");
+        }
     }
 }

@@ -378,7 +378,6 @@ fn open_send_queue_modal(state: &mut AppState) {
             audit_id: audit.audit.id.clone(),
             finding_ids,
             unverified_count: counts.unverified,
-            disputed_count: counts.disputed,
         },
     )));
 }
@@ -573,9 +572,6 @@ mod tests {
             audit
                 .findings
                 .push(make_finding(78, FindingVerificationStatus::Unverified));
-            audit
-                .findings
-                .push(make_finding(79, FindingVerificationStatus::Disputed));
         }
 
         assert!(press(&mut state, KeyCode::Char('S')).is_empty());
@@ -585,9 +581,8 @@ mod tests {
                 ConfirmSendQueueModal {
                     review_id: "rev_1".to_string(),
                     audit_id: "aud_1".to_string(),
-                    finding_ids: vec![77, 78, 79],
+                    finding_ids: vec![77, 78],
                     unverified_count: 1,
-                    disputed_count: 1,
                 }
             )))
         );
@@ -596,7 +591,7 @@ mod tests {
             vec![RuntimeEffect::SendQueue {
                 review_id: "rev_1".to_string(),
                 audit_id: "aud_1".to_string(),
-                finding_ids: vec![77, 78, 79],
+                finding_ids: vec![77, 78],
             }]
         );
         assert!(state.modal.is_none());
@@ -664,6 +659,24 @@ mod tests {
         assert!(running.modal.is_none());
         assert!(running.toast.is_none());
 
+        let mut fixes = make_inbox(
+            ReviewStatus::Open,
+            Some(ReviewAuditSummary {
+                audit_id: "aud_10".to_string(),
+                revision: 1,
+                status: ReviewAuditStatus::FixesApproved,
+                ..Default::default()
+            }),
+        );
+        assert_eq!(
+            press(&mut fixes, KeyCode::Char('a')),
+            vec![RuntimeEffect::UpdateReviewStatus {
+                review_id: "rev_1".to_string(),
+                status: ReviewStatus::Approved,
+                expected_revision: 1,
+            }]
+        );
+
         let mut closed = make_inbox(ReviewStatus::Approved, None);
         closed.inbox.set_status_filter(InboxStatusFilter::Approved);
         assert!(press(&mut closed, KeyCode::Char('A')).is_empty());
@@ -679,10 +692,6 @@ mod tests {
         );
 
         let mut tabs = make_inbox(ReviewStatus::Open, None);
-        assert!(press(&mut tabs, KeyCode::Tab).is_empty());
-        assert_eq!(tabs.inbox.status_filter, InboxStatusFilter::Open);
-        assert!(press(&mut tabs, KeyCode::Tab).is_empty());
-        assert_eq!(tabs.inbox.status_filter, InboxStatusFilter::Changes);
         assert_eq!(
             press(&mut tabs, KeyCode::Tab),
             vec![RuntimeEffect::RefreshCompleted]

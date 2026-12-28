@@ -26,33 +26,6 @@ pub(super) async fn resolve_git_review_refs(
     repo_root: &Path,
     opts: &ReviewOptions,
 ) -> Result<GitReviewRefs> {
-    if let Some(range) = non_empty(opts.range.as_deref()) {
-        let Some((left_raw, right_raw)) = range.split_once("..") else {
-            bail!("invalid --range {range:?}: expected <base>..<head>");
-        };
-        let left = left_raw.trim();
-        let right = right_raw.trim();
-        if left.is_empty()
-            || right.is_empty()
-            || right.starts_with('.')
-            || left.starts_with('-')
-            || right.starts_with('-')
-        {
-            bail!("invalid --range {range:?}: expected <base>..<head>");
-        }
-        let base_sha = run_git_trimmed(repo_root, &["rev-parse", "--verify", left])
-            .await
-            .with_context(|| format!("resolve range base {left:?}"))?;
-        let head_sha = run_git_trimmed(repo_root, &["rev-parse", "--verify", right])
-            .await
-            .with_context(|| format!("resolve range head {right:?}"))?;
-        return Ok(GitReviewRefs {
-            base_ref: left.to_string(),
-            base_sha,
-            head_sha,
-        });
-    }
-
     let base_ref = resolve_base_branch(repo_root, opts.base.as_deref()).await?;
     let head_sha = run_git_trimmed(repo_root, &["rev-parse", "--verify", "HEAD"])
         .await

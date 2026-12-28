@@ -25,6 +25,10 @@ const MIGRATIONS: &[Migration] = &[
         version: "046_canonical_project_slugs.sql",
         sql: include_str!("migrations/046_canonical_project_slugs.sql"),
     },
+    Migration {
+        version: "047_simplify_review_schema.sql",
+        sql: include_str!("migrations/047_simplify_review_schema.sql"),
+    },
 ];
 
 impl Store {
@@ -393,6 +397,142 @@ mod tests {
             .and_then(|e| e.code())
             .unwrap_or_default();
         assert_eq!(code.as_ref(), "23505");
+
+        db.drop_schema().await;
+    }
+
+    #[tokio::test]
+    async fn migrate_047_simplifies_review_schema_and_rebuilds_tsv() {
+        let db = TestDb::new_unmigrated().await;
+        let mut conn = db.store.pool().acquire().await.expect("acquire conn");
+        apply_migrations(&mut conn, &MIGRATIONS[..3])
+            .await
+            .expect("apply 044, 045, and 046");
+        drop(conn);
+
+        sqlx::query(
+            "INSERT INTO kb_projects (slug, name, repo_full_name) VALUES ('demo', 'Demo', 'org/demo')",
+        )
+        .execute(db.store.pool())
+        .await
+        .expect("seed project");
+        sqlx::query(
+            "INSERT INTO kb_reviews (id, project_slug, repo_full_name, title, status, depth, created_at, updated_at)
+             VALUES ('rev-mig-47', 'demo', 'org/demo', 'Test', 'changes_requested', 'deep', '2026-12-28T00:00:00Z', '2026-12-28T00:00:00Z')",
+        )
+        .execute(db.store.pool())
+        .await
+        .expect("seed review");
+        sqlx::query(
+            "INSERT INTO kb_review_revisions (review_id, revision, snapshot_origin, depth, created_at)
+             VALUES ('rev-mig-47', 1, 'working_tree', 'deep', '2026-12-28T00:00:00Z')",
+        )
+        .execute(db.store.pool())
+        .await
+        .expect("seed revision");
+        sqlx::query(
+            "INSERT INTO kb_review_audits (id, review_id, revision, mode, depth, status, created_at, updated_at)
+             VALUES ('rev-mig-47-a1', 'rev-mig-47', 1, 'full', 'deep', 'awaiting_human', '2026-12-28T00:00:00Z', '2026-12-28T00:00:00Z')",
+        )
+        .execute(db.store.pool())
+        .await
+        .expect("seed audit");
+        sqlx::query(
+            "INSERT INTO kb_review_findings (
+                review_id, finding_id, audit_id, revision, severity, likelihood, category,
+                title, verification_status, verifier_note, dispute_note, created_at, updated_at
+             ) VALUES (
+                'rev-mig-47', 1, 'rev-mig-47-a1', 1, 'high', 'high', 'bug',
+                'Race bug', 'disputed', 'quorum guard check', 'old dispute proof',
+                '2026-12-28T00:00:00Z', '2026-12-28T00:00:00Z'
+             )",
+        )
+        .execute(db.store.pool())
+        .await
+        .expect("seed disputed finding");
+
+        db.store.migrate().await.expect("apply migration 047");
+        db.store
+            .migrate()
+            .await
+            .expect("re-running migrate must be idempotent");
+
+        let review_status: String =
+            sqlx::query_scalar("SELECT status FROM kb_reviews WHERE id = 'rev-mig-47'")
+                .fetch_one(db.store.pool())
+                .await
+                .expect("read review status");
+        assert_eq!(review_status, "open");
+
+        let status: String = sqlx::query_scalar(
+            "SELECT verification_status FROM kb_review_findings WHERE review_id = 'rev-mig-47' AND finding_id = 1",
+        )
+        .fetch_one(db.store.pool())
+        .await
+        .expect("read status");
+        assert_eq!(status, "verified");
+
+        let dropped_cols: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*)::bigint FROM information_schema.columns
+             WHERE table_schema = current_schema()
+               AND (
+                   (table_name = 'kb_reviews' AND column_name = 'depth')
+                   OR (table_name = 'kb_review_revisions' AND column_name IN ('snapshot_origin', 'depth'))
+                   OR (table_name = 'kb_review_audits' AND column_name = 'depth')
+                   OR (table_name = 'kb_review_findings' AND column_name = 'dispute_note')
+               )",
+        )
+        .fetch_one(db.store.pool())
+        .await
+        .expect("check dropped columns");
+        assert_eq!(dropped_cols, 0);
+
+        let tsv_matches_verifier: bool = sqlx::query_scalar(
+            "SELECT tsv @@ plainto_tsquery('english', 'quorum')
+             FROM kb_review_findings
+             WHERE review_id = 'rev-mig-47' AND finding_id = 1",
+        )
+        .fetch_one(db.store.pool())
+        .await
+        .expect("check rebuilt tsv");
+        assert!(tsv_matches_verifier);
+
+        let review_check_err = sqlx::query(
+            "INSERT INTO kb_reviews (id, project_slug, repo_full_name, title, status, created_at, updated_at)
+             VALUES ('rev-mig-47-bad', 'demo', 'org/demo', 'Bad', 'changes_requested', '2026-12-28T00:00:00Z', '2026-12-28T00:00:00Z')",
+        )
+        .execute(db.store.pool())
+        .await
+        .expect_err("changes_requested status must fail CHECK constraint");
+        assert_eq!(
+            review_check_err
+                .as_database_error()
+                .and_then(|e| e.code())
+                .unwrap_or_default()
+                .as_ref(),
+            "23514"
+        );
+
+        let check_err = sqlx::query(
+            "INSERT INTO kb_review_findings (
+                review_id, finding_id, audit_id, revision, severity, likelihood, category,
+                title, verification_status, created_at, updated_at
+             ) VALUES (
+                'rev-mig-47', 2, 'rev-mig-47-a1', 1, 'low', 'low', 'bug',
+                'Rejected', 'disputed', '2026-12-28T00:00:00Z', '2026-12-28T00:00:00Z'
+             )",
+        )
+        .execute(db.store.pool())
+        .await
+        .expect_err("disputed status must fail CHECK constraint");
+        assert_eq!(
+            check_err
+                .as_database_error()
+                .and_then(|e| e.code())
+                .unwrap_or_default()
+                .as_ref(),
+            "23514"
+        );
 
         db.drop_schema().await;
     }

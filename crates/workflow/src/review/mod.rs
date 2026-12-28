@@ -11,15 +11,15 @@ use std::error::Error as StdError;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use krakozhia_protocol::audit::{ReviewAuditDetailResponse, ReviewModelConfig};
+use krakozhia_protocol::audit::ReviewAuditDetailResponse;
 use krakozhia_protocol::review::{
     Review, ReviewDetail, ReviewRevision, ReviewRevisionInfo, ReviewStatus,
 };
 use krakozhia_protocol::temporal::{
     CancelAuditInput, ERR_TYPE_INVALID_INPUT, PushRevisionInput, QUERY_GET_STATE, REVIEW_MEMO_KEY,
-    ReviewWorkflowInput, ReviewWorkflowOutput, ReviewWorkflowState, SubmitDisputeInput,
-    SubmitFixPlanInput, UPDATE_CANCEL_AUDIT, UPDATE_PUSH_REVISION, UPDATE_STATUS,
-    UPDATE_SUBMIT_DISPUTE, UPDATE_SUBMIT_FIX_PLAN, UpdateReviewStatusInput, WORKFLOW_REVIEW,
+    ReviewWorkflowInput, ReviewWorkflowOutput, ReviewWorkflowState, SubmitFixPlanInput,
+    UPDATE_CANCEL_AUDIT, UPDATE_PUSH_REVISION, UPDATE_STATUS, UPDATE_SUBMIT_FIX_PLAN,
+    UpdateReviewStatusInput, WORKFLOW_REVIEW,
 };
 use temporalio_common::{MemoValue, RetryPolicy};
 use temporalio_macros::{workflow, workflow_methods};
@@ -45,11 +45,10 @@ pub(crate) fn val_err(msg: impl Into<String>) -> BoxErr {
     msg.into().into()
 }
 
-/// Entity workflow that owns one review, its revisions, in-process audit passes, disputes, and KB sync.
+/// Entity workflow that owns one review, its revisions, in-process audit passes, and KB sync.
 #[workflow]
 pub struct ReviewWorkflow {
     pub(crate) detail: ReviewDetail,
-    pub(crate) models: ReviewModelConfig,
     pub(crate) revision_history: Vec<ReviewRevision>,
     pub(crate) audit_history: Vec<ReviewAuditDetailResponse>,
     pub(crate) last_audited_baseline: Option<AuditedSnapshotBaseline>,
@@ -96,24 +95,6 @@ impl ReviewWorkflow {
         input: PushRevisionInput,
     ) -> ReviewWorkflowState {
         self.apply_update(ctx, |wf, now| wf.apply_push_revision(now, input))
-    }
-
-    #[update_validator(submit_dispute)]
-    fn validate_submit_dispute(
-        &self,
-        _ctx: &WorkflowContextView,
-        input: &SubmitDisputeInput,
-    ) -> Result<(), BoxErr> {
-        self.check_submit_dispute(input)
-    }
-
-    #[update(name = UPDATE_SUBMIT_DISPUTE)]
-    pub fn submit_dispute(
-        &mut self,
-        ctx: &mut SyncWorkflowContext<Self>,
-        input: SubmitDisputeInput,
-    ) -> ReviewWorkflowState {
-        self.apply_update(ctx, |wf, now| wf.apply_submit_dispute(now, input))
     }
 
     #[update_validator(submit_fix_plan)]
@@ -226,8 +207,6 @@ impl ReviewWorkflow {
             head_sha: input.head_sha,
             summary_md: input.summary_md,
             step_summary_md: String::new(),
-            snapshot_origin: input.snapshot_origin,
-            depth: input.depth,
             created_at: now,
         };
         let review = Review {
@@ -239,7 +218,6 @@ impl ReviewWorkflow {
             base_ref: input.base_ref,
             base_sha: input.base_sha,
             status: ReviewStatus::Open,
-            depth: input.depth,
             current_revision: 1,
             created_at: now,
             updated_at: now,
@@ -252,7 +230,6 @@ impl ReviewWorkflow {
                 revision: revision.clone(),
                 latest_audit: None,
             },
-            models: input.models,
             revision_history: vec![revision],
             audit_history: Vec::new(),
             last_audited_baseline: None,
@@ -277,7 +254,6 @@ impl ReviewWorkflow {
                 base: None,
                 prior_decisions_md: String::new(),
                 gate: input.gate,
-                depth: input.depth,
             },
         );
         wf.refresh_state_payload_warning();

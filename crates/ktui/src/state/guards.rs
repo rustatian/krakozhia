@@ -34,8 +34,7 @@ pub fn dismiss_finding_disabled_reason(finding: &ReviewFinding) -> Option<&'stat
     }
     match finding.verification_status {
         krakozhia_protocol::finding::FindingVerificationStatus::Verified
-        | krakozhia_protocol::finding::FindingVerificationStatus::Unverified
-        | krakozhia_protocol::finding::FindingVerificationStatus::Disputed => None,
+        | krakozhia_protocol::finding::FindingVerificationStatus::Unverified => None,
         krakozhia_protocol::finding::FindingVerificationStatus::VerifierDismissed
         | krakozhia_protocol::finding::FindingVerificationStatus::HumanDismissed => {
             Some("Selected finding is already dismissed.")
@@ -114,9 +113,6 @@ fn current_rev_audit_approve_block(
     if is_blocking_audit_status(status) {
         return Some("Wait for the running audit before approving.");
     }
-    if status == ReviewAuditStatus::FixesApproved {
-        return Some("Wait for the approved fixes revision before approving.");
-    }
     None
 }
 
@@ -148,8 +144,12 @@ pub fn approve_summary_disabled_reason(summary: &ReviewSummary) -> Option<&'stat
     })
 }
 
-pub(crate) fn can_approve_summary(summary: &ReviewSummary) -> bool {
+pub(crate) fn summary_awaits_human_action(summary: &ReviewSummary) -> bool {
     approve_summary_disabled_reason(summary).is_none()
+        && !summary
+            .audit_summary
+            .as_ref()
+            .is_some_and(|audit| audit.status == ReviewAuditStatus::FixesApproved)
 }
 
 #[cfg(test)]
@@ -216,7 +216,7 @@ mod tests {
             ),
             make_finding(
                 10,
-                FindingVerificationStatus::Disputed,
+                FindingVerificationStatus::Verified,
                 ReviewFindingHumanDecision::Pending,
                 None,
                 0,
@@ -333,6 +333,7 @@ mod tests {
                 Some((2, ReviewAuditStatus::Completed)),
                 None,
                 true,
+                true,
             ),
             (
                 "approved review beats blocking audit",
@@ -340,6 +341,7 @@ mod tests {
                 2,
                 Some((2, ReviewAuditStatus::Reviewing)),
                 Some("Review is already closed."),
+                false,
                 false,
             ),
             (
@@ -349,6 +351,7 @@ mod tests {
                 Some((2, ReviewAuditStatus::Completed)),
                 Some("Review is already closed."),
                 false,
+                false,
             ),
             (
                 "approved review without audit blocks approve",
@@ -356,6 +359,7 @@ mod tests {
                 2,
                 None,
                 Some("Review is already closed."),
+                false,
                 false,
             ),
             (
@@ -365,21 +369,24 @@ mod tests {
                 Some((2, ReviewAuditStatus::Reviewing)),
                 Some("Wait for the running audit before approving."),
                 false,
+                false,
             ),
             (
-                "fixes approved on current rev blocks approve",
+                "fixes approved on current rev allows approve",
                 ReviewStatus::Open,
                 2,
                 Some((2, ReviewAuditStatus::FixesApproved)),
-                Some("Wait for the approved fixes revision before approving."),
+                None,
+                true,
                 false,
             ),
             (
                 "stale audit on older rev does not block current rev",
                 ReviewStatus::Open,
                 2,
-                Some((1, ReviewAuditStatus::FixesApproved)),
+                Some((1, ReviewAuditStatus::Reviewing)),
                 None,
+                true,
                 true,
             ),
         ];
@@ -390,6 +397,7 @@ mod tests {
             audit_info,
             expected_summary_reason,
             expected_allowed,
+            expected_awaits_human,
         ) in cases
         {
             let detail = ReviewDetail {
@@ -428,7 +436,11 @@ mod tests {
                 expected_summary_reason,
                 "{name}"
             );
-            assert_eq!(can_approve_summary(&summary), expected_allowed, "{name}");
+            assert_eq!(
+                summary_awaits_human_action(&summary),
+                expected_awaits_human,
+                "{name}"
+            );
         }
     }
 }

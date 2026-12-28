@@ -234,7 +234,6 @@ pub(super) fn single_line_excerpt(input: &str, max_chars: usize) -> String {
 pub(super) const fn review_status_badge(status: ReviewStatus) -> Badge {
     match status {
         ReviewStatus::Open => Badge::new("OPEN", FG_ACCENT),
-        ReviewStatus::ChangesRequested => Badge::new("CHNG", FG_WARNING),
         ReviewStatus::Approved => Badge::new("APPR", FG_SUCCESS),
     }
 }
@@ -273,7 +272,6 @@ pub(super) const fn verification_badge(status: FindingVerificationStatus) -> Bad
     match status {
         FindingVerificationStatus::Verified => Badge::new("VER", FG_SUCCESS),
         FindingVerificationStatus::Unverified => Badge::new("UNVER", FG_WARNING),
-        FindingVerificationStatus::Disputed => Badge::new("DISPUTED", FG_ERROR),
         FindingVerificationStatus::VerifierDismissed
         | FindingVerificationStatus::HumanDismissed => Badge::new("DISM", FG_MUTED),
         FindingVerificationStatus::Pending => Badge::new("PEND", FG_ACCENT),
@@ -304,7 +302,6 @@ pub(super) const fn compact_verification_badge(status: FindingVerificationStatus
     let label = match status {
         FindingVerificationStatus::Verified => "V",
         FindingVerificationStatus::Unverified => "U",
-        FindingVerificationStatus::Disputed => "!",
         FindingVerificationStatus::VerifierDismissed
         | FindingVerificationStatus::HumanDismissed => "×",
         FindingVerificationStatus::Pending => "·",

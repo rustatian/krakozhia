@@ -94,7 +94,7 @@ fn sample_inbox_state() -> AppState {
                 project: "rapira".to_string(),
                 title: "Refactor auth middleware".to_string(),
                 branch: "refactor/auth".to_string(),
-                status: ReviewStatus::ChangesRequested,
+                status: ReviewStatus::Open,
                 current_revision: 1,
                 updated_at: ts(1_759_999_000),
                 ..Default::default()
@@ -238,7 +238,6 @@ fn sample_detail_state() -> AppState {
                     }],
                     verification_status: FindingVerificationStatus::Verified,
                     verifier_note: "Confirmed unchecked empty token at token.rs:2.".to_string(),
-                    dispute_note: "Caller trims token before calling check().".to_string(),
                     human_decision: ReviewFindingHumanDecision::Approved,
                     ..Default::default()
                 },
@@ -287,13 +286,14 @@ fn find_text_pos(buf: &Buffer, needle: &str) -> Option<TextPos> {
 }
 
 #[test]
-fn inbox_renders_five_tabs_and_separates_in_work_from_approved() {
+fn inbox_renders_three_tabs_and_separates_in_work_from_approved() {
     let state = sample_inbox_state();
     for (w, h) in [(80, 24), (160, 45)] {
         let text = buffer_text(&render_frame(&state, w, h).buf);
-        for label in ["Active", "Open", "Changes", "Approved", "All"] {
+        for label in ["Active", "Approved", "All"] {
             assert!(text.contains(label), "missing tab '{label}' at {w}x{h}");
         }
+        assert!(!text.contains("Changes"), "unexpected Changes tab:\n{text}");
         assert!(
             text.contains("(2 in work, 1 approved)"),
             "at {w}x{h}:\n{text}"
@@ -631,15 +631,22 @@ fn findings_and_overview_render_markdown_scroll_and_hidden_toggle() {
         assert!(text.contains(expected), "missing '{expected}':\n{text}");
     }
 
+    let top_detail = render_frame(&state, 140, 20);
+    assert!(
+        top_detail
+            .layout
+            .findings_detail_max_scroll
+            .is_some_and(|m| m > 0)
+    );
     if let Some(detail) = state.detail.as_mut() {
         detail.detail_scroll = usize::MAX;
     }
-    let scrolled_detail = buffer_text(&render_frame(&state, 140, 40).buf);
+    let scrolled_detail = buffer_text(&render_frame(&state, 140, 20).buf);
     assert!(
-        scrolled_detail.contains("── ▍ Dispute Proof ─"),
-        "missing Dispute Proof when scrolled:\n{scrolled_detail}"
+        scrolled_detail.contains("── ▍ Verifier Note ─"),
+        "missing Verifier Note when scrolled:\n{scrolled_detail}"
     );
-    assert!(scrolled_detail.contains("Caller trims token before calling check()."));
+    assert!(!scrolled_detail.contains("Dispute Proof"));
     assert!(scrolled_detail.contains("[100%]"));
 
     // Overview renders summary and step summary without Design Doc or Wheel hints.
@@ -681,7 +688,6 @@ fn modals_and_escape_sanitization_render_cleanly() {
                 audit_id: "aud_1".to_string(),
                 finding_ids: vec![1, 2],
                 unverified_count: 1,
-                disputed_count: 1,
             })),
             "Send 2 finding(s) to the agent?",
         ),
@@ -792,8 +798,6 @@ fn phone_viewports_render_readable_inbox_phases_findings_and_modals() {
     let inbox_text = buffer_text(&render_frame(&inbox, 36, 18).buf);
     for expected in [
         "Act",
-        "Open",
-        "Chg",
         "Appr",
         "All",
         "Add auth token check",

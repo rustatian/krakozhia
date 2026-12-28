@@ -12,7 +12,6 @@ pub struct ActionableSendCounts {
     pub total: usize,
     pub verified: usize,
     pub unverified: usize,
-    pub disputed: usize,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -139,7 +138,7 @@ impl DetailState {
         last
     }
 
-    /// Counts actionable verified, unverified, and disputed findings for the loaded audit.
+    /// Counts actionable verified and unverified findings for the loaded audit.
     pub fn actionable_send_counts(&self) -> ActionableSendCounts {
         let mut counts = ActionableSendCounts::default();
         let Some(audit) = self.detail.as_ref().and_then(|d| d.latest_audit.as_ref()) else {
@@ -159,10 +158,6 @@ impl DetailState {
                 }
                 FindingVerificationStatus::Unverified => {
                     counts.unverified += 1;
-                    counts.total += 1;
-                }
-                FindingVerificationStatus::Disputed => {
-                    counts.disputed += 1;
                     counts.total += 1;
                 }
                 FindingVerificationStatus::Pending
@@ -300,7 +295,6 @@ mod tests {
         let findings = vec![
             make_finding(1, FindingVerificationStatus::Verified, None, 0),
             make_finding(2, FindingVerificationStatus::Unverified, None, 0),
-            make_finding(3, FindingVerificationStatus::Disputed, None, 0),
             make_finding(4, FindingVerificationStatus::VerifierDismissed, None, 0),
             make_finding(5, FindingVerificationStatus::Verified, Some(1), 0),
             make_finding(6, FindingVerificationStatus::Verified, None, 2),
@@ -310,10 +304,9 @@ mod tests {
         assert_eq!(
             active.actionable_send_counts(),
             ActionableSendCounts {
-                total: 3,
+                total: 2,
                 verified: 1,
                 unverified: 1,
-                disputed: 1,
             }
         );
 

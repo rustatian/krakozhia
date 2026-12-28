@@ -139,7 +139,7 @@ fn finding_rank_group(finding: &ReviewFinding) -> u8 {
         return 3;
     }
     match finding.verification_status {
-        FindingVerificationStatus::Verified | FindingVerificationStatus::Disputed => 0,
+        FindingVerificationStatus::Verified => 0,
         FindingVerificationStatus::Unverified | FindingVerificationStatus::Pending => 1,
         FindingVerificationStatus::VerifierDismissed
         | FindingVerificationStatus::HumanDismissed => 2,
@@ -159,9 +159,7 @@ pub(crate) fn build_audit_summary(findings: &[ReviewFinding]) -> String {
             continue;
         }
         match finding.verification_status {
-            FindingVerificationStatus::Verified | FindingVerificationStatus::Disputed => {
-                verified += 1
-            }
+            FindingVerificationStatus::Verified => verified += 1,
             FindingVerificationStatus::VerifierDismissed
             | FindingVerificationStatus::HumanDismissed => dismissed += 1,
             FindingVerificationStatus::Unverified | FindingVerificationStatus::Pending => {
@@ -217,12 +215,7 @@ pub(crate) fn render_prior_decisions_summary(audits: &[ReviewAuditDetailResponse
             };
             let node = sanitize_inline(&f.node_key, Some(MAX_PRIOR_NODE_BYTES));
             let title = sanitize_inline(&f.title, Some(MAX_PRIOR_TITLE_BYTES));
-            let raw_note = if !f.dispute_note.trim().is_empty() {
-                f.dispute_note.as_str()
-            } else {
-                f.verifier_note.as_str()
-            };
-            let note = sanitize_inline(raw_note, Some(MAX_PRIOR_NOTE_BYTES));
+            let note = sanitize_inline(f.verifier_note.as_str(), Some(MAX_PRIOR_NOTE_BYTES));
             let mut line = format!(
                 "- #{} [{} {}/{}/{}, {}] `{loc}` \"{title}\"",
                 f.id,

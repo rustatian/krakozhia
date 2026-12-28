@@ -3,54 +3,52 @@
 use std::io::Write;
 use std::time::Duration;
 
-use anyhow::{Result, bail};
-use krakozhia_protocol::review::ReviewStatus;
+use anyhow::{Context, Result, bail};
 use krakozhia_protocol::temporal::{ReviewPhase, ReviewWorkflowState};
 use krakozhia_protocol::temporal_client::{ReviewTemporalClient, TemporalClientError};
 
-use super::duration::parse_duration;
 use super::{WatchArgs, parse_review_id};
 
-const POLL_INTERVAL: Duration = Duration::from_secs(2);
+const POLL_INTERVAL_REVIEWING: Duration = Duration::from_secs(5);
+const POLL_INTERVAL_AWAITING_HUMAN: Duration = Duration::from_secs(15);
+const INITIAL_RETRY_BACKOFF: Duration = Duration::from_secs(2);
 const MAX_RETRY_BACKOFF: Duration = Duration::from_secs(15);
+const MAX_CONSECUTIVE_RPC_ERRORS: u32 = 40;
 
-pub(super) async fn run_watch(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PollErrorAction {
+    Retry { log_warning: bool },
+    FailExhausted,
+    FailPermanent,
+}
+
+pub(crate) async fn run_watch(
     args: WatchArgs,
     temporal: &ReviewTemporalClient,
     stdout: &mut (dyn Write + Send),
+    stderr: &mut (dyn Write + Send),
 ) -> Result<()> {
     let review_id = parse_review_id(&args.id)?;
-    let timeout = parse_duration(&args.timeout)?;
-    let result = poll_until(&review_id, temporal, timeout, |s| {
-        is_human_action_complete(s, args.ignore_approved)
-    })
-    .await?;
-
-    match result {
-        Some(state) => writeln!(stdout, "{}", serde_json::to_string_pretty(&state)?)?,
-        None => write_timeout_json(stdout, &review_id)?,
-    }
+    let state = poll_until_actionable(&review_id, temporal, stderr).await?;
+    writeln!(stdout, "{}", serde_json::to_string_pretty(&state)?)?;
     Ok(())
 }
 
-pub(super) fn write_timeout_json(stdout: &mut (dyn Write + Send), review_id: &str) -> Result<()> {
-    writeln!(
-        stdout,
-        "{}",
-        serde_json::to_string_pretty(&serde_json::json!({
-            "phase": "timeout",
-            "review_id": review_id,
-        }))?
-    )?;
-    Ok(())
-}
-
-pub(super) fn is_human_action_complete(state: &ReviewWorkflowState, ignore_approved: bool) -> bool {
+fn is_actionable_for_agent(state: &ReviewWorkflowState) -> bool {
     matches!(
         state.phase,
-        ReviewPhase::FixesApproved | ReviewPhase::Failed
-    ) || (state.phase == ReviewPhase::Approved && !ignore_approved)
-        || state.detail.review.status == ReviewStatus::ChangesRequested
+        ReviewPhase::FixesApproved | ReviewPhase::Approved | ReviewPhase::Failed
+    )
+}
+
+const fn poll_interval_for_phase(phase: ReviewPhase) -> Duration {
+    match phase {
+        ReviewPhase::AwaitingHuman => POLL_INTERVAL_AWAITING_HUMAN,
+        ReviewPhase::Reviewing
+        | ReviewPhase::FixesApproved
+        | ReviewPhase::Approved
+        | ReviewPhase::Failed => POLL_INTERVAL_REVIEWING,
+    }
 }
 
 fn is_retryable_poll_error(err: &TemporalClientError) -> bool {
@@ -61,64 +59,72 @@ fn next_retry_backoff(current: Duration) -> Duration {
     current.saturating_mul(2).min(MAX_RETRY_BACKOFF)
 }
 
-pub(super) async fn poll_until(
+fn classify_poll_error(err: &TemporalClientError, consecutive_rpc_errors: u32) -> PollErrorAction {
+    if !is_retryable_poll_error(err) {
+        return PollErrorAction::FailPermanent;
+    }
+    if consecutive_rpc_errors >= MAX_CONSECUTIVE_RPC_ERRORS {
+        return PollErrorAction::FailExhausted;
+    }
+    let log_warning = consecutive_rpc_errors == 1 || consecutive_rpc_errors.is_multiple_of(10);
+    PollErrorAction::Retry { log_warning }
+}
+
+pub(super) async fn poll_until_actionable(
     review_id: &str,
     temporal: &ReviewTemporalClient,
-    timeout: Option<Duration>,
-    mut predicate: impl FnMut(&ReviewWorkflowState) -> bool,
-) -> Result<Option<ReviewWorkflowState>> {
-    let deadline = timeout.map(|d| tokio::time::Instant::now() + d);
-    let mut retry_backoff = POLL_INTERVAL;
+    stderr: &mut (dyn Write + Send),
+) -> Result<ReviewWorkflowState> {
+    let mut retry_backoff = INITIAL_RETRY_BACKOFF;
+    let mut consecutive_rpc_errors = 0u32;
     loop {
-        if let Some(dl) = deadline
-            && tokio::time::Instant::now() >= dl
-        {
-            return Ok(None);
-        }
         let state_res = tokio::select! {
             biased;
             () = shutdown_signal() => bail!("watch interrupted"),
-            () = sleep_until_deadline(deadline) => return Ok(None),
             res = temporal.get_state(review_id) => res,
         };
-        let sleep_base = match state_res {
+        let sleep_dur = match state_res {
             Ok(state) => {
-                retry_backoff = POLL_INTERVAL;
-                if predicate(&state) {
-                    return Ok(Some(state));
+                retry_backoff = INITIAL_RETRY_BACKOFF;
+                consecutive_rpc_errors = 0;
+                if is_actionable_for_agent(&state) {
+                    return Ok(state);
                 }
-                POLL_INTERVAL
+                poll_interval_for_phase(state.phase)
             }
-            Err(err) if is_retryable_poll_error(&err) => {
-                let wait = retry_backoff;
-                retry_backoff = next_retry_backoff(retry_backoff);
-                wait
+            Err(err) => {
+                consecutive_rpc_errors = consecutive_rpc_errors.saturating_add(1);
+                match classify_poll_error(&err, consecutive_rpc_errors) {
+                    PollErrorAction::Retry { log_warning } => {
+                        let wait = retry_backoff;
+                        if log_warning {
+                            writeln!(
+                                stderr,
+                                "warning: poll {review_id} failed ({consecutive_rpc_errors}/{MAX_CONSECUTIVE_RPC_ERRORS}), retrying in {}s: {err}",
+                                wait.as_secs()
+                            )?;
+                            stderr.flush()?;
+                        }
+                        retry_backoff = next_retry_backoff(retry_backoff);
+                        wait
+                    }
+                    PollErrorAction::FailExhausted => {
+                        return Err(err).with_context(|| {
+                            format!(
+                                "poll {review_id} failed after {consecutive_rpc_errors} consecutive RPC errors"
+                            )
+                        });
+                    }
+                    PollErrorAction::FailPermanent => return Err(err.into()),
+                }
             }
-            Err(err) => return Err(err.into()),
         };
 
-        let sleep_dur = match deadline {
-            Some(dl) => {
-                let now = tokio::time::Instant::now();
-                if now >= dl {
-                    return Ok(None);
-                }
-                sleep_base.min(dl - now)
-            }
-            None => sleep_base,
-        };
         tokio::select! {
             biased;
             () = shutdown_signal() => bail!("watch interrupted"),
             () = tokio::time::sleep(sleep_dur) => {}
         }
-    }
-}
-
-async fn sleep_until_deadline(deadline: Option<tokio::time::Instant>) {
-    match deadline {
-        Some(dl) => tokio::time::sleep_until(dl).await,
-        None => std::future::pending().await,
     }
 }
 
@@ -145,10 +151,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn retry_backoff_and_error_classification_follow_schedule() {
-        assert!(is_retryable_poll_error(&TemporalClientError::Rpc(
-            "connection reset".to_string()
-        )));
+    fn actionable_phases_poll_intervals_and_retry_classification_match_contract() {
+        let cases = [
+            (ReviewPhase::Reviewing, false, POLL_INTERVAL_REVIEWING),
+            (
+                ReviewPhase::AwaitingHuman,
+                false,
+                POLL_INTERVAL_AWAITING_HUMAN,
+            ),
+            (ReviewPhase::FixesApproved, true, POLL_INTERVAL_REVIEWING),
+            (ReviewPhase::Approved, true, POLL_INTERVAL_REVIEWING),
+            (ReviewPhase::Failed, true, POLL_INTERVAL_REVIEWING),
+        ];
+        for (phase, expected_actionable, expected_interval) in cases {
+            let state = ReviewWorkflowState {
+                phase,
+                ..Default::default()
+            };
+            assert_eq!(
+                is_actionable_for_agent(&state),
+                expected_actionable,
+                "{phase}"
+            );
+            assert_eq!(poll_interval_for_phase(phase), expected_interval, "{phase}");
+        }
+
+        let rpc_err = TemporalClientError::Rpc("connection reset".to_string());
+        let rejected_err = TemporalClientError::Rejected("query rejected".to_string());
+        let completed_err = TemporalClientError::AlreadyCompleted("review-1".to_string());
+        assert!(is_retryable_poll_error(&rpc_err));
+        assert!(!is_retryable_poll_error(&rejected_err));
+        assert!(!is_retryable_poll_error(&completed_err));
         assert!(!is_retryable_poll_error(&TemporalClientError::NotFound(
             "review-1".to_string()
         )));
@@ -156,7 +189,32 @@ mod tests {
             &TemporalClientError::InvalidInput("bad".to_string())
         ));
 
-        let d1 = POLL_INTERVAL;
+        assert_eq!(
+            classify_poll_error(&rpc_err, 1),
+            PollErrorAction::Retry { log_warning: true }
+        );
+        assert_eq!(
+            classify_poll_error(&rpc_err, 2),
+            PollErrorAction::Retry { log_warning: false }
+        );
+        assert_eq!(
+            classify_poll_error(&rpc_err, 10),
+            PollErrorAction::Retry { log_warning: true }
+        );
+        assert_eq!(
+            classify_poll_error(&rpc_err, MAX_CONSECUTIVE_RPC_ERRORS - 1),
+            PollErrorAction::Retry { log_warning: false }
+        );
+        assert_eq!(
+            classify_poll_error(&rpc_err, MAX_CONSECUTIVE_RPC_ERRORS),
+            PollErrorAction::FailExhausted
+        );
+        assert_eq!(
+            classify_poll_error(&rejected_err, 1),
+            PollErrorAction::FailPermanent
+        );
+
+        let d1 = INITIAL_RETRY_BACKOFF;
         let d2 = next_retry_backoff(d1);
         let d3 = next_retry_backoff(d2);
         let d4 = next_retry_backoff(d3);

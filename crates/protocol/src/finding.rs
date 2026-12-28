@@ -159,7 +159,7 @@ impl ReviewFindingCategory {
     }
 }
 
-/// Verification and dispute lifecycle state for a finding.
+/// Verification lifecycle state for a finding.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum FindingVerificationStatus {
@@ -172,8 +172,6 @@ pub enum FindingVerificationStatus {
     VerifierDismissed,
     /// Passed through without verification because the verifier batch failed.
     Unverified,
-    /// Disputed by the local coding agent with runtime or test proof.
-    Disputed,
     /// Dismissed by the human reviewer in `ktui`.
     HumanDismissed,
 }
@@ -183,7 +181,6 @@ impl_str_enum!(FindingVerificationStatus, "verification status", {
     Verified => "verified",
     VerifierDismissed => "verifier_dismissed",
     Unverified => "unverified",
-    Disputed => "disputed",
     HumanDismissed => "human_dismissed",
 });
 
@@ -195,7 +192,7 @@ impl FindingVerificationStatus {
 
     /// Returns true when the finding awaits human review or fix selection.
     pub const fn is_actionable(self) -> bool {
-        matches!(self, Self::Verified | Self::Unverified | Self::Disputed)
+        matches!(self, Self::Verified | Self::Unverified)
     }
 }
 
@@ -218,7 +215,7 @@ impl_str_enum!(ReviewFindingHumanDecision, "human decision", {
     Rejected => "rejected",
 });
 
-/// Structured finding with verification, dispute, and human fix-queue state.
+/// Structured finding with verification and human fix-queue state.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewFinding {
     pub id: i64,
@@ -263,8 +260,6 @@ pub struct ReviewFinding {
     pub verification_status: FindingVerificationStatus,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub verifier_note: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub dispute_note: String,
     pub human_decision: ReviewFindingHumanDecision,
     #[serde(default, skip_serializing_if = "is_zero_i32")]
     pub fixed_in_revision: i32,
@@ -435,7 +430,6 @@ mod tests {
             (FindingVerificationStatus::Verified, false, true),
             (FindingVerificationStatus::VerifierDismissed, true, false),
             (FindingVerificationStatus::Unverified, false, true),
-            (FindingVerificationStatus::Disputed, false, true),
             (FindingVerificationStatus::HumanDismissed, true, false),
         ];
         for (status, want_dismissed, want_actionable) in statuses {

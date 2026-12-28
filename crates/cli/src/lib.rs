@@ -14,7 +14,7 @@ use krakozhia_protocol::temporal::{
 };
 use krakozhia_protocol::temporal_client::ReviewTemporalClient;
 
-use crate::review::ReviewCommand;
+use crate::review::{PushArgs, WatchArgs, run_push, run_watch};
 use crate::skills::SkillsCommand;
 
 const DEFAULT_S3_ENDPOINT: &str = "https://s3.lab.rustatian.me";
@@ -26,6 +26,7 @@ pub struct RunEnv<'a> {
     pub temporal_task_queue: Option<&'a str>,
     pub s3_endpoint: Option<&'a str>,
     pub stdout: &'a mut (dyn Write + Send),
+    pub stderr: &'a mut (dyn Write + Send),
 }
 
 #[derive(Debug, Parser)]
@@ -34,33 +35,16 @@ pub struct RunEnv<'a> {
     about = "Temporal-native code review and skills bundle CLI"
 )]
 struct Cli {
-    /// Temporal Frontend gRPC endpoint override.
-    #[arg(long = "temporal-address", global = true)]
-    temporal_address: Option<String>,
-
-    /// Temporal namespace override.
-    #[arg(long = "temporal-namespace", global = true)]
-    temporal_namespace: Option<String>,
-
-    /// Temporal workflow task queue override.
-    #[arg(long = "temporal-task-queue", global = true)]
-    temporal_task_queue: Option<String>,
-
-    /// RustFS S3 endpoint override.
-    #[arg(long = "s3-endpoint", global = true)]
-    s3_endpoint: Option<String>,
-
     #[command(subcommand)]
     command: Command,
 }
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Push, triage, watch, and list code reviews backed by Temporal workflows.
-    Review {
-        #[command(subcommand)]
-        command: ReviewCommand,
-    },
+    /// Push a committed branch snapshot, start or update a review, and wait for human decision.
+    Push(PushArgs),
+    /// Wait for an existing review to reach fixes_approved, approved, or failed.
+    Watch(WatchArgs),
     /// Package and upload the single review skills bundle to RustFS.
     Skills {
         #[command(subcommand)]
@@ -80,14 +64,10 @@ pub async fn run(args: &[String], env: &mut RunEnv<'_>) -> Result<()> {
         Err(err) => return Err(err.into()),
     };
 
-    let temporal_addr = resolve_optional(cli.temporal_address.as_deref(), env.temporal_address)
-        .unwrap_or(DEFAULT_TEMPORAL_ADDRESS);
-    let temporal_ns = resolve_optional(cli.temporal_namespace.as_deref(), env.temporal_namespace)
-        .unwrap_or(DEFAULT_TEMPORAL_NAMESPACE);
-    let temporal_task_queue =
-        resolve_optional(cli.temporal_task_queue.as_deref(), env.temporal_task_queue)
-            .unwrap_or(WORKFLOW_QUEUE);
-    let s3_override = resolve_optional(cli.s3_endpoint.as_deref(), env.s3_endpoint);
+    let temporal_addr = non_empty(env.temporal_address).unwrap_or(DEFAULT_TEMPORAL_ADDRESS);
+    let temporal_ns = non_empty(env.temporal_namespace).unwrap_or(DEFAULT_TEMPORAL_NAMESPACE);
+    let temporal_task_queue = non_empty(env.temporal_task_queue).unwrap_or(WORKFLOW_QUEUE);
+    let s3_override = non_empty(env.s3_endpoint);
 
     match cli.command {
         Command::Skills {
@@ -98,21 +78,26 @@ pub async fn run(args: &[String], env: &mut RunEnv<'_>) -> Result<()> {
                 .transpose()?;
             skills::execute_upload(&upload_args, artifacts.as_ref(), env.stdout).await
         }
-        Command::Review { command } => {
+        Command::Push(push_args) => {
             let temporal = ReviewTemporalClient::connect(temporal_addr, temporal_ns)
                 .await
                 .with_context(|| format!("connect temporal {temporal_addr}"))?;
-            let artifacts = matches!(command, ReviewCommand::Push(_))
-                .then(|| load_artifact_store(s3_override))
-                .transpose()?;
-            review::execute(
-                command,
+            let artifacts = load_artifact_store(s3_override)?;
+            run_push(
+                push_args,
                 &temporal,
                 temporal_task_queue,
-                artifacts.as_ref(),
+                &artifacts,
                 env.stdout,
+                env.stderr,
             )
             .await
+        }
+        Command::Watch(watch_args) => {
+            let temporal = ReviewTemporalClient::connect(temporal_addr, temporal_ns)
+                .await
+                .with_context(|| format!("connect temporal {temporal_addr}"))?;
+            run_watch(watch_args, &temporal, env.stdout, env.stderr).await
         }
     }
 }
@@ -126,7 +111,7 @@ fn load_artifact_store(s3_endpoint_override: Option<&str>) -> Result<ArtifactSto
     ArtifactStore::from_s3(&cfg).context("initialize RustFS store")
 }
 
-/// Resolves `S3Config` using flag override, then `KRAKOZHIA_S3_ENDPOINT`, then `DEFAULT_S3_ENDPOINT`.
+/// Resolves `S3Config` using `env_override`, then `KRAKOZHIA_S3_ENDPOINT`, then `DEFAULT_S3_ENDPOINT`.
 fn resolve_s3_config(
     s3_endpoint_override: Option<&str>,
     lookup: impl Fn(&str) -> Option<String>,
@@ -142,16 +127,12 @@ fn resolve_s3_config(
     .context("invalid KRAKOZHIA_S3_* configuration")
 }
 
-fn resolve_optional<'a>(flag: Option<&'a str>, env_val: Option<&'a str>) -> Option<&'a str> {
-    non_empty(flag).or_else(|| non_empty(env_val))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn resolve_s3_config_prefers_flag_over_env_over_default() {
+    fn resolve_s3_config_prefers_env_override_over_lookup_over_default() {
         let base_lookup = |env_ep: Option<&str>| {
             let owned = env_ep.map(str::to_string);
             move |key: &str| match key {
@@ -162,21 +143,82 @@ mod tests {
             }
         };
 
-        let flag_wins = resolve_s3_config(
-            resolve_optional(Some("https://flag.example"), Some("https://env.example")),
+        let override_wins = resolve_s3_config(
+            non_empty(Some("https://override.example")),
             base_lookup(Some("https://env.example")),
         )
         .unwrap();
-        assert_eq!(flag_wins.endpoint, "https://flag.example");
+        assert_eq!(override_wins.endpoint, "https://override.example");
 
-        let empty_flag_falls_back_to_env = resolve_s3_config(
-            resolve_optional(Some("   "), Some("https://env.example")),
+        let empty_falls_back_to_lookup = resolve_s3_config(
+            non_empty(Some("   ")),
             base_lookup(Some("https://env.example")),
         )
         .unwrap();
-        assert_eq!(empty_flag_falls_back_to_env.endpoint, "https://env.example");
+        assert_eq!(empty_falls_back_to_lookup.endpoint, "https://env.example");
 
         let default_used = resolve_s3_config(None, base_lookup(None)).unwrap();
         assert_eq!(default_used.endpoint, DEFAULT_S3_ENDPOINT);
+    }
+
+    #[test]
+    fn cli_parses_minimal_commands_and_rejects_removed_flags() {
+        assert!(Cli::try_parse_from(["krakozhia", "push"]).is_ok());
+        let parsed = Cli::try_parse_from([
+            "krakozhia",
+            "push",
+            "rev-1",
+            "--base",
+            "main",
+            "--summary",
+            "fix bug",
+        ])
+        .unwrap();
+        match parsed.command {
+            Command::Push(args) => {
+                assert_eq!(args.review_id.as_deref(), Some("rev-1"));
+                assert_eq!(args.base.as_deref(), Some("main"));
+                assert_eq!(args.summary.as_deref(), Some("fix bug"));
+            }
+            _ => panic!("expected Push command"),
+        }
+
+        assert!(Cli::try_parse_from(["krakozhia", "watch", "rev-1"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "krakozhia",
+                "skills",
+                "upload",
+                "--manifest",
+                "kb/review-skills.json",
+                "--dry-run",
+            ])
+            .is_ok()
+        );
+
+        let rejected = [
+            vec!["krakozhia", "push", "--project", "demo"],
+            vec!["krakozhia", "push", "--range", "a..b"],
+            vec!["krakozhia", "push", "--working-tree"],
+            vec!["krakozhia", "push", "--fixed", "1"],
+            vec!["krakozhia", "push", "--depth", "deep"],
+            vec!["krakozhia", "push", "--full"],
+            vec!["krakozhia", "push", "--model", "m"],
+            vec!["krakozhia", "push", "--json"],
+            vec!["krakozhia", "push", "--timeout", "10m"],
+            vec!["krakozhia", "push", "--no-wait"],
+            vec!["krakozhia", "push", "--temporal-address", "http://x"],
+            vec!["krakozhia", "watch", "rev-1", "--ignore-approved"],
+            vec!["krakozhia", "skills", "upload", "--json"],
+            vec!["krakozhia", "review", "push"],
+            vec!["krakozhia", "dispute", "rev-1"],
+            vec!["krakozhia", "list"],
+        ];
+        for argv in rejected {
+            assert!(
+                Cli::try_parse_from(&argv).is_err(),
+                "expected rejection for {argv:?}"
+            );
+        }
     }
 }

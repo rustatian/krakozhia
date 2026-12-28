@@ -1,9 +1,7 @@
 //! Deterministic per-node execution tracker for an in-process audit pass.
 
 use chrono::{DateTime, Utc};
-use krakozhia_protocol::audit::{
-    ReviewAuditRun, ReviewAuditRunStatus, ReviewModelConfig, ReviewStep,
-};
+use krakozhia_protocol::audit::{ReviewAuditRun, ReviewAuditRunStatus, ReviewStep};
 use krakozhia_protocol::temporal::{
     DeduplicateOutcome, PlanOutcome, StepOutcome, VerifyBatchOutcome,
 };
@@ -35,16 +33,14 @@ pub(super) struct StepTimes {
 
 pub(super) struct PassRunTracker {
     audit_id: String,
-    models: ReviewModelConfig,
     next_run_id: i64,
     pub(super) runs: Vec<ReviewAuditRun>,
 }
 
 impl PassRunTracker {
-    pub(super) fn new(audit_id: String, models: ReviewModelConfig) -> Self {
+    pub(super) fn new(audit_id: String) -> Self {
         Self {
             audit_id,
-            models,
             next_run_id: 1,
             runs: Vec::new(),
         }
@@ -73,7 +69,6 @@ impl PassRunTracker {
             node_key,
             step,
             label,
-            &self.models,
             now,
         ));
         &mut self.runs[idx]

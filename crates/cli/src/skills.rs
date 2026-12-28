@@ -19,7 +19,7 @@ use krakozhia_protocol::skill::{
     SkillsBundleEntry, compute_skill_content_hash, normalize_path_patterns,
     parse_skill_frontmatter, validate_skill_lens, validate_skill_name,
 };
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 #[derive(Debug, Subcommand)]
@@ -36,9 +36,6 @@ pub(crate) struct UploadArgs {
     /// Validate and pack the bundle locally without uploading to RustFS.
     #[arg(long = "dry-run")]
     pub(crate) dry_run: bool,
-    /// Print summary as JSON.
-    #[arg(long)]
-    json: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -62,14 +59,12 @@ struct ManifestSkillEntry {
     overlay: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug)]
 struct UploadSummary {
     key: String,
     skill_count: usize,
     archive_bytes: usize,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
     dry_run: bool,
-    skills: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -101,7 +96,7 @@ pub(crate) async fn execute_upload(
             .await
             .with_context(|| format!("upload {key} to RustFS"))?;
     }
-    write_summary(stdout, &built.summary, args.json)
+    write_summary(stdout, &built.summary)
 }
 
 fn build_bundle(manifest_path: &Path, dry_run: bool) -> Result<BuiltSkillsBundle> {
@@ -192,20 +187,11 @@ fn build_bundle(manifest_path: &Path, dry_run: bool) -> Result<BuiltSkillsBundle
         skill_count: inputs.len(),
         archive_bytes: bytes.len(),
         dry_run,
-        skills: seen_names.into_iter().collect(),
     };
     Ok(BuiltSkillsBundle { bytes, summary })
 }
 
-fn write_summary(
-    stdout: &mut (dyn Write + Send),
-    summary: &UploadSummary,
-    json: bool,
-) -> Result<()> {
-    if json {
-        writeln!(stdout, "{}", serde_json::to_string_pretty(summary)?)?;
-        return Ok(());
-    }
+fn write_summary(stdout: &mut (dyn Write + Send), summary: &UploadSummary) -> Result<()> {
     let prefix = if summary.dry_run { "[dry-run] " } else { "" };
     writeln!(
         stdout,

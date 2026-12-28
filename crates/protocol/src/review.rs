@@ -3,7 +3,7 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::audit::{ReviewAuditDetailResponse, ReviewAuditSummary, ReviewDepth};
+use crate::audit::{ReviewAuditDetailResponse, ReviewAuditSummary};
 use crate::is_zero_i32;
 
 /// Normalizes an `owner/repo` string (stripping trailing `.git`), returning empty on invalid input.
@@ -36,15 +36,12 @@ pub enum ReviewStatus {
     /// Review is ready for human inspection.
     #[default]
     Open,
-    /// Human requested changes.
-    ChangesRequested,
     /// Human approved the review.
     Approved,
 }
 
 impl_str_enum!(ReviewStatus, "review status", {
     Open => "open",
-    ChangesRequested => "changes_requested",
     Approved => "approved",
 });
 
@@ -54,22 +51,6 @@ impl ReviewStatus {
         matches!(self, Self::Approved)
     }
 }
-
-/// Origin of a review snapshot.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SnapshotOrigin {
-    /// Snapshot collected from Git commits.
-    #[default]
-    Commit,
-    /// Snapshot collected from the local working tree.
-    WorkingTree,
-}
-
-impl_str_enum!(SnapshotOrigin, "snapshot origin", {
-    Commit => "commit",
-    WorkingTree => "working_tree",
-});
 
 /// File change classification within a review revision.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -109,8 +90,6 @@ pub struct Review {
     #[serde(default)]
     pub base_sha: String,
     pub status: ReviewStatus,
-    #[serde(default)]
-    pub depth: ReviewDepth,
     pub current_revision: i32,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -140,10 +119,6 @@ pub struct ReviewRevision {
     pub summary_md: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub step_summary_md: String,
-    #[serde(default)]
-    pub snapshot_origin: SnapshotOrigin,
-    #[serde(default)]
-    pub depth: ReviewDepth,
     pub created_at: DateTime<Utc>,
 }
 
@@ -200,8 +175,6 @@ pub struct RevisionSnapshotMeta {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub prior_head_sha: String,
     #[serde(default)]
-    pub snapshot_origin: SnapshotOrigin,
-    #[serde(default)]
     pub changed_files: Vec<RevisionChangedFile>,
     /// Files changed between `prior_head_sha` and `head_sha` in delta snapshots.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -218,11 +191,7 @@ mod tests {
 
     #[test]
     fn review_status_is_closed_matches_terminal_states() {
-        let cases = [
-            (ReviewStatus::Open, false),
-            (ReviewStatus::ChangesRequested, false),
-            (ReviewStatus::Approved, true),
-        ];
+        let cases = [(ReviewStatus::Open, false), (ReviewStatus::Approved, true)];
         for (status, expected) in cases {
             assert_eq!(status.is_closed(), expected, "{status}");
         }

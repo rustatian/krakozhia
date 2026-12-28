@@ -21,26 +21,16 @@ pub struct RunningPollUpdate {
 pub enum InboxStatusFilter {
     #[default]
     Active,
-    Open,
-    Changes,
     Approved,
     All,
 }
 
 impl InboxStatusFilter {
-    pub(crate) const ALL: [Self; 5] = [
-        Self::Active,
-        Self::Open,
-        Self::Changes,
-        Self::Approved,
-        Self::All,
-    ];
+    pub(crate) const ALL: [Self; 3] = [Self::Active, Self::Approved, Self::All];
 
     pub(crate) const fn label(self) -> &'static str {
         match self {
             Self::Active => "Active",
-            Self::Open => "Open",
-            Self::Changes => "Changes",
             Self::Approved => "Approved",
             Self::All => "All",
         }
@@ -49,8 +39,6 @@ impl InboxStatusFilter {
     pub(crate) const fn compact_label(self) -> &'static str {
         match self {
             Self::Active => "Act",
-            Self::Open => "Open",
-            Self::Changes => "Chg",
             Self::Approved => "Appr",
             Self::All => "All",
         }
@@ -59,18 +47,14 @@ impl InboxStatusFilter {
     const fn index(self) -> usize {
         match self {
             Self::Active => 0,
-            Self::Open => 1,
-            Self::Changes => 2,
-            Self::Approved => 3,
-            Self::All => 4,
+            Self::Approved => 1,
+            Self::All => 2,
         }
     }
 
     fn matches(self, summary: &ReviewSummary) -> bool {
         match self {
             Self::Active => !summary.review.status.is_closed(),
-            Self::Open => summary.review.status == ReviewStatus::Open,
-            Self::Changes => summary.review.status == ReviewStatus::ChangesRequested,
             Self::Approved => summary.review.status == ReviewStatus::Approved,
             Self::All => true,
         }
@@ -104,7 +88,7 @@ pub struct InboxState {
 
 const fn review_status_sort_rank(status: ReviewStatus) -> u8 {
     match status {
-        ReviewStatus::Open | ReviewStatus::ChangesRequested => 0,
+        ReviewStatus::Open => 0,
         ReviewStatus::Approved => 1,
     }
 }
@@ -322,22 +306,15 @@ mod tests {
     }
 
     #[test]
-    fn status_filter_matches_five_tabs() {
+    fn status_filter_matches_three_tabs() {
         let reviews = [
             make_summary("open", "p", ReviewStatus::Open, 1),
-            make_summary("changes", "p", ReviewStatus::ChangesRequested, 2),
-            make_summary("approved", "p", ReviewStatus::Approved, 3),
+            make_summary("approved", "p", ReviewStatus::Approved, 2),
         ];
-        let cases: [(InboxStatusFilter, &[&str], bool); 5] = [
-            (InboxStatusFilter::Active, &["open", "changes"], false),
-            (InboxStatusFilter::Open, &["open"], false),
-            (InboxStatusFilter::Changes, &["changes"], false),
+        let cases: [(InboxStatusFilter, &[&str], bool); 3] = [
+            (InboxStatusFilter::Active, &["open"], false),
             (InboxStatusFilter::Approved, &["approved"], true),
-            (
-                InboxStatusFilter::All,
-                &["open", "changes", "approved"],
-                true,
-            ),
+            (InboxStatusFilter::All, &["open", "approved"], true),
         ];
         for (filter, expected, includes_completed) in cases {
             let actual: Vec<&str> = reviews

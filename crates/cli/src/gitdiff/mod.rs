@@ -1,14 +1,12 @@
 //! Full-repository git snapshot collection and Stage 0 diff gate evaluation.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use krakozhia_artifacts::{MAX_SNAPSHOT_ENTRIES, MAX_SNAPSHOT_TOTAL_BYTES, RepoSnapshotInput};
 use krakozhia_protocol::lang::infer_review_language;
-use krakozhia_protocol::review::{
-    FileChangeType, RevisionChangedFile, RevisionSnapshotMeta, SnapshotOrigin,
-};
+use krakozhia_protocol::review::{RevisionChangedFile, RevisionSnapshotMeta};
 use krakozhia_protocol::skill::is_review_lockfile;
 use krakozhia_protocol::temporal::{
     AuditManifestGate, MAX_GATE_TOUCHED_PATHS, is_infra_path, is_perf_systems_path,
@@ -23,27 +21,26 @@ mod cat_file;
 mod files;
 mod parse;
 mod refs;
-mod working_tree;
 
 use self::files::{
-    BatchBudget, UntrackedDiffPatch, UntrackedFileMeta, collect_before_files,
-    collect_commit_repo_files, collect_diff_patch,
+    BatchBudget, collect_before_files, collect_commit_repo_files, collect_diff_patch,
 };
-use self::parse::{
-    GitDiffEntry, GitNumstatEntry, parse_git_null_list, parse_git_numstat, parse_git_raw,
-};
+use self::parse::{GitDiffEntry, GitNumstatEntry, parse_git_numstat, parse_git_raw};
 use self::refs::{resolve_git_review_refs, resolve_workspace, run_git_bytes, run_git_trimmed};
-use self::working_tree::collect_working_tree_repo_files;
+
+/// Git repository root, branch, and canonical project identity.
+#[derive(Debug, Clone)]
+pub struct RepoContext {
+    pub repo_root: PathBuf,
+    pub branch: String,
+    pub project: String,
+    pub repo_full_name: String,
+}
 
 /// Options for local git snapshot collection.
 #[derive(Debug, Clone, Default)]
 pub struct ReviewOptions {
-    pub work_dir: Option<PathBuf>,
-    pub project: Option<String>,
     pub base: Option<String>,
-    pub range: Option<String>,
-    pub working_tree: bool,
-    pub title: Option<String>,
     pub prior_base_sha: Option<String>,
     pub prior_head_sha: Option<String>,
 }
@@ -57,7 +54,6 @@ struct DeltaCollection {
 
 struct ChangedFilesSummary {
     changed_files: Vec<RevisionChangedFile>,
-    seen_changed: HashSet<String>,
     added_lines: i32,
     deleted_lines: i32,
 }
@@ -72,10 +68,8 @@ struct DeltaInputs<'a> {
     prior_base_sha: Option<&'a str>,
     current_base_sha: &'a str,
     prior_head_sha: &'a str,
-    head_sha: Option<&'a str>,
+    head_sha: &'a str,
     repo_omitted: &'a HashMap<String, String>,
-    untracked_meta: &'a [UntrackedFileMeta],
-    untracked_patches: &'a [UntrackedDiffPatch],
 }
 
 /// Full-repository snapshot, diff metadata, and Stage 0 inputs ready to upload.
@@ -88,86 +82,71 @@ pub struct ReviewSnapshot {
     pub base_ref: String,
     pub base_sha: String,
     pub head_sha: String,
-    pub snapshot_origin: SnapshotOrigin,
     pub snapshot_input: RepoSnapshotInput,
     pub file_count: i32,
     pub added_lines: i32,
     pub deleted_lines: i32,
 }
 
-/// Collects a full-repository snapshot from the local git repository.
-pub async fn collect_review_snapshot(opts: &ReviewOptions) -> Result<ReviewSnapshot> {
-    if let Some(range) = &opts.range {
-        if range.trim().is_empty() {
-            bail!("--range must not be empty");
-        }
-        if opts.base.is_some() || opts.working_tree {
-            bail!("--range cannot be combined with --base or --working-tree");
-        }
-    }
-
-    let work_dir = match &opts.work_dir {
-        Some(dir) => dir.clone(),
+/// Resolves the Git repository root, branch, project slug, and GitHub `owner/repo`.
+pub async fn resolve_repo_context(work_dir: Option<&Path>) -> Result<RepoContext> {
+    let dir = match work_dir {
+        Some(dir) => dir.to_path_buf(),
         None => std::env::current_dir().context("get working directory")?,
     };
     let repo_root = PathBuf::from(
-        run_git_trimmed(&work_dir, &["rev-parse", "--show-toplevel"])
+        run_git_trimmed(&dir, &["rev-parse", "--show-toplevel"])
             .await
             .context("locate git repository")?,
     );
     let branch = run_git_trimmed(&repo_root, &["rev-parse", "--abbrev-ref", "HEAD"])
         .await
         .unwrap_or_else(|_| "HEAD".to_string());
-
     let workspace = resolve_workspace(&repo_root).await;
-    let project = non_empty(opts.project.as_deref()).map_or(workspace.project, str::to_string);
+    Ok(RepoContext {
+        repo_root,
+        branch,
+        project: workspace.project,
+        repo_full_name: workspace.repo_full_name,
+    })
+}
 
-    let refs = resolve_git_review_refs(&repo_root, opts).await?;
-    let head_arg = (!opts.working_tree).then_some(refs.head_sha.as_str());
+/// Collects a full-repository snapshot using an already-resolved [`RepoContext`].
+pub async fn collect_review_snapshot(
+    repo_ctx: RepoContext,
+    opts: &ReviewOptions,
+) -> Result<ReviewSnapshot> {
+    let refs = resolve_git_review_refs(&repo_ctx.repo_root, opts).await?;
     let GitRawAndNumstat { entries, numstats } =
-        run_git_raw_and_numstat(&repo_root, &refs.base_sha, head_arg).await?;
+        run_git_raw_and_numstat(&repo_ctx.repo_root, &refs.base_sha, &refs.head_sha).await?;
 
-    let untracked = if opts.working_tree {
-        let raw_untracked = run_git_bytes(
-            &repo_root,
-            &["ls-files", "--others", "--exclude-standard", "-z"],
-        )
-        .await
-        .context("git ls-files --others")?;
-        parse_git_null_list(&raw_untracked)
-    } else {
-        Vec::new()
-    };
-
-    if entries.is_empty() && untracked.is_empty() {
-        if !opts.working_tree && opts.range.is_none() {
-            let dirty = run_git_trimmed(&repo_root, &["status", "--porcelain"])
-                .await
-                .unwrap_or_default();
-            if !dirty.is_empty() {
-                bail!(
-                    "no committed changes ahead of {}; commit changes or pass --working-tree",
-                    refs.base_ref
-                );
-            }
+    if entries.is_empty() {
+        let dirty = run_git_trimmed(&repo_ctx.repo_root, &["status", "--porcelain"])
+            .await
+            .unwrap_or_default();
+        if !dirty.is_empty() {
+            bail!(
+                "no committed changes ahead of {}; commit your changes first",
+                refs.base_ref
+            );
         }
         bail!("no changes found against {}", refs.base_ref);
     }
 
-    let title = match non_empty(opts.title.as_deref()) {
-        Some(explicit) => explicit.to_string(),
-        None => {
-            match run_git_trimmed(&repo_root, &["log", "-1", "--format=%s", &refs.head_sha]).await {
-                Ok(subject) if !subject.is_empty() => subject,
-                _ if !branch.is_empty() => branch.clone(),
-                _ => "Code review".to_string(),
-            }
-        }
+    let title = match run_git_trimmed(
+        &repo_ctx.repo_root,
+        &["log", "-1", "--format=%s", &refs.head_sha],
+    )
+    .await
+    {
+        Ok(subject) if !subject.is_empty() => subject,
+        _ if !repo_ctx.branch.is_empty() => repo_ctx.branch.clone(),
+        _ => "Code review".to_string(),
     };
 
     // Collect `before/` first so large repositories do not exhaust budget before pre-change files.
     let before_result = collect_before_files(
-        &repo_root,
+        &repo_ctx.repo_root,
         &refs.base_sha,
         &entries,
         &numstats,
@@ -183,51 +162,34 @@ pub async fn collect_review_snapshot(opts: &ReviewOptions) -> Result<ReviewSnaps
         max_entries: MAX_SNAPSHOT_ENTRIES.saturating_sub(before_result.files.len()),
         max_total_bytes: MAX_SNAPSHOT_TOTAL_BYTES.saturating_sub(before_bytes),
     };
-    let repo_collection = if opts.working_tree {
-        collect_working_tree_repo_files(&repo_root, &untracked, repo_budget).await?
-    } else {
-        collect_commit_repo_files(&repo_root, &refs.head_sha, repo_budget).await?
-    };
+    let repo_collection =
+        collect_commit_repo_files(&repo_ctx.repo_root, &refs.head_sha, repo_budget).await?;
 
     let summary = assemble_changed_files(
         entries,
         &numstats,
         &before_result.omitted_by_path,
         &repo_collection.omitted_by_path,
-        &repo_collection.untracked_meta,
     );
 
-    let diff_patch = collect_diff_patch(
-        &repo_root,
-        &refs.base_sha,
-        head_arg,
-        &repo_collection.untracked_patches,
-        &summary.seen_changed,
-    )
-    .await?;
+    let diff_patch =
+        collect_diff_patch(&repo_ctx.repo_root, &refs.base_sha, &refs.head_sha).await?;
 
     let delta = match non_empty(opts.prior_head_sha.as_deref()) {
         Some(prior) => {
             collect_delta_changes(&DeltaInputs {
-                repo_root: &repo_root,
+                repo_root: &repo_ctx.repo_root,
                 prior_base_sha: non_empty(opts.prior_base_sha.as_deref()),
                 current_base_sha: &refs.base_sha,
                 prior_head_sha: prior,
-                head_sha: head_arg,
+                head_sha: &refs.head_sha,
                 repo_omitted: &repo_collection.omitted_by_path,
-                untracked_meta: &repo_collection.untracked_meta,
-                untracked_patches: &repo_collection.untracked_patches,
             })
             .await
         }
         None => DeltaCollection::default(),
     };
 
-    let snapshot_origin = if opts.working_tree {
-        SnapshotOrigin::WorkingTree
-    } else {
-        SnapshotOrigin::Commit
-    };
     let tracked_file_count = repo_collection.files.len();
     let skipped_repo_files = repo_collection.skipped_count;
 
@@ -237,7 +199,6 @@ pub async fn collect_review_snapshot(opts: &ReviewOptions) -> Result<ReviewSnaps
             base_sha: refs.base_sha.clone(),
             head_sha: refs.head_sha.clone(),
             prior_head_sha: delta.prior_head_sha,
-            snapshot_origin,
             changed_files: summary.changed_files,
             delta_changed_files: delta.changed_files,
             tracked_file_count,
@@ -250,14 +211,13 @@ pub async fn collect_review_snapshot(opts: &ReviewOptions) -> Result<ReviewSnaps
     };
 
     Ok(ReviewSnapshot {
-        project,
-        repo_full_name: workspace.repo_full_name,
+        project: repo_ctx.project,
+        repo_full_name: repo_ctx.repo_full_name,
         title,
-        branch,
+        branch: repo_ctx.branch,
         base_ref: refs.base_ref,
         base_sha: refs.base_sha,
         head_sha: refs.head_sha,
-        snapshot_origin,
         snapshot_input,
         file_count,
         added_lines: summary.added_lines,
@@ -268,9 +228,9 @@ pub async fn collect_review_snapshot(opts: &ReviewOptions) -> Result<ReviewSnaps
 async fn run_git_raw_and_numstat(
     repo_root: &Path,
     base_sha: &str,
-    head_sha: Option<&str>,
+    head_sha: &str,
 ) -> Result<GitRawAndNumstat> {
-    let mut raw_args = vec![
+    let raw_args = [
         "-c",
         "core.quotePath=false",
         "diff",
@@ -280,8 +240,9 @@ async fn run_git_raw_and_numstat(
         "--raw",
         "--no-abbrev",
         base_sha,
+        head_sha,
     ];
-    let mut numstat_args = vec![
+    let numstat_args = [
         "-c",
         "core.quotePath=false",
         "diff",
@@ -290,11 +251,8 @@ async fn run_git_raw_and_numstat(
         "-z",
         "--numstat",
         base_sha,
+        head_sha,
     ];
-    if let Some(head) = head_sha {
-        raw_args.push(head);
-        numstat_args.push(head);
-    }
     let raw_diff = run_git_bytes(repo_root, &raw_args)
         .await
         .context("git diff --raw")?;
@@ -316,15 +274,12 @@ fn assemble_changed_files(
     numstats: &HashMap<String, GitNumstatEntry>,
     before_omitted: &HashMap<String, String>,
     repo_omitted: &HashMap<String, String>,
-    untracked_meta: &[UntrackedFileMeta],
 ) -> ChangedFilesSummary {
-    let mut changed_files = Vec::with_capacity(entries.len() + untracked_meta.len());
-    let mut seen_changed = HashSet::with_capacity(entries.len());
+    let mut changed_files = Vec::with_capacity(entries.len());
     let mut added_lines = 0i32;
     let mut deleted_lines = 0i32;
 
     for entry in entries {
-        seen_changed.insert(entry.path.clone());
         let stat = numstats.get(&entry.path).copied().unwrap_or_default();
         let omitted_reason =
             if is_non_file_mode(&entry.old_mode) || is_non_file_mode(&entry.new_mode) {
@@ -352,24 +307,8 @@ fn assemble_changed_files(
         });
     }
 
-    for untracked_info in untracked_meta {
-        if seen_changed.contains(&untracked_info.path) {
-            continue;
-        }
-        added_lines = added_lines.saturating_add(untracked_info.added_lines);
-        changed_files.push(RevisionChangedFile {
-            path: untracked_info.path.clone(),
-            old_path: String::new(),
-            change_type: FileChangeType::Added,
-            added_lines: untracked_info.added_lines,
-            deleted_lines: 0,
-            omitted_reason: untracked_info.omitted_reason.clone(),
-        });
-    }
-
     ChangedFilesSummary {
         changed_files,
-        seen_changed,
         added_lines,
         deleted_lines,
     }
@@ -410,23 +349,9 @@ async fn collect_delta_changes(inputs: &DeltaInputs<'_>) -> DeltaCollection {
         return DeltaCollection::default();
     };
     let empty_before = HashMap::new();
-    let summary = assemble_changed_files(
-        entries,
-        &numstats,
-        &empty_before,
-        inputs.repo_omitted,
-        inputs.untracked_meta,
-    );
+    let summary = assemble_changed_files(entries, &numstats, &empty_before, inputs.repo_omitted);
 
-    let patch = match collect_diff_patch(
-        inputs.repo_root,
-        prior,
-        inputs.head_sha,
-        inputs.untracked_patches,
-        &summary.seen_changed,
-    )
-    .await
-    {
+    let patch = match collect_diff_patch(inputs.repo_root, prior, inputs.head_sha).await {
         Ok(patch) => patch,
         Err(err) => {
             eprintln!(
@@ -570,6 +495,8 @@ fn is_doc_or_config_path(raw: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use krakozhia_protocol::review::FileChangeType;
+
     use super::*;
 
     #[test]

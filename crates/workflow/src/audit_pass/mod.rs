@@ -8,12 +8,12 @@ use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
 use futures::future::join_all;
-use krakozhia_protocol::audit::{ReviewAuditRun, ReviewDepth, ReviewStep};
+use krakozhia_protocol::audit::{ReviewAuditRun, ReviewStep};
 use krakozhia_protocol::finding::{
     FindingVerificationStatus, ReviewFinding, ReviewFindingHumanDecision,
 };
 use krakozhia_protocol::temporal::{
-    AuditManifestGate, DeduplicateInput, DeduplicateOutcome, GeneralReviewInput, PlanReviewInput,
+    DeduplicateInput, DeduplicateOutcome, GeneralReviewInput, PlanReviewInput,
     ReviewActivityContext, SpecialistReviewInput, StepOutcome, VerifyBatchInput,
     VerifyBatchOutcome,
 };
@@ -136,24 +136,13 @@ pub(crate) fn build_verifier_batches(findings: &[ReviewFinding]) -> Vec<Verifier
         .collect()
 }
 
-fn should_use_general_fast_path(gate: &AuditManifestGate, depth: ReviewDepth) -> bool {
-    match depth {
-        ReviewDepth::Quick => true,
-        ReviewDepth::Standard => gate.tiny_diff,
-        ReviewDepth::Deep => false,
-    }
-}
-
 /// Runs Stage 1 Find, Stage 2 Deduplicate, Stage 3 Fan-Out Verify (waves of <=6), and Stage 4 Rank.
 pub(crate) async fn execute_audit_pass<O: AuditOps>(
     ops: &O,
     input: &AuditPassInput,
 ) -> AuditPassOutput {
     let ctx = &input.ctx;
-    let tracker = RefCell::new(PassRunTracker::new(
-        ctx.audit_id.clone(),
-        ctx.models.clone(),
-    ));
+    let tracker = RefCell::new(PassRunTracker::new(ctx.audit_id.clone()));
     let stage = run_review_stage(ops, ctx, &tracker).await;
     let cancelled = ops.is_cancelled() || stage.cancelled;
 
@@ -538,7 +527,7 @@ async fn run_review_stage<O: AuditOps>(
     ctx: &ReviewActivityContext,
     tracker: &RefCell<PassRunTracker>,
 ) -> ReviewStageResult {
-    if should_use_general_fast_path(&ctx.gate, ctx.depth) {
+    if ctx.gate.tiny_diff {
         return run_general_stage(ops, ctx, tracker).await;
     }
 
@@ -706,7 +695,6 @@ fn build_findings(
                 references: vf.references.clone(),
                 verification_status: FindingVerificationStatus::Pending,
                 verifier_note: String::new(),
-                dispute_note: String::new(),
                 human_decision: ReviewFindingHumanDecision::Pending,
                 fixed_in_revision: 0,
                 created_at: now,
