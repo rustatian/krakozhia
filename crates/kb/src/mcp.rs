@@ -3,9 +3,10 @@
 use std::sync::Arc;
 
 use krakozhia_protocol::kb::{
-    GetKbDocRequest, KbListDocsResponse, KbListProjectsResponse, KbSearchRequest,
-    ListKbDocsRequest, ListKbProjectsRequest, QueryKbBenchmarksRequest, RecordKbBenchmarkRequest,
-    SaveKbDocRequest, UpsertKbProjectRequest,
+    GetKbDocRequest, GetKbReviewRequest, KbListDocsResponse, KbListProjectsResponse,
+    KbReviewStatsRequest, KbSearchRequest, ListKbDocsRequest, ListKbProjectsRequest,
+    QueryKbBenchmarksRequest, RecordKbBenchmarkRequest, SaveKbDocRequest, SearchKbReviewsRequest,
+    UpsertKbProjectRequest,
 };
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
@@ -182,6 +183,39 @@ impl KbMcpServer {
         Parameters(req): Parameters<QueryKbBenchmarksRequest>,
     ) -> Result<CallToolResult, McpError> {
         tool_result(self.state.store.query_kb_benchmarks(&req).await)
+    }
+
+    #[tool(
+        name = "kb_get_review",
+        description = "Fetch the complete persisted history of a code review (revisions, audits, runs, findings, verifier notes, and disputes) by review_id."
+    )]
+    async fn kb_get_review(
+        &self,
+        Parameters(req): Parameters<GetKbReviewRequest>,
+    ) -> Result<CallToolResult, McpError> {
+        tool_result(self.state.store.get_kb_review(&req.review_id).await)
+    }
+
+    #[tool(
+        name = "kb_search_reviews",
+        description = "Search persisted review findings, verifier rejections, and dispute proofs using hybrid vector and lexical ranking with optional project, category, severity, verification_status, and node_key filters."
+    )]
+    async fn kb_search_reviews(
+        &self,
+        Parameters(req): Parameters<SearchKbReviewsRequest>,
+    ) -> Result<CallToolResult, McpError> {
+        tool_result(crate::search_reviews(&self.state.store, &self.state.embedder, &req).await)
+    }
+
+    #[tool(
+        name = "kb_review_stats",
+        description = "Compute code review resolution rate, verifier dismissal rate, dispute escape rate, and mean revisions to approval grouped by project, lens, category, and severity."
+    )]
+    async fn kb_review_stats(
+        &self,
+        Parameters(req): Parameters<KbReviewStatsRequest>,
+    ) -> Result<CallToolResult, McpError> {
+        tool_result(self.state.store.query_kb_review_stats(&req).await)
     }
 }
 

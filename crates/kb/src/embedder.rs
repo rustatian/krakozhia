@@ -204,7 +204,24 @@ impl GeminiEmbedder {
         doc_title: &str,
         chunks: &[MarkdownChunk],
     ) -> ChunkEmbedBatch {
-        if chunks.is_empty() {
+        let prompts: Vec<String> = chunks
+            .iter()
+            .map(|chunk| format_document_prompt(doc_title, &chunk.heading, &chunk.content))
+            .collect();
+        self.embed_prompts(&prompts, "chunks").await
+    }
+
+    /// Embeds arbitrary prepared texts with bounded concurrency while keeping input order.
+    pub(crate) async fn embed_texts(&self, texts: &[String]) -> ChunkEmbedBatch {
+        let prompts: Vec<String> = texts
+            .iter()
+            .map(|text| format_document_prompt("", "", text))
+            .collect();
+        self.embed_prompts(&prompts, "items").await
+    }
+
+    async fn embed_prompts(&self, prompts: &[String], item_label: &str) -> ChunkEmbedBatch {
+        if prompts.is_empty() {
             return ChunkEmbedBatch {
                 vectors: Vec::new(),
                 embedded_count: 0,
@@ -213,24 +230,22 @@ impl GeminiEmbedder {
         }
         let Some(api_key) = self.api_key.as_deref() else {
             return ChunkEmbedBatch {
-                vectors: vec![None; chunks.len()],
+                vectors: vec![None; prompts.len()],
                 embedded_count: 0,
                 warning: Some(MISSING_KEY_WARNING.to_string()),
             };
         };
 
-        let results: Vec<IndexedEmbedResult> = stream::iter(0..chunks.len())
+        let results: Vec<IndexedEmbedResult> = stream::iter(0..prompts.len())
             .map(|idx| async move {
-                let chunk = &chunks[idx];
-                let text = format_document_prompt(doc_title, &chunk.heading, &chunk.content);
-                let outcome = self.embed_text(api_key, &text).await;
+                let outcome = self.embed_text(api_key, &prompts[idx]).await;
                 IndexedEmbedResult { idx, outcome }
             })
             .buffer_unordered(EMBED_MAX_CONCURRENCY)
             .collect()
             .await;
 
-        let mut vectors = vec![None; chunks.len()];
+        let mut vectors = vec![None; prompts.len()];
         let mut embedded_count = 0usize;
         let mut failed_count = 0usize;
         let mut first_error: Option<FirstEmbedError> = None;
@@ -258,8 +273,8 @@ impl GeminiEmbedder {
 
         let warning = first_error.map(|err| {
             let summary = format!(
-                "{failed_count}/{} chunks failed to embed: {}",
-                chunks.len(),
+                "{failed_count}/{} {item_label} failed to embed: {}",
+                prompts.len(),
                 err.message
             );
             redact_warning(&summary, Some(api_key))

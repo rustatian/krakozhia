@@ -463,7 +463,7 @@ async fn kb_mcp_all_tools_reembed_skip_healthz_metrics_and_no_rest_routes() {
         .await;
     assert_eq!(rest_resp.status, StatusCode::NOT_FOUND);
 
-    // 1. tools/list exposes all 8 KB MCP tools.
+    // 1. tools/list exposes all 11 KB MCP tools.
     let list_resp = server.send(call_mcp(1, "tools/list", json!({}))).await;
     assert_eq!(list_resp.status, StatusCode::OK);
     let list_json = list_resp.json();
@@ -478,12 +478,15 @@ async fn kb_mcp_all_tools_reembed_skip_healthz_metrics_and_no_rest_routes() {
         tool_names,
         vec![
             "kb_get_doc",
+            "kb_get_review",
             "kb_list_docs",
             "kb_list_projects",
             "kb_query_benchmarks",
             "kb_record_benchmark",
+            "kb_review_stats",
             "kb_save_doc",
             "kb_search",
+            "kb_search_reviews",
             "kb_upsert_project",
         ]
     );

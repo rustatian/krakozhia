@@ -70,8 +70,10 @@ impl MetricsRegistry {
             let _ = writeln!(
                 out,
                 "krakozhia_records_total{{kind=\"kb_documents\"}} {}\n\
-                 krakozhia_records_total{{kind=\"kb_benchmarks\"}} {}",
-                st.kb_documents, st.kb_benchmarks
+                 krakozhia_records_total{{kind=\"kb_benchmarks\"}} {}\n\
+                 krakozhia_records_total{{kind=\"kb_reviews\"}} {}\n\
+                 krakozhia_records_total{{kind=\"kb_review_findings\"}} {}",
+                st.kb_documents, st.kb_benchmarks, st.kb_reviews, st.kb_review_findings
             );
         }
         out
