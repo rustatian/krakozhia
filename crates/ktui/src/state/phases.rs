@@ -5,13 +5,13 @@ use krakozhia_protocol::audit::{
 use super::guards::finding_matches_node_filter;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GraphColumn {
+pub struct PhaseGroup {
     pub label: &'static str,
-    pub nodes: Vec<GraphNodeView>,
+    pub nodes: Vec<PhaseNodeView>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GraphNodeView {
+pub struct PhaseNodeView {
     pub node_key: String,
     pub label: String,
     pub node_kind: ReviewAuditNodeKind,
@@ -21,31 +21,30 @@ pub struct GraphNodeView {
     pub raw_finding_count: i32,
     pub note: Option<String>,
     pub can_filter_findings: bool,
-    pub column: usize,
-    pub row: usize,
     pub started_at: Option<i64>,
     pub finished_at: Option<i64>,
 }
 
-/// Deterministic 4-stage column layout and summary counts for a Review Graph audit.
+/// Deterministic 4-stage phase grouping and summary counts for a review audit.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct GraphLayout {
-    pub columns: Vec<GraphColumn>,
+pub struct PhaseListLayout {
+    pub phases: Vec<PhaseGroup>,
     pub total_runs: usize,
     pub completed_runs: usize,
     pub running_runs: usize,
     pub failed_runs: usize,
     pub skipped_runs: usize,
     pub queued_runs: usize,
+    pub cancelled_runs: usize,
     pub raw_findings: i32,
 }
 
-impl GraphLayout {
-    /// Returns nodes flattened column by column.
-    pub fn flattened_nodes(&self) -> Vec<&GraphNodeView> {
+impl PhaseListLayout {
+    /// Returns nodes flattened in phase order.
+    pub fn flattened_nodes(&self) -> Vec<&PhaseNodeView> {
         let mut out = Vec::with_capacity(self.total_runs);
-        for col in &self.columns {
-            out.extend(&col.nodes);
+        for phase in &self.phases {
+            out.extend(&phase.nodes);
         }
         out
     }
@@ -105,7 +104,7 @@ fn node_status_note(run: &ReviewAuditRun) -> Option<String> {
     (!raw.is_empty()).then(|| raw.to_string())
 }
 
-fn column_label(bucket_idx: usize, nodes: &[GraphNodeView]) -> &'static str {
+fn phase_label(bucket_idx: usize, nodes: &[PhaseNodeView]) -> &'static str {
     match bucket_idx {
         0 => "Planner",
         2 => "Deduplicator",
@@ -120,10 +119,10 @@ fn column_label(bucket_idx: usize, nodes: &[GraphNodeView]) -> &'static str {
     }
 }
 
-/// Groups audit runs into Planner, Reviewers or Specialists, Deduplicator, and Verifiers columns.
-pub fn build_review_graph_layout(audit: &ReviewAuditDetailResponse) -> GraphLayout {
+/// Groups audit runs into Planner, Reviewers or Specialists, Deduplicator, and Verifiers phases.
+pub fn build_review_phase_list(audit: &ReviewAuditDetailResponse) -> PhaseListLayout {
     if audit.runs.is_empty() {
-        return GraphLayout::default();
+        return PhaseListLayout::default();
     }
 
     let mut buckets: [Vec<&ReviewAuditRun>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
@@ -131,7 +130,7 @@ pub fn build_review_graph_layout(audit: &ReviewAuditDetailResponse) -> GraphLayo
         buckets[stage_bucket(run.node_kind)].push(run);
     }
 
-    let mut layout = GraphLayout {
+    let mut layout = PhaseListLayout {
         total_runs: audit.runs.len(),
         ..Default::default()
     };
@@ -139,22 +138,21 @@ pub fn build_review_graph_layout(audit: &ReviewAuditDetailResponse) -> GraphLayo
         if bucket.is_empty() {
             continue;
         }
-        let col_index = layout.columns.len();
         let mut nodes = Vec::with_capacity(bucket.len());
-        for (row_index, run) in bucket.into_iter().enumerate() {
+        for run in bucket {
             match run.status {
                 ReviewAuditRunStatus::Completed => layout.completed_runs += 1,
                 ReviewAuditRunStatus::Running => layout.running_runs += 1,
                 ReviewAuditRunStatus::Failed => layout.failed_runs += 1,
                 ReviewAuditRunStatus::Skipped => layout.skipped_runs += 1,
                 ReviewAuditRunStatus::Queued => layout.queued_runs += 1,
-                ReviewAuditRunStatus::Cancelled => {}
+                ReviewAuditRunStatus::Cancelled => layout.cancelled_runs += 1,
             }
             let raw_count = effective_raw_finding_count(run, audit);
             if run.node_kind.is_reviewer() {
                 layout.raw_findings += raw_count;
             }
-            nodes.push(GraphNodeView {
+            nodes.push(PhaseNodeView {
                 node_key: run.node_key.trim().to_string(),
                 label: run_display_label(run).to_string(),
                 node_kind: run.node_kind,
@@ -165,14 +163,12 @@ pub fn build_review_graph_layout(audit: &ReviewAuditDetailResponse) -> GraphLayo
                 note: node_status_note(run),
                 can_filter_findings: run.status == ReviewAuditRunStatus::Completed
                     && run.node_kind.is_reviewer(),
-                column: col_index,
-                row: row_index,
                 started_at: run.started_at.map(|ts| ts.timestamp()),
                 finished_at: run.finished_at.map(|ts| ts.timestamp()),
             });
         }
-        let label = column_label(bucket_idx, &nodes);
-        layout.columns.push(GraphColumn { label, nodes });
+        let label = phase_label(bucket_idx, &nodes);
+        layout.phases.push(PhaseGroup { label, nodes });
     }
 
     layout
@@ -197,16 +193,16 @@ mod tests {
         }
     }
 
-    fn column_keys(layout: &GraphLayout) -> Vec<Vec<&str>> {
+    fn phase_keys(layout: &PhaseListLayout) -> Vec<Vec<&str>> {
         layout
-            .columns
+            .phases
             .iter()
-            .map(|col| col.nodes.iter().map(|n| n.node_key.as_str()).collect())
+            .map(|phase| phase.nodes.iter().map(|n| n.node_key.as_str()).collect())
             .collect()
     }
 
     #[test]
-    fn groups_runs_into_four_deterministic_stage_columns() {
+    fn groups_runs_into_four_deterministic_phases_and_counts_cancelled() {
         let mut sec = make_run(
             "correctness-security",
             ReviewAuditNodeKind::Specialist,
@@ -235,6 +231,11 @@ mod tests {
                     ReviewAuditRunStatus::Running,
                 ),
                 make_run(
+                    "verifier-2",
+                    ReviewAuditNodeKind::Verifier,
+                    ReviewAuditRunStatus::Cancelled,
+                ),
+                make_run(
                     "planner",
                     ReviewAuditNodeKind::Planner,
                     ReviewAuditRunStatus::Completed,
@@ -257,32 +258,48 @@ mod tests {
             ..Default::default()
         };
 
-        let layout = build_review_graph_layout(&audit);
+        let layout = build_review_phase_list(&audit);
         assert_eq!(
-            column_keys(&layout),
+            phase_keys(&layout),
             vec![
                 vec!["planner"],
                 vec!["correctness-security", "performance-systems"],
                 vec!["deduplicator"],
-                vec!["verifier-1"],
+                vec!["verifier-1", "verifier-2"],
             ]
         );
-        assert_eq!(layout.columns[0].label, "Planner");
-        assert_eq!(layout.columns[1].label, "Specialists");
-        assert_eq!(layout.columns[2].label, "Deduplicator");
-        assert_eq!(layout.columns[3].label, "Verifiers");
-        assert_eq!(layout.columns[1].nodes[0].raw_finding_count, 3);
-        assert_eq!(layout.columns[1].nodes[1].raw_finding_count, 2);
-        assert_eq!(layout.columns[2].nodes[0].raw_finding_count, 1);
-        assert_eq!(layout.columns[3].nodes[0].raw_finding_count, 2);
+        assert_eq!(layout.phases[0].label, "Planner");
+        assert_eq!(layout.phases[1].label, "Specialists");
+        assert_eq!(layout.phases[2].label, "Deduplicator");
+        assert_eq!(layout.phases[3].label, "Verifiers");
+        assert_eq!(layout.phases[1].nodes[0].raw_finding_count, 3);
+        assert_eq!(layout.phases[1].nodes[1].raw_finding_count, 2);
+        assert_eq!(layout.phases[2].nodes[0].raw_finding_count, 1);
+        assert_eq!(layout.phases[3].nodes[0].raw_finding_count, 2);
         assert_eq!(layout.raw_findings, 5);
+        assert_eq!(layout.cancelled_runs, 1);
+        assert_eq!(
+            layout
+                .flattened_nodes()
+                .iter()
+                .map(|n| n.node_key.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "planner",
+                "correctness-security",
+                "performance-systems",
+                "deduplicator",
+                "verifier-1",
+                "verifier-2",
+            ]
+        );
     }
 
     #[test]
-    fn tiny_diff_and_empty_runs_omit_empty_columns() {
+    fn tiny_diff_and_empty_runs_omit_empty_phases() {
         assert!(
-            build_review_graph_layout(&ReviewAuditDetailResponse::default())
-                .columns
+            build_review_phase_list(&ReviewAuditDetailResponse::default())
+                .phases
                 .is_empty()
         );
         let audit = ReviewAuditDetailResponse {
@@ -300,12 +317,12 @@ mod tests {
             ],
             ..Default::default()
         };
-        let layout = build_review_graph_layout(&audit);
+        let layout = build_review_phase_list(&audit);
         assert_eq!(
-            column_keys(&layout),
+            phase_keys(&layout),
             vec![vec!["general"], vec!["verifier-1"]]
         );
-        assert_eq!(layout.columns[0].label, "Reviewers");
-        assert_eq!(layout.columns[1].label, "Verifiers");
+        assert_eq!(layout.phases[0].label, "Reviewers");
+        assert_eq!(layout.phases[1].label, "Verifiers");
     }
 }

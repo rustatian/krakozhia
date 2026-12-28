@@ -509,7 +509,7 @@ fn react_to_new_review(
         && state
             .detail
             .as_ref()
-            .is_some_and(|d| d.active_tab == DetailTab::Graph)
+            .is_some_and(|d| d.active_tab == DetailTab::Phases)
         && !state.has_active_audit_for_current_review();
 
     if should_auto_switch {

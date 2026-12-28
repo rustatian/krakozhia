@@ -288,6 +288,67 @@ pub(super) const fn decision_badge(decision: ReviewFindingHumanDecision) -> Badg
     }
 }
 
+pub(super) const fn compact_severity_badge(severity: ReviewFindingSeverity) -> Badge {
+    let color = severity_badge(severity).color;
+    let label = match severity {
+        ReviewFindingSeverity::Critical => "C",
+        ReviewFindingSeverity::High => "H",
+        ReviewFindingSeverity::Medium => "M",
+        ReviewFindingSeverity::Low => "L",
+    };
+    Badge::new(label, color)
+}
+
+pub(super) const fn compact_verification_badge(status: FindingVerificationStatus) -> Badge {
+    let color = verification_badge(status).color;
+    let label = match status {
+        FindingVerificationStatus::Verified => "V",
+        FindingVerificationStatus::Unverified => "U",
+        FindingVerificationStatus::Disputed => "!",
+        FindingVerificationStatus::VerifierDismissed
+        | FindingVerificationStatus::HumanDismissed => "×",
+        FindingVerificationStatus::Pending => "·",
+    };
+    Badge::new(label, color)
+}
+
+pub(super) const fn compact_decision_badge(decision: ReviewFindingHumanDecision) -> Badge {
+    let color = decision_badge(decision).color;
+    let label = match decision {
+        ReviewFindingHumanDecision::Approved => "F",
+        ReviewFindingHumanDecision::Rejected => "S",
+        ReviewFindingHumanDecision::Pending => "P",
+    };
+    Badge::new(label, color)
+}
+
+/// Joins complete hint tokens that fit in `max_width`, truncating only if the first hint overflows.
+pub(super) fn join_fitting_hints(hints: &[&str], sep: &str, max_width: usize) -> String {
+    let Some((first, rest)) = hints.split_first() else {
+        return String::new();
+    };
+    if max_width == 0 {
+        return String::new();
+    }
+    let first_w = Span::raw(*first).width();
+    if first_w > max_width {
+        return truncate_display_width(first, max_width);
+    }
+    let sep_w = Span::raw(sep).width();
+    let mut out = String::from(*first);
+    let mut used_w = first_w;
+    for hint in rest {
+        let hint_w = Span::raw(*hint).width();
+        if used_w + sep_w + hint_w > max_width {
+            break;
+        }
+        out.push_str(sep);
+        out.push_str(hint);
+        used_w += sep_w + hint_w;
+    }
+    out
+}
+
 struct SpanSlice {
     span_idx: usize,
     start: usize,
@@ -1024,6 +1085,28 @@ mod tests {
         assert_eq!(
             wide_zw.iter().map(ToString::to_string).collect::<Vec<_>>(),
             vec!["日\u{200b}", "x"]
+        );
+    }
+
+    #[test]
+    fn join_fitting_hints_handles_empty_partial_exact_and_ultra_narrow() {
+        assert_eq!(join_fitting_hints(&[], "  ", 20), "");
+        assert_eq!(join_fitting_hints(&["j/k:Move", "q:Quit"], "  ", 0), "");
+        assert_eq!(
+            join_fitting_hints(&["j/k:Move", "Enter:Open", "q:Quit"], "  ", 20),
+            "j/k:Move  Enter:Open"
+        );
+        assert_eq!(
+            join_fitting_hints(&["j/k:Move", "q:Quit"], "  ", 16),
+            "j/k:Move  q:Quit"
+        );
+        assert_eq!(
+            join_fitting_hints(&["j/k:Move", "q:Quit"], "  ", 12),
+            "j/k:Move"
+        );
+        assert_eq!(
+            join_fitting_hints(&["Enter:Open", "q:Quit"], "  ", 6),
+            "Ent..."
         );
     }
 }

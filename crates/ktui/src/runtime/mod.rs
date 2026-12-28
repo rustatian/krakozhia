@@ -13,7 +13,7 @@ use krakozhia_protocol::review::{ReviewStatus, ReviewSummary};
 use krakozhia_protocol::temporal::ReviewWorkflowState;
 use krakozhia_protocol::temporal_client::{ReviewListScope, ReviewTemporalClient};
 use ktui::rex::{RexResumeToken, RexStatusReport};
-use ktui::state::{AnimClock, AppState, DetailState, Route};
+use ktui::state::{AnimClock, AppState, DetailState, ModalState, Route};
 use ktui::ui::{RenderCache, UiLayout, render_with_cache, warm_engine};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
@@ -117,6 +117,11 @@ pub(super) fn clamp_state_scrolls(state: &mut AppState, layout: &UiLayout) {
         if let Some(max_scroll) = layout.overview_max_scroll {
             detail_state.overview_scroll = detail_state.overview_scroll.min(max_scroll);
         }
+    }
+    if let Some(ModalState::Help { scroll }) = state.modal.as_mut()
+        && let Some(max_scroll) = layout.help_max_scroll
+    {
+        *scroll = (*scroll).min(max_scroll);
     }
 }
 
@@ -258,7 +263,7 @@ pub async fn run(
             maybe_ev = input_rx.recv() => {
                 match maybe_ev {
                     Some(Event::Key(key)) => {
-                        let effects = handle_key_event(&mut state, key);
+                        let effects = handle_key_event(&mut state, key, &last_layout);
                         if dispatch_effects(effects, &mut state, &mut ctx) {
                             break ExitReason::CleanQuit;
                         }
@@ -295,18 +300,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn clamp_state_scrolls_caps_findings_and_overview() {
+    fn clamp_state_scrolls_caps_findings_overview_and_help() {
         let layout = UiLayout {
             findings_detail_max_scroll: Some(12),
             overview_max_scroll: Some(6),
+            help_max_scroll: Some(4),
+            findings_single_pane: true,
         };
         let mut state = AppState::new();
         let mut detail = DetailState::new("rev_1");
         detail.detail_scroll = usize::MAX;
         detail.overview_scroll = usize::MAX;
         state.detail = Some(detail);
+        state.modal = Some(ModalState::Help { scroll: usize::MAX });
         clamp_state_scrolls(&mut state, &layout);
         assert_eq!(state.detail.as_ref().map(|d| d.detail_scroll), Some(12));
         assert_eq!(state.detail.as_ref().map(|d| d.overview_scroll), Some(6));
+        assert_eq!(state.modal, Some(ModalState::Help { scroll: 4 }));
     }
 }

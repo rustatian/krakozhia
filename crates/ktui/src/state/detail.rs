@@ -18,19 +18,27 @@ pub struct ActionableSendCounts {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum DetailTab {
     #[default]
-    Graph,
+    Phases,
     Findings,
     Overview,
 }
 
 impl DetailTab {
-    pub const ALL: [Self; 3] = [Self::Graph, Self::Findings, Self::Overview];
+    pub const ALL: [Self; 3] = [Self::Phases, Self::Findings, Self::Overview];
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Graph => "Graph",
+            Self::Phases => "Phases",
             Self::Findings => "Findings",
             Self::Overview => "Overview",
+        }
+    }
+
+    pub const fn compact_label(self) -> &'static str {
+        match self {
+            Self::Phases => "Phases",
+            Self::Findings => "Find",
+            Self::Overview => "Info",
         }
     }
 }
@@ -58,7 +66,7 @@ pub struct DetailState {
     pub detail: Option<ReviewDetail>,
     pub warnings: Vec<String>,
     pub selected_finding_index: usize,
-    pub selected_graph_node_index: usize,
+    pub selected_phase_node_index: usize,
     pub findings_node_filter: Option<String>,
     pub findings_pane: FindingsPane,
     pub show_hidden_findings: bool,
@@ -70,11 +78,11 @@ impl DetailState {
     pub fn new(review_id: impl Into<String>) -> Self {
         Self {
             review_id: review_id.into(),
-            active_tab: DetailTab::Graph,
+            active_tab: DetailTab::Phases,
             detail: None,
             warnings: Vec::new(),
             selected_finding_index: 0,
-            selected_graph_node_index: 0,
+            selected_phase_node_index: 0,
             findings_node_filter: None,
             findings_pane: FindingsPane::List,
             show_hidden_findings: false,

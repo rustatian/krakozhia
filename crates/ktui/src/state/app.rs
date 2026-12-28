@@ -61,7 +61,7 @@ pub struct ConfirmDismissFindingModal {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModalState {
-    Help,
+    Help { scroll: usize },
     Search { query: String },
     ConfirmSendQueue(Box<ConfirmSendQueueModal>),
     ConfirmDismissFinding(Box<ConfirmDismissFindingModal>),

@@ -4,9 +4,10 @@ use krakozhia_protocol::review::ReviewStatus;
 use ktui::state::{
     AppState, ConfirmDismissFindingModal, ConfirmSendQueueModal, DetailState, DetailTab,
     FindingsPane, InboxStatusFilter, ModalState, Route, SendQueueBlock, ToastLevel,
-    approve_summary_disabled_reason, build_review_graph_layout, dismiss_finding_disabled_reason,
+    approve_summary_disabled_reason, build_review_phase_list, dismiss_finding_disabled_reason,
     is_blocking_audit_status, send_queue_block_reason, sorted_actionable_finding_ids,
 };
+use ktui::ui::UiLayout;
 
 use super::RuntimeEffect;
 
@@ -42,7 +43,11 @@ fn step_scroll_offset(current: usize, key: KeyEvent) -> Option<usize> {
     Some(next)
 }
 
-pub(super) fn handle_key_event(state: &mut AppState, key: KeyEvent) -> Vec<RuntimeEffect> {
+pub(super) fn handle_key_event(
+    state: &mut AppState,
+    key: KeyEvent,
+    layout: &UiLayout,
+) -> Vec<RuntimeEffect> {
     let mut effects = Vec::new();
     if key.kind == KeyEventKind::Release {
         return effects;
@@ -63,13 +68,13 @@ pub(super) fn handle_key_event(state: &mut AppState, key: KeyEvent) -> Vec<Runti
         return effects;
     }
     if key.code == KeyCode::Char('?') {
-        state.modal = Some(ModalState::Help);
+        state.modal = Some(ModalState::Help { scroll: 0 });
         return effects;
     }
 
     match &state.route {
         Route::Inbox => handle_inbox_key(state, key, &mut effects),
-        Route::Detail { .. } => handle_detail_key(state, key, &mut effects),
+        Route::Detail { .. } => handle_detail_key(state, key, &mut effects, layout),
     }
     effects
 }
@@ -80,9 +85,14 @@ fn handle_modal_key(state: &mut AppState, key: KeyEvent, effects: &mut Vec<Runti
     };
 
     match modal {
-        ModalState::Help => match key.code {
+        ModalState::Help { scroll } => match key.code {
             KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('?') => {}
-            _ => state.modal = Some(ModalState::Help),
+            _ => {
+                let next_scroll = step_scroll_offset(scroll, key).unwrap_or(scroll);
+                state.modal = Some(ModalState::Help {
+                    scroll: next_scroll,
+                });
+            }
         },
         ModalState::Search { mut query } => match key.code {
             KeyCode::Esc => {
@@ -239,19 +249,32 @@ fn return_to_inbox(state: &mut AppState, effects: &mut Vec<RuntimeEffect>) {
     effects.push(RuntimeEffect::BackToInbox);
 }
 
-fn handle_detail_key(state: &mut AppState, key: KeyEvent, effects: &mut Vec<RuntimeEffect>) {
+fn handle_detail_key(
+    state: &mut AppState,
+    key: KeyEvent,
+    effects: &mut Vec<RuntimeEffect>,
+    layout: &UiLayout,
+) {
     match key.code {
         KeyCode::Char('r') => {
             effects.push(RuntimeEffect::RefreshNow);
             return;
         }
         KeyCode::Esc => {
+            if layout.findings_single_pane
+                && let Some(d) = state.detail.as_mut()
+                && d.active_tab == DetailTab::Findings
+                && d.findings_pane == FindingsPane::Detail
+            {
+                d.findings_pane = FindingsPane::List;
+                return;
+            }
             return_to_inbox(state, effects);
             return;
         }
         KeyCode::Char('1') => {
             if let Some(d) = state.detail.as_mut() {
-                d.select_tab(DetailTab::Graph);
+                d.select_tab(DetailTab::Phases);
             }
             return;
         }
@@ -273,15 +296,15 @@ fn handle_detail_key(state: &mut AppState, key: KeyEvent, effects: &mut Vec<Runt
     let tab = state
         .detail
         .as_ref()
-        .map_or(DetailTab::Graph, |d| d.active_tab);
+        .map_or(DetailTab::Phases, |d| d.active_tab);
     match tab {
-        DetailTab::Graph => handle_graph_key(state, key),
+        DetailTab::Phases => handle_phases_key(state, key),
         DetailTab::Findings => handle_findings_key(state, key),
         DetailTab::Overview => handle_overview_key(state, key),
     }
 }
 
-fn handle_graph_key(state: &mut AppState, key: KeyEvent) {
+fn handle_phases_key(state: &mut AppState, key: KeyEvent) {
     let Some(detail_state) = state.detail.as_mut() else {
         return;
     };
@@ -292,12 +315,12 @@ fn handle_graph_key(state: &mut AppState, key: KeyEvent) {
     else {
         return;
     };
-    let layout = build_review_graph_layout(audit);
+    let layout = build_review_phase_list(audit);
     let nodes = layout.flattened_nodes();
     if nodes.is_empty() {
         return;
     }
-    let idx = detail_state.selected_graph_node_index.min(nodes.len() - 1);
+    let idx = detail_state.selected_phase_node_index.min(nodes.len() - 1);
     let current = nodes[idx];
 
     if key.code == KeyCode::Enter {
@@ -318,26 +341,12 @@ fn handle_graph_key(state: &mut AppState, key: KeyEvent) {
     }
 
     let next_idx = match key.code {
-        KeyCode::Down | KeyCode::Char('j') => nodes
-            .iter()
-            .position(|n| n.column == current.column && n.row == current.row + 1),
-        KeyCode::Up | KeyCode::Char('k') => current.row.checked_sub(1).and_then(|row| {
-            nodes
-                .iter()
-                .position(|n| n.column == current.column && n.row == row)
-        }),
-        KeyCode::Right | KeyCode::Char('l') => nodes
-            .iter()
-            .position(|n| n.column > current.column && n.row == current.row)
-            .or_else(|| nodes.iter().position(|n| n.column > current.column)),
-        KeyCode::Left | KeyCode::Char('h') => nodes
-            .iter()
-            .rposition(|n| n.column < current.column && n.row == current.row)
-            .or_else(|| nodes.iter().rposition(|n| n.column < current.column)),
-        _ => None,
+        KeyCode::Char('g') => Some(0),
+        KeyCode::Char('G') => Some(nodes.len() - 1),
+        _ => step_list_index(idx, nodes.len(), key),
     };
     if let Some(next_idx) = next_idx {
-        detail_state.selected_graph_node_index = next_idx;
+        detail_state.selected_phase_node_index = next_idx;
     }
 }
 
@@ -446,6 +455,13 @@ fn handle_findings_key(state: &mut AppState, key: KeyEvent) {
             };
             match detail_state.findings_pane {
                 FindingsPane::List => {
+                    if key.code == KeyCode::Enter {
+                        if detail_state.selected_visible_finding().is_some() {
+                            detail_state.findings_pane = FindingsPane::Detail;
+                            detail_state.detail_scroll = 0;
+                        }
+                        return;
+                    }
                     let finding_count = detail_state.visible_findings_iter().count();
                     if let Some(next) =
                         step_list_index(detail_state.selected_finding_index, finding_count, key)
@@ -476,7 +492,8 @@ fn handle_overview_key(state: &mut AppState, key: KeyEvent) {
 #[cfg(test)]
 mod tests {
     use krakozhia_protocol::audit::{
-        ReviewAudit, ReviewAuditDetailResponse, ReviewAuditStatus, ReviewAuditSummary,
+        ReviewAudit, ReviewAuditDetailResponse, ReviewAuditNodeKind, ReviewAuditRun,
+        ReviewAuditRunStatus, ReviewAuditStatus, ReviewAuditSummary,
     };
     use krakozhia_protocol::finding::{FindingVerificationStatus, ReviewFinding};
     use krakozhia_protocol::review::{Review, ReviewDetail, ReviewSummary};
@@ -485,6 +502,18 @@ mod tests {
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn press(state: &mut AppState, code: KeyCode) -> Vec<RuntimeEffect> {
+        handle_key_event(state, key(code), &UiLayout::default())
+    }
+
+    fn press_with_layout(
+        state: &mut AppState,
+        code: KeyCode,
+        layout: &UiLayout,
+    ) -> Vec<RuntimeEffect> {
+        handle_key_event(state, key(code), layout)
     }
 
     fn make_finding(id: i64, verification_status: FindingVerificationStatus) -> ReviewFinding {
@@ -549,7 +578,7 @@ mod tests {
                 .push(make_finding(79, FindingVerificationStatus::Disputed));
         }
 
-        assert!(handle_key_event(&mut state, key(KeyCode::Char('S'))).is_empty());
+        assert!(press(&mut state, KeyCode::Char('S')).is_empty());
         assert_eq!(
             state.modal,
             Some(ModalState::ConfirmSendQueue(Box::new(
@@ -563,7 +592,7 @@ mod tests {
             )))
         );
         assert_eq!(
-            handle_key_event(&mut state, key(KeyCode::Enter)),
+            press(&mut state, KeyCode::Enter),
             vec![RuntimeEffect::SendQueue {
                 review_id: "rev_1".to_string(),
                 audit_id: "aud_1".to_string(),
@@ -572,7 +601,7 @@ mod tests {
         );
         assert!(state.modal.is_none());
 
-        assert!(handle_key_event(&mut state, key(KeyCode::Char('d'))).is_empty());
+        assert!(press(&mut state, KeyCode::Char('d')).is_empty());
         assert_eq!(
             state.modal,
             Some(ModalState::ConfirmDismissFinding(Box::new(
@@ -585,7 +614,7 @@ mod tests {
             )))
         );
         assert_eq!(
-            handle_key_event(&mut state, key(KeyCode::Char('y'))),
+            press(&mut state, KeyCode::Char('y')),
             vec![RuntimeEffect::DismissFinding {
                 review_id: "rev_1".to_string(),
                 audit_id: "aud_1".to_string(),
@@ -623,25 +652,25 @@ mod tests {
             }),
         );
         assert_eq!(
-            handle_key_event(&mut running, key(KeyCode::Char('x'))),
+            press(&mut running, KeyCode::Char('x')),
             vec![RuntimeEffect::CancelAudit {
                 review_id: "rev_1".to_string(),
                 audit_id: "aud_9".to_string(),
             }]
         );
 
-        assert!(handle_key_event(&mut running, key(KeyCode::Char('A'))).is_empty());
-        assert!(handle_key_event(&mut running, key(KeyCode::Char('D'))).is_empty());
+        assert!(press(&mut running, KeyCode::Char('A')).is_empty());
+        assert!(press(&mut running, KeyCode::Char('D')).is_empty());
         assert!(running.modal.is_none());
         assert!(running.toast.is_none());
 
         let mut closed = make_inbox(ReviewStatus::Approved, None);
         closed.inbox.set_status_filter(InboxStatusFilter::Approved);
-        assert!(handle_key_event(&mut closed, key(KeyCode::Char('A'))).is_empty());
-        assert!(handle_key_event(&mut closed, key(KeyCode::Char('D'))).is_empty());
+        assert!(press(&mut closed, KeyCode::Char('A')).is_empty());
+        assert!(press(&mut closed, KeyCode::Char('D')).is_empty());
         assert!(closed.modal.is_none());
         assert!(closed.toast.is_none());
-        assert!(handle_key_event(&mut closed, key(KeyCode::Char('a'))).is_empty());
+        assert!(press(&mut closed, KeyCode::Char('a')).is_empty());
         assert!(
             closed
                 .toast
@@ -650,48 +679,163 @@ mod tests {
         );
 
         let mut tabs = make_inbox(ReviewStatus::Open, None);
-        assert!(handle_key_event(&mut tabs, key(KeyCode::Tab)).is_empty());
+        assert!(press(&mut tabs, KeyCode::Tab).is_empty());
         assert_eq!(tabs.inbox.status_filter, InboxStatusFilter::Open);
-        assert!(handle_key_event(&mut tabs, key(KeyCode::Tab)).is_empty());
+        assert!(press(&mut tabs, KeyCode::Tab).is_empty());
         assert_eq!(tabs.inbox.status_filter, InboxStatusFilter::Changes);
         assert_eq!(
-            handle_key_event(&mut tabs, key(KeyCode::Tab)),
+            press(&mut tabs, KeyCode::Tab),
             vec![RuntimeEffect::RefreshCompleted]
         );
         assert_eq!(tabs.inbox.status_filter, InboxStatusFilter::Approved);
         assert_eq!(
-            handle_key_event(&mut tabs, key(KeyCode::Tab)),
+            press(&mut tabs, KeyCode::Tab),
             vec![RuntimeEffect::RefreshCompleted]
         );
         assert_eq!(tabs.inbox.status_filter, InboxStatusFilter::All);
-        assert!(handle_key_event(&mut tabs, key(KeyCode::Tab)).is_empty());
+        assert!(press(&mut tabs, KeyCode::Tab).is_empty());
         assert_eq!(tabs.inbox.status_filter, InboxStatusFilter::Active);
     }
 
     #[test]
     fn detail_tabs_and_overview_scroll_work_without_removed_design_doc_key() {
         let mut state = state_with_findings(ReviewStatus::Open, None);
-        let _ = handle_key_event(&mut state, key(KeyCode::Char('1')));
+        let _ = press(&mut state, KeyCode::Char('1'));
         assert_eq!(
             state.detail.as_ref().map(|d| d.active_tab),
-            Some(DetailTab::Graph)
+            Some(DetailTab::Phases)
         );
-        let _ = handle_key_event(&mut state, key(KeyCode::Char('3')));
+        let _ = press(&mut state, KeyCode::Char('3'));
         assert_eq!(
             state.detail.as_ref().map(|d| d.active_tab),
             Some(DetailTab::Overview)
         );
-        let _ = handle_key_event(&mut state, key(KeyCode::Char('d')));
+        let _ = press(&mut state, KeyCode::Char('d'));
         assert!(state.modal.is_none());
 
-        let _ = handle_key_event(&mut state, key(KeyCode::Char('j')));
+        let _ = press(&mut state, KeyCode::Char('j'));
         assert_eq!(state.detail.as_ref().map(|d| d.overview_scroll), Some(1));
-        let _ = handle_key_event(&mut state, key(KeyCode::Char('G')));
+        let _ = press(&mut state, KeyCode::Char('G'));
         assert_eq!(
             state.detail.as_ref().map(|d| d.overview_scroll),
             Some(usize::MAX)
         );
-        let _ = handle_key_event(&mut state, key(KeyCode::Char('g')));
+        let _ = press(&mut state, KeyCode::Char('g'));
         assert_eq!(state.detail.as_ref().map(|d| d.overview_scroll), Some(0));
+    }
+
+    #[test]
+    fn phases_list_navigation_and_enter_filter_findings() {
+        let mut state =
+            state_with_findings(ReviewStatus::Open, Some(ReviewAuditStatus::AwaitingHuman));
+        if let Some(audit) = state
+            .detail
+            .as_mut()
+            .and_then(|d| d.detail.as_mut())
+            .and_then(|d| d.latest_audit.as_mut())
+        {
+            audit.runs = vec![
+                ReviewAuditRun {
+                    node_key: "planner".to_string(),
+                    node_kind: ReviewAuditNodeKind::Planner,
+                    status: ReviewAuditRunStatus::Completed,
+                    ..Default::default()
+                },
+                ReviewAuditRun {
+                    node_key: "general".to_string(),
+                    node_kind: ReviewAuditNodeKind::Reviewer,
+                    status: ReviewAuditRunStatus::Completed,
+                    ..Default::default()
+                },
+                ReviewAuditRun {
+                    node_key: "verifier-1".to_string(),
+                    node_kind: ReviewAuditNodeKind::Verifier,
+                    status: ReviewAuditRunStatus::Completed,
+                    ..Default::default()
+                },
+            ];
+        }
+        let _ = press(&mut state, KeyCode::Char('1'));
+        let _ = press(&mut state, KeyCode::Char('j'));
+        assert_eq!(
+            state.detail.as_ref().map(|d| d.selected_phase_node_index),
+            Some(1)
+        );
+        let _ = press(&mut state, KeyCode::Char('G'));
+        assert_eq!(
+            state.detail.as_ref().map(|d| d.selected_phase_node_index),
+            Some(2)
+        );
+        let _ = press(&mut state, KeyCode::Char('g'));
+        assert_eq!(
+            state.detail.as_ref().map(|d| d.selected_phase_node_index),
+            Some(0)
+        );
+        let _ = press(&mut state, KeyCode::Char('j'));
+        let _ = press(&mut state, KeyCode::Enter);
+        assert_eq!(
+            state.detail.as_ref().map(|d| d.active_tab),
+            Some(DetailTab::Findings)
+        );
+        assert_eq!(
+            state
+                .detail
+                .as_ref()
+                .and_then(|d| d.findings_node_filter.as_deref()),
+            Some("general")
+        );
+    }
+
+    #[test]
+    fn findings_single_pane_enter_and_esc_navigation_and_help_scroll() {
+        let single_layout = UiLayout {
+            findings_single_pane: true,
+            ..Default::default()
+        };
+        let mut state =
+            state_with_findings(ReviewStatus::Open, Some(ReviewAuditStatus::AwaitingHuman));
+        assert!(press_with_layout(&mut state, KeyCode::Enter, &single_layout).is_empty());
+        assert_eq!(
+            state.detail.as_ref().map(|d| d.findings_pane),
+            Some(FindingsPane::Detail)
+        );
+        assert!(press_with_layout(&mut state, KeyCode::Esc, &single_layout).is_empty());
+        assert_eq!(
+            state.detail.as_ref().map(|d| d.findings_pane),
+            Some(FindingsPane::List)
+        );
+        assert!(matches!(state.route, Route::Detail { .. }));
+        assert_eq!(
+            press_with_layout(&mut state, KeyCode::Esc, &single_layout),
+            vec![RuntimeEffect::BackToInbox]
+        );
+        assert_eq!(state.route, Route::Inbox);
+
+        let mut split_state =
+            state_with_findings(ReviewStatus::Open, Some(ReviewAuditStatus::AwaitingHuman));
+        let _ = press(&mut split_state, KeyCode::Enter);
+        assert_eq!(
+            split_state.detail.as_ref().map(|d| d.findings_pane),
+            Some(FindingsPane::Detail)
+        );
+        assert_eq!(
+            press(&mut split_state, KeyCode::Esc),
+            vec![RuntimeEffect::BackToInbox]
+        );
+
+        let mut help_state = AppState::new();
+        let _ = press(&mut help_state, KeyCode::Char('?'));
+        assert_eq!(help_state.modal, Some(ModalState::Help { scroll: 0 }));
+        let _ = press(&mut help_state, KeyCode::Char('j'));
+        assert_eq!(help_state.modal, Some(ModalState::Help { scroll: 1 }));
+        let _ = press(&mut help_state, KeyCode::Char('G'));
+        assert_eq!(
+            help_state.modal,
+            Some(ModalState::Help { scroll: usize::MAX })
+        );
+        let _ = press(&mut help_state, KeyCode::Char('g'));
+        assert_eq!(help_state.modal, Some(ModalState::Help { scroll: 0 }));
+        let _ = press(&mut help_state, KeyCode::Esc);
+        assert!(help_state.modal.is_none());
     }
 }

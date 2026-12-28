@@ -1,11 +1,11 @@
 mod findings;
-mod graph;
 mod header;
 mod highlight;
 mod inbox;
 mod markdown;
 mod modals;
 mod overview;
+mod phases;
 mod theme;
 
 pub use highlight::warm_engine;
@@ -13,16 +13,42 @@ pub use theme::sanitize_terminal_text;
 
 use chrono::{DateTime, Utc};
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Direction, Layout, Margin, Rect};
+use ratatui::layout::{Alignment, Constraint, Direction, Layout, Margin, Rect};
 use ratatui::text::Line;
+use ratatui::widgets::Paragraph;
 
 use crate::state::{AppState, DetailTab, Route};
 
-/// Maximum scroll bounds from `ui::render` for clamping scroll offsets.
+pub(super) const MIN_RENDER_WIDTH: u16 = 20;
+pub(super) const MIN_RENDER_HEIGHT: u16 = 8;
+pub(super) const COMPACT_MAX_WIDTH: u16 = 60;
+pub(super) const COMPACT_MAX_HEIGHT: u16 = 18;
+pub(super) const WIDE_MIN_WIDTH: u16 = 110;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LayoutTier {
+    Compact,
+    Medium,
+    Wide,
+}
+
+impl LayoutTier {
+    pub(super) const fn from_width(width: u16) -> Self {
+        match width {
+            ..COMPACT_MAX_WIDTH => Self::Compact,
+            COMPACT_MAX_WIDTH..WIDE_MIN_WIDTH => Self::Medium,
+            WIDE_MIN_WIDTH.. => Self::Wide,
+        }
+    }
+}
+
+/// Maximum scroll bounds and layout flags from `ui::render`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct UiLayout {
     pub findings_detail_max_scroll: Option<usize>,
     pub overview_max_scroll: Option<usize>,
+    pub help_max_scroll: Option<usize>,
+    pub findings_single_pane: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -189,6 +215,40 @@ pub fn render_with_cache(
         ratatui::widgets::Block::default().style(theme::base_style()),
         area,
     );
+    if area.width < MIN_RENDER_WIDTH || area.height < MIN_RENDER_HEIGHT {
+        let lines = if area.height >= 2 {
+            vec![
+                Line::from(theme::truncate_display_width(
+                    "Terminal too small",
+                    usize::from(area.width),
+                )),
+                Line::from(theme::truncate_display_width(
+                    "(min 20x8)",
+                    usize::from(area.width),
+                )),
+            ]
+        } else {
+            vec![Line::from(theme::truncate_display_width(
+                "Too small (20x8)",
+                usize::from(area.width),
+            ))]
+        };
+        let content_h = lines.len() as u16;
+        let top_pad = area.height.saturating_sub(content_h) / 2;
+        let notice_area = Rect::new(
+            area.x,
+            area.y.saturating_add(top_pad),
+            area.width,
+            content_h,
+        );
+        frame.render_widget(
+            Paragraph::new(lines)
+                .style(theme::muted_style())
+                .alignment(Alignment::Center),
+            notice_area,
+        );
+        return layout;
+    }
 
     match &state.route {
         Route::Inbox => {
@@ -197,7 +257,7 @@ pub fn render_with_cache(
                 .constraints([Constraint::Min(1), Constraint::Length(1)])
                 .split(area);
             inbox::render_inbox(frame, chunks[0], state);
-            header::render_footer(frame, chunks[1], state);
+            header::render_footer(frame, chunks[1], state, false);
         }
         Route::Detail { .. } => {
             struct DetailAreas {
@@ -245,15 +305,16 @@ pub fn render_with_cache(
             let active_tab = state
                 .detail
                 .as_ref()
-                .map_or(DetailTab::Graph, |d| d.active_tab);
+                .map_or(DetailTab::Phases, |d| d.active_tab);
             match active_tab {
-                DetailTab::Graph => graph::render_graph(frame, body, state),
+                DetailTab::Phases => phases::render_phases(frame, body, state),
                 DetailTab::Findings => {
                     findings::render_findings(
                         frame,
                         body,
                         state,
                         &mut layout.findings_detail_max_scroll,
+                        &mut layout.findings_single_pane,
                         cache,
                     );
                 }
@@ -267,11 +328,11 @@ pub fn render_with_cache(
                     );
                 }
             }
-            header::render_footer(frame, areas.footer, state);
+            header::render_footer(frame, areas.footer, state, layout.findings_single_pane);
         }
     }
 
-    modals::render_modal(frame, area, state);
+    modals::render_modal(frame, area, state, &mut layout.help_max_scroll);
     layout
 }
 

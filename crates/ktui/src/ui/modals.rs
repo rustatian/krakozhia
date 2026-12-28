@@ -8,19 +8,26 @@ use crate::state::{AppState, ModalState};
 
 use super::theme::{
     FG_ACCENT, FG_ERROR, FG_SUCCESS, FG_WARNING, focused_border_style, muted_style, panel_style,
-    render_scrolled_lines, sanitize_terminal_text, wrap_styled_lines,
+    render_scrolled_lines, render_vertical_scrollbar, sanitize_terminal_text, scroll_title_suffix,
+    wrap_styled_lines,
 };
 
-pub(super) fn render_modal(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
+pub(super) fn render_modal(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &AppState,
+    help_max_scroll: &mut Option<usize>,
+) {
+    *help_max_scroll = None;
     let Some(modal) = state.modal.as_ref() else {
         return;
     };
-    if area.width < 16 || area.height < 7 {
+    if area.width < 16 || area.height < 5 {
         return;
     }
 
     match modal {
-        ModalState::Help => render_help(frame, area),
+        ModalState::Help { scroll } => render_help(frame, area, *scroll, help_max_scroll),
         ModalState::Search { query } => render_search(frame, area, query),
         ModalState::ConfirmSendQueue(payload) => render_confirm_send_queue(
             frame,
@@ -68,19 +75,45 @@ fn render_popup_block(frame: &mut Frame<'_>, popup: Rect, title: &str) -> Rect {
     inner
 }
 
-fn modal_frame(
+fn render_centered_lines_popup(
     frame: &mut Frame<'_>,
     area: Rect,
-    percent_x: u16,
-    percent_y: u16,
     title: &str,
-) -> Rect {
-    let popup = centered_rect(percent_x, percent_y, area);
-    render_popup_block(frame, popup, title)
+    min_width: u16,
+    lines: Vec<Line<'static>>,
+) {
+    let popup_w = (area.width.saturating_mul(64) / 100)
+        .max(min_width)
+        .min(area.width);
+    let inner_w = popup_w.saturating_sub(2).max(1);
+    let mut wrapped = wrap_styled_lines(lines, inner_w);
+    let max_inner_h = area.height.saturating_sub(2);
+    if wrapped.len() > usize::from(max_inner_h) {
+        wrapped.retain(|line| !line.spans.is_empty());
+    }
+    let popup_h = (wrapped.len() as u16).saturating_add(2).min(area.height);
+    let x = area
+        .x
+        .saturating_add(area.width.saturating_sub(popup_w) / 2);
+    let y = area
+        .y
+        .saturating_add(area.height.saturating_sub(popup_h) / 2);
+    let inner = render_popup_block(frame, Rect::new(x, y, popup_w, popup_h), title);
+    render_scrolled_lines(frame, inner, &wrapped, 0);
 }
 
-fn render_help(frame: &mut Frame<'_>, area: Rect) {
-    let inner = modal_frame(frame, area, 96, 92, "Keybindings");
+fn render_help(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    scroll: usize,
+    help_max_scroll: &mut Option<usize>,
+) {
+    let popup = centered_rect(96, 92, area);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(focused_border_style())
+        .style(panel_style());
+    let inner = block.inner(popup);
     let heading = |title| {
         Line::from(Span::styled(
             title,
@@ -98,11 +131,12 @@ fn render_help(frame: &mut Frame<'_>, area: Rect) {
         Line::from("  a: Approve   x: Cancel"),
     ];
     let right = vec![
-        heading("1:Graph"),
-        Line::from("  hjkl/Arrows: Select node"),
+        heading("1:Phases"),
+        Line::from("  j/k/Arrows: Select node"),
         Line::from("  Enter: Filter Findings"),
         Line::default(),
         heading("2:Findings"),
+        Line::from("  Enter: Open  Esc: Back"),
         Line::from("  Tab: Pane  S: Send Queue"),
         Line::from("  d: Dismiss  h: Hidden  c: Clear"),
         Line::default(),
@@ -112,25 +146,49 @@ fn render_help(frame: &mut Frame<'_>, area: Rect) {
         heading("Modals"),
         Line::from("  Esc: Close"),
     ];
-    let cols = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
-        .split(inner);
-    frame.render_widget(Paragraph::new(left).wrap(Wrap { trim: false }), cols[0]);
-    frame.render_widget(Paragraph::new(right).wrap(Wrap { trim: false }), cols[1]);
+
+    frame.render_widget(Clear, popup);
+    if inner.width >= 68 && inner.height >= 16 {
+        *help_max_scroll = Some(0);
+        frame.render_widget(block.title(" Keybindings "), popup);
+        let cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+            .split(inner);
+        frame.render_widget(Paragraph::new(left).wrap(Wrap { trim: false }), cols[0]);
+        frame.render_widget(Paragraph::new(right).wrap(Wrap { trim: false }), cols[1]);
+        return;
+    }
+
+    let mut lines = left;
+    lines.push(Line::default());
+    lines.extend(right);
+    let wrapped = wrap_styled_lines(lines, inner.width);
+    let max_scroll = wrapped.len().saturating_sub(usize::from(inner.height));
+    let clamped = scroll.min(max_scroll);
+    *help_max_scroll = Some(max_scroll);
+    let title = format!(" Keybindings{} ", scroll_title_suffix(clamped, max_scroll));
+    frame.render_widget(block.title(title), popup);
+    render_scrolled_lines(frame, inner, &wrapped, clamped);
+    render_vertical_scrollbar(frame, popup, clamped, max_scroll);
 }
 
 fn render_search(frame: &mut Frame<'_>, area: Rect, query: &str) {
-    let inner = modal_frame(frame, area, 56, 26, "Filter Reviews");
+    let popup_w = (area.width.saturating_mul(64) / 100)
+        .max(40)
+        .min(area.width);
+    let inner_w = popup_w.saturating_sub(2).max(1);
+    let controls = if inner_w < 28 {
+        "[Enter] [Esc]"
+    } else {
+        "[Enter: Apply]   [Esc: Clear]"
+    };
     let lines = vec![
         Line::from(format!("/{}_", sanitize_terminal_text(query))),
         Line::default(),
-        Line::from(Span::styled(
-            "[Enter: Apply]   [Esc: Clear/Close]",
-            muted_style(),
-        )),
+        Line::from(Span::styled(controls, muted_style())),
     ];
-    frame.render_widget(Paragraph::new(lines), inner);
+    render_centered_lines_popup(frame, area, "Filter Reviews", 40, lines);
 }
 
 fn render_confirm_send_queue(
@@ -140,20 +198,22 @@ fn render_confirm_send_queue(
     unverified_count: usize,
     disputed_count: usize,
 ) {
-    let prompt_line = Line::from(Span::styled(
-        format!("Send {actionable_count} finding(s) to the agent?"),
-        Style::new().fg(FG_SUCCESS).add_modifier(Modifier::BOLD),
-    ));
-    let controls_line = Line::from(Span::styled(
-        "[y / Enter: Send]   [n / Esc: Cancel]",
-        muted_style(),
-    ));
-
     let popup_w = (area.width.saturating_mul(64) / 100)
         .max(52)
         .min(area.width);
     let inner_w = popup_w.saturating_sub(2).max(1);
-    let mut lines = vec![prompt_line, Line::default()];
+    let controls = if inner_w < 38 {
+        "[y/Enter] [n/Esc]"
+    } else {
+        "[y / Enter: Send]   [n / Esc: Cancel]"
+    };
+    let mut lines = vec![
+        Line::from(Span::styled(
+            format!("Send {actionable_count} finding(s) to the agent?"),
+            Style::new().fg(FG_SUCCESS).add_modifier(Modifier::BOLD),
+        )),
+        Line::default(),
+    ];
     if unverified_count > 0 {
         lines.push(Line::from(Span::styled(
             format!("Note: {unverified_count} unverified finding(s) included."),
@@ -169,21 +229,8 @@ fn render_confirm_send_queue(
     if unverified_count > 0 || disputed_count > 0 {
         lines.push(Line::default());
     }
-    lines.push(controls_line);
-    let mut lines = wrap_styled_lines(lines, inner_w);
-    let max_inner_h = area.height.saturating_sub(2);
-    if lines.len() > usize::from(max_inner_h) {
-        lines.retain(|line| !line.spans.is_empty());
-    }
-    let popup_h = (lines.len() as u16).saturating_add(2).min(area.height);
-    let x = area
-        .x
-        .saturating_add(area.width.saturating_sub(popup_w) / 2);
-    let y = area
-        .y
-        .saturating_add(area.height.saturating_sub(popup_h) / 2);
-    let inner = render_popup_block(frame, Rect::new(x, y, popup_w, popup_h), "Send Fix Queue");
-    render_scrolled_lines(frame, inner, &lines, 0);
+    lines.push(Line::from(Span::styled(controls, muted_style())));
+    render_centered_lines_popup(frame, area, "Send Fix Queue", 52, lines);
 }
 
 fn render_confirm_dismiss_finding(
@@ -192,33 +239,23 @@ fn render_confirm_dismiss_finding(
     finding_id: i64,
     finding_title: &str,
 ) {
-    let prompt_line = Line::from(Span::styled(
-        format!("Dismiss finding #{finding_id}?"),
-        Style::new().fg(FG_WARNING).add_modifier(Modifier::BOLD),
-    ));
-    let title_line = Line::from(sanitize_terminal_text(finding_title));
-    let controls_line = Line::from(Span::styled(
-        "[y / Enter: Dismiss]   [n / Esc: Cancel]",
-        muted_style(),
-    ));
-
     let popup_w = (area.width.saturating_mul(64) / 100)
         .max(48)
         .min(area.width);
     let inner_w = popup_w.saturating_sub(2).max(1);
-    let mut lines = vec![prompt_line, title_line, Line::default(), controls_line];
-    lines = wrap_styled_lines(lines, inner_w);
-    let max_inner_h = area.height.saturating_sub(2);
-    if lines.len() > usize::from(max_inner_h) {
-        lines.retain(|line| !line.spans.is_empty());
-    }
-    let popup_h = (lines.len() as u16).saturating_add(2).min(area.height);
-    let x = area
-        .x
-        .saturating_add(area.width.saturating_sub(popup_w) / 2);
-    let y = area
-        .y
-        .saturating_add(area.height.saturating_sub(popup_h) / 2);
-    let inner = render_popup_block(frame, Rect::new(x, y, popup_w, popup_h), "Dismiss Finding");
-    render_scrolled_lines(frame, inner, &lines, 0);
+    let controls = if inner_w < 38 {
+        "[y/Enter] [n/Esc]"
+    } else {
+        "[y / Enter: Dismiss]   [n / Esc: Cancel]"
+    };
+    let lines = vec![
+        Line::from(Span::styled(
+            format!("Dismiss finding #{finding_id}?"),
+            Style::new().fg(FG_WARNING).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(sanitize_terminal_text(finding_title)),
+        Line::default(),
+        Line::from(Span::styled(controls, muted_style())),
+    ];
+    render_centered_lines_popup(frame, area, "Dismiss Finding", 48, lines);
 }

@@ -565,10 +565,10 @@ fn inbox_project_column_edge_cases() {
 }
 
 #[test]
-fn graph_renders_four_stages_and_surfaces_failed_audit_error() {
+fn phases_render_four_stages_and_surface_failed_audit_error() {
     let mut state = sample_detail_state();
     if let Some(detail) = state.detail.as_mut() {
-        detail.selected_graph_node_index = 1;
+        detail.selected_phase_node_index = 1;
     }
     let text = buffer_text(&render_frame(&state, 160, 45).buf);
     assert!(text.contains("Planner"));
@@ -578,7 +578,7 @@ fn graph_renders_four_stages_and_surfaces_failed_audit_error() {
     assert!(text.contains("7s"));
     assert!(text.contains("skills:code-security,rust-c-rules"));
     assert!(text.contains(SPINNER_FRAMES[0]));
-    for removed in ["effort:", "[legacy]", "[cycle]"] {
+    for removed in ["effort:", "[legacy]", "[cycle]", "┏", "┓", "┗", "┛"] {
         assert!(!text.contains(removed), "unexpected '{removed}':\n{text}");
     }
 
@@ -673,7 +673,7 @@ fn findings_and_overview_render_markdown_scroll_and_hidden_toggle() {
 fn modals_and_escape_sanitization_render_cleanly() {
     let mut state = sample_detail_state();
     let cases = [
-        ("help", ModalState::Help, "Keybindings"),
+        ("help", ModalState::Help { scroll: 0 }, "Keybindings"),
         (
             "send queue",
             ModalState::ConfirmSendQueue(Box::new(ConfirmSendQueueModal {
@@ -782,5 +782,161 @@ fn payload_gate_warnings_render_in_inbox_detail_banner_and_overview() {
     assert!(overview_text.contains("KB sync skipped: payload 1.62 MiB exceeds 1.50 MiB gate."));
     assert!(
         overview_text.contains("Workflow state (1.62 MiB) approaches the 2.00 MiB Temporal limit.")
+    );
+}
+
+#[test]
+fn phone_viewports_render_readable_inbox_phases_findings_and_modals() {
+    let mut inbox = sample_inbox_state();
+    inbox.inbox.reviews[0].has_warnings = true;
+    let inbox_text = buffer_text(&render_frame(&inbox, 36, 18).buf);
+    for expected in [
+        "Act",
+        "Open",
+        "Chg",
+        "Appr",
+        "All",
+        "Add auth token check",
+        "krakozhia",
+        "WARN",
+    ] {
+        assert!(
+            inbox_text.contains(expected),
+            "phone inbox missing '{expected}':\n{inbox_text}"
+        );
+    }
+
+    let mut phases = sample_detail_state();
+    if let Some(detail) = phases.detail.as_mut() {
+        detail.selected_phase_node_index = 1;
+    }
+    let phases_text = buffer_text(&render_frame(&phases, 36, 18).buf);
+    for expected in [
+        "1:Phases",
+        "2:Find",
+        "3:Info",
+        "Planner",
+        "Specialists",
+        "Deduplicator",
+        "Verifiers",
+        "Security",
+        "skills:code-security,rust-c-rules",
+    ] {
+        assert!(
+            phases_text.contains(expected),
+            "phone phases missing '{expected}':\n{phases_text}"
+        );
+    }
+    for box_corner in ['┏', '┓', '┗', '┛'] {
+        assert!(
+            !phases_text.contains(box_corner),
+            "unexpected box corner '{box_corner}':\n{phases_text}"
+        );
+    }
+
+    let mut findings = sample_detail_state();
+    if let Some(detail) = findings.detail.as_mut() {
+        detail.select_tab(DetailTab::Findings);
+    }
+    let list_rendered = render_frame(&findings, 36, 18);
+    let list_text = buffer_text(&list_rendered.buf);
+    assert!(list_rendered.layout.findings_single_pane);
+    assert_eq!(list_rendered.layout.findings_detail_max_scroll, None);
+    for expected in ["HVF", "Missing empty token guard", "[h:"] {
+        assert!(
+            list_text.contains(expected),
+            "phone findings list missing '{expected}':\n{list_text}"
+        );
+    }
+
+    if let Some(detail) = findings.detail.as_mut() {
+        detail.findings_pane = FindingsPane::Detail;
+    }
+    let detail_rendered = render_frame(&findings, 36, 18);
+    let detail_text = buffer_text(&detail_rendered.buf);
+    assert!(detail_rendered.layout.findings_single_pane);
+    assert!(detail_rendered.layout.findings_detail_max_scroll.is_some());
+    for expected in ["HIGH (was CRIT)", "Esc:List"] {
+        assert!(
+            detail_text.contains(expected),
+            "phone findings detail missing '{expected}':\n{detail_text}"
+        );
+    }
+
+    let mut help = sample_detail_state();
+    help.modal = Some(ModalState::Help { scroll: 0 });
+    let help_top = render_frame(&help, 36, 18);
+    assert!(help_top.layout.help_max_scroll.is_some_and(|m| m > 0));
+    help.modal = Some(ModalState::Help { scroll: usize::MAX });
+    let help_bottom_text = buffer_text(&render_frame(&help, 36, 18).buf);
+    assert!(
+        help_bottom_text.contains("Esc: Close"),
+        "scrolled help missing 'Esc: Close':\n{help_bottom_text}"
+    );
+
+    let mut search = sample_inbox_state();
+    search.modal = Some(ModalState::Search {
+        query: "auth".to_string(),
+    });
+    let search_text = buffer_text(&render_frame(&search, 36, 15).buf);
+    for expected in ["/auth_", "[Enter", "[Esc"] {
+        assert!(
+            search_text.contains(expected),
+            "phone search modal missing '{expected}':\n{search_text}"
+        );
+    }
+}
+
+#[test]
+fn ipad_viewport_renders_table_phases_and_split_findings() {
+    let inbox = sample_inbox_state();
+    let inbox_text = buffer_text(&render_frame(&inbox, 76, 30).buf);
+    for header in ["Project", "Title", "Branch"] {
+        assert!(
+            inbox_text.contains(header),
+            "ipad inbox missing '{header}':\n{inbox_text}"
+        );
+    }
+
+    let mut detail = sample_detail_state();
+    let phases_text = buffer_text(&render_frame(&detail, 76, 30).buf);
+    for stage in ["Planner", "Specialists", "Deduplicator", "Verifiers"] {
+        assert!(
+            phases_text.contains(stage),
+            "ipad phases missing '{stage}':\n{phases_text}"
+        );
+    }
+
+    if let Some(d) = detail.detail.as_mut() {
+        d.select_tab(DetailTab::Findings);
+    }
+    let findings_rendered = render_frame(&detail, 76, 30);
+    let findings_text = buffer_text(&findings_rendered.buf);
+    assert!(!findings_rendered.layout.findings_single_pane);
+    for expected in [
+        "[h:",
+        "Missing empty token guard",
+        "HIGH (was CRIT)",
+        "Root Cause",
+    ] {
+        assert!(
+            findings_text.contains(expected),
+            "ipad findings missing '{expected}':\n{findings_text}"
+        );
+    }
+}
+
+#[test]
+fn tiny_viewport_renders_resize_notice() {
+    let state = sample_inbox_state();
+    let text_16x6 = buffer_text(&render_frame(&state, 16, 6).buf);
+    assert!(
+        text_16x6.contains("20x8"),
+        "expected resize notice at 16x6:\n{text_16x6}"
+    );
+    let text_16x1 = buffer_text(&render_frame(&state, 16, 1).buf);
+    assert!(
+        text_16x1.contains("Too small"),
+        "expected compact resize notice at 16x1:\n{text_16x1}"
     );
 }

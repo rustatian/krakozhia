@@ -9,13 +9,13 @@ use ratatui::widgets::{Block, Borders, Padding, Paragraph};
 
 use crate::state::AppState;
 
-use super::RenderCache;
 use super::markdown::render_markdown;
 use super::theme::{
     BG_PANEL, FG_ACCENT, FG_MUTED, FG_WARNING, border_style, muted_style, render_scrolled_lines,
     render_vertical_scrollbar, sanitize_terminal_text, scroll_title_suffix, truncate_chars,
     wrap_styled_lines,
 };
+use super::{COMPACT_MAX_WIDTH, RenderCache};
 
 pub(super) fn render_overview(
     frame: &mut Frame<'_>,
@@ -51,7 +51,9 @@ pub(super) fn render_overview(
 
     let notes_area = outer[0];
     let rev = &detail.revision;
-    let padding = if notes_area.height < 14 {
+    let padding = if notes_area.width < COMPACT_MAX_WIDTH {
+        Padding::ZERO
+    } else if notes_area.height < 14 {
         Padding::horizontal(1)
     } else {
         Padding::new(2, 2, 1, 1)

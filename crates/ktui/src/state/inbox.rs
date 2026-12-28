@@ -46,6 +46,16 @@ impl InboxStatusFilter {
         }
     }
 
+    pub(crate) const fn compact_label(self) -> &'static str {
+        match self {
+            Self::Active => "Act",
+            Self::Open => "Open",
+            Self::Changes => "Chg",
+            Self::Approved => "Appr",
+            Self::All => "All",
+        }
+    }
+
     const fn index(self) -> usize {
         match self {
             Self::Active => 0,
