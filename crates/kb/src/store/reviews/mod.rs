@@ -9,7 +9,6 @@ use std::fmt::Write as _;
 use krakozhia_protocol::finding::{
     FindingVerificationStatus, ReviewFinding, ReviewFindingReference,
 };
-use krakozhia_protocol::kb::sanitize_kb_project_slug;
 use krakozhia_protocol::truncate_utf8;
 use sha2::{Digest, Sha256};
 use sqlx::Row;
@@ -21,11 +20,6 @@ pub use search::KbReviewSearchParams;
 pub use sync::{ExistingFindingEmbedding, FindingEmbeddingUpdate};
 
 const MAX_EMBED_SEARCH_TEXT_BYTES: usize = 6 * 1024;
-
-/// Normalizes a review's project field into a valid `kb_projects.slug`.
-pub(crate) fn normalize_review_project_slug(raw: &str) -> String {
-    sanitize_kb_project_slug(raw).unwrap_or_else(|| "general".to_string())
-}
 
 /// Prepared search text and SHA-256 content hash for one review finding.
 pub(crate) struct FindingSearchText {
@@ -107,25 +101,4 @@ pub(crate) fn decode_finding_row(row: &PgRow) -> Result<ReviewFinding, StoreErro
         created_at: row.get("created_at"),
         updated_at: row.get("updated_at"),
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn normalize_review_project_slug_sanitizes_unusual_names() {
-        let cases = [
-            ("krakozhia", "krakozhia"),
-            ("redlamp.me", "redlamp.me"),
-            ("reflection_read", "reflection_read"),
-            ("My Repo / Name", "my-repo-name"),
-            ("a..b", "a.b"),
-            ("---", "general"),
-            ("", "general"),
-        ];
-        for (input, want) in cases {
-            assert_eq!(normalize_review_project_slug(input), want, "input={input}");
-        }
-    }
 }

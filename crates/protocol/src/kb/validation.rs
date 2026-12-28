@@ -9,7 +9,7 @@ use crate::error::ApiError;
 
 const KB_MAX_TAGS: usize = 32;
 const KB_MAX_TAG_BYTES: usize = 64;
-const KB_MAX_SLUG_BYTES: usize = 64;
+pub const KB_MAX_SLUG_BYTES: usize = 64;
 
 /// Validates and normalizes a knowledge base project slug.
 pub fn validate_kb_project_slug(raw: &str) -> Result<String, ApiError> {
@@ -47,27 +47,16 @@ pub fn sanitize_kb_project_slug(raw: &str) -> Option<String> {
         return Some(valid);
     }
     let mut cleaned = String::new();
-    let mut prev_dot = false;
     for ch in raw.trim().chars() {
         let lower = ch.to_ascii_lowercase();
-        let mapped = if lower.is_ascii_alphanumeric() || matches!(lower, '_' | '-') {
-            prev_dot = false;
-            lower
-        } else if lower == '.' {
-            if prev_dot || cleaned.is_empty() {
-                continue;
-            }
-            prev_dot = true;
-            '.'
-        } else if !cleaned.is_empty() && !cleaned.ends_with('-') {
-            prev_dot = false;
-            '-'
-        } else {
-            continue;
+        let mapped = match lower {
+            'a'..='z' | '0'..='9' => lower,
+            '_' | '-' if !cleaned.is_empty() => lower,
+            '.' if !cleaned.is_empty() && !cleaned.ends_with('.') => '.',
+            '_' | '-' | '.' => continue,
+            _ if !cleaned.is_empty() && !cleaned.ends_with('-') => '-',
+            _ => continue,
         };
-        if cleaned.is_empty() && !mapped.is_ascii_alphanumeric() {
-            continue;
-        }
         cleaned.push(mapped);
         if cleaned.len() >= KB_MAX_SLUG_BYTES {
             break;
@@ -242,6 +231,29 @@ mod tests {
         assert_eq!(deltas[0].delta_pct, Some(25.0));
         assert_eq!(deltas[1].metric, "zero");
         assert_eq!(deltas[1].delta_pct, None);
+    }
+
+    #[test]
+    fn sanitize_kb_project_slug_normalizes_unusual_names() {
+        let cases = [
+            ("krakozhia", Some("krakozhia")),
+            ("redlamp.me", Some("redlamp.me")),
+            ("reflection_read", Some("reflection_read")),
+            ("My Repo / Name", Some("my-repo-name")),
+            ("a..b", Some("a.b")),
+            ("---", None),
+            ("", None),
+            (".github", Some("github")),
+            ("a-.", Some("a-.")),
+            ("a..b-.", Some("a.b")),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(
+                sanitize_kb_project_slug(input).as_deref(),
+                expected,
+                "input={input}"
+            );
+        }
     }
 
     #[test]

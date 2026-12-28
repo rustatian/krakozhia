@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use krakozhia_artifacts::MAX_SNAPSHOT_METADATA_BYTES;
-use krakozhia_protocol::kb::repo_slug_from_full_name;
+use krakozhia_protocol::kb::{repo_slug_from_full_name, sanitize_kb_project_slug};
 use krakozhia_protocol::review::normalize_repo_full_name;
 
 use super::ReviewOptions;
@@ -138,12 +138,14 @@ pub(super) async fn resolve_workspace(repo_root: &Path) -> WorkspaceIdentity {
         .unwrap_or_default();
 
     let repo_full_name = parse_github_remote_url(&origin_url);
-    let dir_name = main_root
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("general");
     let project = repo_slug_from_full_name(&repo_full_name)
-        .unwrap_or_else(|| sanitize_project_name(dir_name));
+        .or_else(|| {
+            main_root
+                .file_name()
+                .and_then(|s| s.to_str())
+                .and_then(sanitize_kb_project_slug)
+        })
+        .unwrap_or_else(|| "general".to_string());
     WorkspaceIdentity {
         project,
         repo_full_name,
@@ -168,15 +170,6 @@ fn parse_github_remote_url(raw_url: &str) -> String {
         return String::new();
     };
     normalize_repo_full_name(path.trim_matches('/'))
-}
-
-fn sanitize_project_name(name: &str) -> String {
-    let replaced = name.trim().replace(['/', ' '], "-");
-    if replaced.is_empty() || replaced == "." || replaced == ".." {
-        "general".to_string()
-    } else {
-        replaced
-    }
 }
 
 #[cfg(test)]
@@ -255,6 +248,7 @@ mod tests {
                 "local-tool",
                 "",
             ),
+            ("My Local..Tool", None, "my-local.tool", ""),
         ];
 
         for (dir_name, remote_url, expected_project, expected_repo) in cases {

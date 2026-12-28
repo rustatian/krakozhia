@@ -5,13 +5,15 @@ use std::collections::BTreeMap;
 use krakozhia_protocol::audit::{ReviewAudit, ReviewAuditDetailResponse, ReviewAuditRun};
 use krakozhia_protocol::error::validate_review_id;
 use krakozhia_protocol::kb::{
-    KbReviewDetailResponse, KbReviewSyncPayload, repo_slug_from_full_name, sanitize_kb_project_slug,
+    KB_MAX_SLUG_BYTES, KbReviewDetailResponse, KbReviewSyncPayload, repo_slug_from_full_name,
+    sanitize_kb_project_slug,
 };
 use krakozhia_protocol::review::{Review, ReviewRevision, normalize_repo_full_name};
 use pgvector::Vector;
+use sha2::{Digest, Sha256};
 use sqlx::{Postgres, Row, Transaction};
 
-use super::{build_finding_search_text, decode_finding_row, normalize_review_project_slug};
+use super::{build_finding_search_text, decode_finding_row};
 use crate::store::kb::{find_kb_project_slug_by_repo_tx, lock_kb_projects_tx, validate_vector};
 use crate::store::{Store, StoreError, api_err, parse_enum};
 
@@ -39,95 +41,136 @@ pub(crate) struct ReviewSyncResult {
     pub findings_synced: usize,
 }
 
-async fn resolve_or_create_review_project_tx(
+fn truncate_slug_prefix(raw: &str, max_len: usize) -> &str {
+    let end = raw.len().min(max_len);
+    let trimmed = raw[..end].trim_end_matches(['.', '-']);
+    if trimmed.is_empty() { "repo" } else { trimmed }
+}
+
+async fn try_claim_project_slug_tx(
     tx: &mut Transaction<'_, Postgres>,
-    raw_project: &str,
+    slug: &str,
     repo_full_name: &str,
-) -> Result<String, StoreError> {
-    if repo_full_name.is_empty() {
-        let slug = normalize_review_project_slug(raw_project);
-        let name = match raw_project.trim() {
-            "" => slug.as_str(),
-            trimmed => trimmed,
-        };
-        sqlx::query(
-            "INSERT INTO kb_projects (slug, name, repo_full_name)
-             VALUES ($1, $2, '')
-             ON CONFLICT (slug) DO NOTHING",
-        )
-        .bind(&slug)
-        .bind(name)
-        .execute(&mut **tx)
-        .await?;
-        return Ok(slug);
-    }
-
-    if let Some(existing_slug) = find_kb_project_slug_by_repo_tx(tx, repo_full_name).await? {
-        return Ok(existing_slug);
-    }
-
-    lock_kb_projects_tx(tx).await?;
-    if let Some(existing_slug) = find_kb_project_slug_by_repo_tx(tx, repo_full_name).await? {
-        return Ok(existing_slug);
-    }
-
-    let mut candidates = Vec::with_capacity(3);
-    for candidate in [
-        repo_slug_from_full_name(repo_full_name),
-        sanitize_kb_project_slug(raw_project),
-        sanitize_kb_project_slug(&repo_full_name.replace('/', "-")),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        if !candidates.contains(&candidate) {
-            candidates.push(candidate);
-        }
-    }
-
-    for candidate in candidates {
-        let existing_repo: Option<String> =
-            sqlx::query_scalar("SELECT repo_full_name FROM kb_projects WHERE slug = $1")
-                .bind(&candidate)
-                .fetch_optional(&mut **tx)
-                .await?;
-        match existing_repo {
-            None => {
-                sqlx::query(
-                    "INSERT INTO kb_projects (slug, name, repo_full_name)
-                     VALUES ($1, $1, $2)",
-                )
-                .bind(&candidate)
-                .bind(repo_full_name)
-                .execute(&mut **tx)
-                .await?;
-                return Ok(candidate);
-            }
-            Some(repo) if repo.eq_ignore_ascii_case(repo_full_name) => {
-                return Ok(candidate);
-            }
-            Some(repo) if repo.is_empty() && candidate != "general" => {
-                sqlx::query(
-                    "UPDATE kb_projects
-                     SET repo_full_name = $2, updated_at = NOW()
-                     WHERE slug = $1 AND repo_full_name = ''",
-                )
-                .bind(&candidate)
-                .bind(repo_full_name)
-                .execute(&mut **tx)
-                .await?;
-                return Ok(candidate);
-            }
-            Some(_) => {}
-        }
-    }
-
-    Err(StoreError::InvalidArgument(format!(
-        "cannot allocate unique project slug for repo_full_name \"{repo_full_name}\""
-    )))
+) -> Result<bool, StoreError> {
+    let claimed: Option<String> = sqlx::query_scalar(
+        "INSERT INTO kb_projects (slug, name, repo_full_name)
+         VALUES ($1, $1, $2)
+         ON CONFLICT (slug) DO NOTHING
+         RETURNING slug",
+    )
+    .bind(slug)
+    .bind(repo_full_name)
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(claimed.is_some())
 }
 
 impl Store {
+    async fn resolve_or_create_review_project(
+        &self,
+        raw_project: &str,
+        repo_full_name: &str,
+    ) -> Result<String, StoreError> {
+        if repo_full_name.is_empty() {
+            let slug = sanitize_kb_project_slug(raw_project).unwrap_or_else(|| "general".into());
+            let exists: bool =
+                sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM kb_projects WHERE slug = $1)")
+                    .bind(&slug)
+                    .fetch_one(&self.pool)
+                    .await?;
+            if exists {
+                return Ok(slug);
+            }
+            let name = match raw_project.trim() {
+                "" => slug.as_str(),
+                trimmed => trimmed,
+            };
+            let mut proj_tx = self.pool.begin().await?;
+            lock_kb_projects_tx(&mut proj_tx).await?;
+            sqlx::query(
+                "INSERT INTO kb_projects (slug, name, repo_full_name)
+                 VALUES ($1, $2, '')
+                 ON CONFLICT (slug) DO NOTHING",
+            )
+            .bind(&slug)
+            .bind(name)
+            .execute(&mut *proj_tx)
+            .await?;
+            proj_tx.commit().await?;
+            return Ok(slug);
+        }
+
+        if let Some(existing_slug) = sqlx::query_scalar::<_, String>(
+            "SELECT slug FROM kb_projects
+             WHERE repo_full_name <> '' AND lower(repo_full_name) = lower($1)",
+        )
+        .bind(repo_full_name)
+        .fetch_optional(&self.pool)
+        .await?
+        {
+            return Ok(existing_slug);
+        }
+
+        let mut proj_tx = self.pool.begin().await?;
+        lock_kb_projects_tx(&mut proj_tx).await?;
+        if let Some(existing_slug) =
+            find_kb_project_slug_by_repo_tx(&mut proj_tx, repo_full_name).await?
+        {
+            proj_tx.commit().await?;
+            return Ok(existing_slug);
+        }
+
+        let owner_repo = sanitize_kb_project_slug(&repo_full_name.replace('/', "-"));
+        let hash_hex = hex::encode(Sha256::digest(
+            repo_full_name.to_ascii_lowercase().as_bytes(),
+        ));
+        let hash8 = &hash_hex[..8];
+        let base_prefix = truncate_slug_prefix(
+            owner_repo.as_deref().unwrap_or("repo"),
+            KB_MAX_SLUG_BYTES - 9,
+        );
+        let hashed_candidate = format!("{base_prefix}-{hash8}");
+
+        let mut candidates = Vec::with_capacity(4);
+        for candidate in [
+            repo_slug_from_full_name(repo_full_name),
+            sanitize_kb_project_slug(raw_project),
+            owner_repo.clone(),
+            Some(hashed_candidate),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if !candidates.contains(&candidate) {
+                candidates.push(candidate);
+            }
+        }
+
+        for candidate in candidates {
+            if try_claim_project_slug_tx(&mut proj_tx, &candidate, repo_full_name).await? {
+                proj_tx.commit().await?;
+                return Ok(candidate);
+            }
+        }
+
+        for suffix in 2u32..=100 {
+            let tail = format!("-{hash8}-{suffix}");
+            let prefix = truncate_slug_prefix(
+                owner_repo.as_deref().unwrap_or("repo"),
+                KB_MAX_SLUG_BYTES - tail.len(),
+            );
+            let candidate = format!("{prefix}{tail}");
+            if try_claim_project_slug_tx(&mut proj_tx, &candidate, repo_full_name).await? {
+                proj_tx.commit().await?;
+                return Ok(candidate);
+            }
+        }
+
+        Err(StoreError::InvalidArgument(format!(
+            "cannot allocate unique project slug for repo_full_name \"{repo_full_name}\""
+        )))
+    }
+
     /// Returns existing finding embedding metadata for `review_id` keyed by `finding_id`.
     pub(crate) async fn fetch_existing_finding_embeddings(
         &self,
@@ -169,11 +212,11 @@ impl Store {
             validate_vector(&update.vector)?;
         }
         let repo_full_name = normalize_repo_full_name(&payload.review.repo_full_name);
+        let project_slug = self
+            .resolve_or_create_review_project(&payload.review.project, &repo_full_name)
+            .await?;
 
         let mut tx = self.pool.begin().await?;
-        let project_slug =
-            resolve_or_create_review_project_tx(&mut tx, &payload.review.project, &repo_full_name)
-                .await?;
 
         sqlx::query(
             "INSERT INTO kb_reviews (

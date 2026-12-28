@@ -146,7 +146,7 @@ mod tests {
         // HTTP 200 returns the canonical project_slug when non-empty.
         let ok_url = serve_one(
             "200 OK",
-            r#"{"review_id":"rev-1","project_slug":"benchmarks"}"#,
+            r#"{"review_id":"rev-1","project_slug":"benchmarks","revisions_synced":1,"audits_synced":1,"findings_synced":2,"embedded_findings":2}"#,
         )
         .await;
         let ok_client = KbSyncActivities::new(Some(ok_url)).unwrap();
@@ -155,10 +155,13 @@ mod tests {
             Some("benchmarks".to_string())
         );
 
-        // HTTP 200 with empty or missing project_slug returns None.
+        // HTTP 200 with empty, whitespace, partial, malformed, or empty body returns None.
         for body in [
-            r#"{"review_id":"rev-1","project_slug":""}"#,
+            r#"{"review_id":"rev-1","project_slug":"","revisions_synced":0,"audits_synced":0,"findings_synced":0,"embedded_findings":0}"#,
+            r#"{"review_id":"rev-1","project_slug":"   ","revisions_synced":0,"audits_synced":0,"findings_synced":0,"embedded_findings":0}"#,
             r#"{"review_id":"rev-1"}"#,
+            "not-json",
+            "",
         ] {
             let url = serve_one("200 OK", body).await;
             let client = KbSyncActivities::new(Some(url)).unwrap();

@@ -34,17 +34,11 @@ pub struct KbReviewSyncPayload {
 /// Summary returned by `krakozhia-kb` after persisting a review sync payload.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KbReviewSyncResponse {
-    #[serde(default)]
     pub review_id: String,
-    #[serde(default)]
     pub project_slug: String,
-    #[serde(default)]
     pub revisions_synced: usize,
-    #[serde(default)]
     pub audits_synced: usize,
-    #[serde(default)]
     pub findings_synced: usize,
-    #[serde(default)]
     pub embedded_findings: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,

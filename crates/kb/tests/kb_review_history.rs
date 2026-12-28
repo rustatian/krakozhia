@@ -504,11 +504,16 @@ async fn review_history_http_sync_reembed_skip_search_and_stats_mcp() {
 
 #[tokio::test]
 async fn review_sync_resolves_canonical_project_and_avoids_collisions() {
+    use sha2::{Digest, Sha256};
+
     let db = TestDb::new().await;
     for (slug, repo) in [
         ("benchmarks", "rapira-rs/benchmarks"),
         ("general", ""),
         ("flyhr-ai", ""),
+        ("c", "x/c"),
+        ("raw-c", "x/raw-c"),
+        ("a-b-c", "a/b-c"),
     ] {
         db.store
             .upsert_kb_project(&krakozhia_protocol::kb::UpsertKbProjectRequest {
@@ -531,11 +536,14 @@ async fn review_sync_resolves_canonical_project_and_avoids_collisions() {
     };
     let server = RunningServer::start(state).await;
 
+    let abc_hash = hex::encode(Sha256::digest(b"a-b/c"));
+    let abc_hashed_slug = format!("a-b-c-{}", &abc_hash[..8]);
+
     let cases = [
         (
             "rev-canon-1",
             "rapira-benchmarks",
-            "rapira-rs/benchmarks",
+            "Rapira-RS/Benchmarks",
             "benchmarks",
         ),
         (
@@ -554,10 +562,17 @@ async fn review_sync_resolves_canonical_project_and_avoids_collisions() {
         ("rev-canon-5", "local-sandbox", "", "local-sandbox"),
         (
             "rev-canon-6",
-            "other-folder",
-            "rustatian/flyhr-ai",
             "flyhr-ai",
+            "rustatian/flyhr-ai",
+            "rustatian-flyhr-ai",
         ),
+        (
+            "rev-canon-7",
+            "other-bench",
+            "other-org/benchmarks",
+            "other-bench",
+        ),
+        ("rev-canon-8", "raw-c", "a-b/c", abc_hashed_slug.as_str()),
     ];
 
     for (review_id, raw_project, repo_full_name, expected_slug) in cases {
@@ -590,22 +605,69 @@ async fn review_sync_resolves_canonical_project_and_avoids_collisions() {
         assert_eq!(out.project_slug, expected_slug, "case {review_id}");
     }
 
-    let projects = db.store.list_kb_projects(None).await.unwrap();
-    let slugs: Vec<&str> = projects.iter().map(|p| p.slug.as_str()).collect();
-    assert_eq!(
-        slugs,
-        vec![
-            "benchmarks",
-            "contract",
-            "flyhr-ai",
-            "general",
-            "local-sandbox",
-            "org-general",
-            "roadrunner-server-benchmarks",
-        ]
+    let make_conc = |id: &str| {
+        let mut payload = sample_payload(Utc::now());
+        payload.review.id = id.to_string();
+        payload.review.project = "widget".to_string();
+        payload.review.repo_full_name = "concurrent-org/widget".to_string();
+        payload.revisions[0].review_id = id.to_string();
+        payload.audits.clear();
+        payload
+    };
+    let conc_url = format!("{}{}", server.base_url, KB_REVIEW_SYNC_PATH);
+    let (r1, r2) = tokio::join!(
+        server
+            .client
+            .post(&conc_url)
+            .json(&make_conc("rev-conc-1"))
+            .send(),
+        server
+            .client
+            .post(&conc_url)
+            .json(&make_conc("rev-conc-2"))
+            .send(),
     );
+    let r1 = r1.unwrap();
+    let r2 = r2.unwrap();
+    assert_eq!(r1.status(), StatusCode::OK);
+    assert_eq!(r2.status(), StatusCode::OK);
+    let o1: KbReviewSyncResponse = r1.json().await.unwrap();
+    let o2: KbReviewSyncResponse = r2.json().await.unwrap();
+    assert_eq!(o1.project_slug, "widget");
+    assert_eq!(o2.project_slug, "widget");
+
+    let projects = db.store.list_kb_projects(None).await.unwrap();
     let flyhr = projects.iter().find(|p| p.slug == "flyhr-ai").unwrap();
-    assert_eq!(flyhr.repo_full_name, "rustatian/flyhr-ai");
+    assert_eq!(flyhr.repo_full_name, "");
+    let widget_count = projects
+        .iter()
+        .filter(|p| {
+            p.repo_full_name
+                .eq_ignore_ascii_case("concurrent-org/widget")
+        })
+        .count();
+    assert_eq!(widget_count, 1);
+
+    let mut slugs: Vec<&str> = projects.iter().map(|p| p.slug.as_str()).collect();
+    slugs.sort_unstable();
+    let mut expected = vec![
+        "a-b-c",
+        abc_hashed_slug.as_str(),
+        "benchmarks",
+        "c",
+        "contract",
+        "flyhr-ai",
+        "general",
+        "local-sandbox",
+        "org-general",
+        "other-bench",
+        "raw-c",
+        "roadrunner-server-benchmarks",
+        "rustatian-flyhr-ai",
+        "widget",
+    ];
+    expected.sort_unstable();
+    assert_eq!(slugs, expected);
 
     let stats_json = server
         .call_tool(
