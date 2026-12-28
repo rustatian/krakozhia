@@ -9,10 +9,10 @@ use krakozhia_protocol::temporal::{
     GeneralReviewInput, PlanOutcome, PlanReviewInput, REVIEW_WORKER_QUEUE, SpecialistReviewInput,
     StepOutcome, VerifyBatchInput, VerifyBatchOutcome,
 };
-use temporalio_common::RetryPolicy;
+use temporalio_common::{Priority, RetryPolicy};
 use temporalio_sdk::{
-    ActivityCancellationType, ActivityCloseTimeouts, ActivityExecutionError, ActivityOptions,
-    WorkflowCancellationToken, WorkflowContext,
+    ActivityCancellationType, ActivityExecutionError, ActivityOptions, WorkflowCancellationToken,
+    WorkflowContext,
 };
 
 use super::AuditProgress;
@@ -23,36 +23,47 @@ use crate::system_time_to_utc;
 
 const REVIEWER_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(60);
 
+// Temporal Task Queue priority keys (1 = highest, 5 = lowest, default = 3).
+// Higher priority for later stages drains in-progress reviews ahead of newly queued Stage 1 work.
+const PRIORITY_STAGE_VERIFY: u32 = 1;
+const PRIORITY_STAGE_DEDUP: u32 = 2;
+const PRIORITY_STAGE_FIND: u32 = 3;
+
 struct ActivityProfile {
-    schedule_to_close: Duration,
     start_to_close: Duration,
+    priority_key: u32,
     initial_interval: Duration,
     maximum_interval: Duration,
     maximum_attempts: u32,
 }
 
+const PLANNER_PROFILE: ActivityProfile = ActivityProfile {
+    start_to_close: Duration::from_secs(5 * 60),
+    priority_key: PRIORITY_STAGE_FIND,
+    initial_interval: Duration::from_secs(5),
+    maximum_interval: Duration::from_secs(60),
+    maximum_attempts: 2,
+};
+
 const REVIEWER_PROFILE: ActivityProfile = ActivityProfile {
-    // 3 * 20m start_to_close + rate-limit/retry backoffs + KEDA cold-start slack.
-    schedule_to_close: Duration::from_secs(75 * 60),
     start_to_close: Duration::from_secs(20 * 60),
+    priority_key: PRIORITY_STAGE_FIND,
     initial_interval: Duration::from_secs(10),
     maximum_interval: Duration::from_secs(120),
     maximum_attempts: 3,
 };
 
-const PLANNER_DEDUP_PROFILE: ActivityProfile = ActivityProfile {
-    // 2 * 5m start_to_close + retry backoffs + KEDA cold-start slack.
-    schedule_to_close: Duration::from_secs(18 * 60),
+const DEDUPLICATOR_PROFILE: ActivityProfile = ActivityProfile {
     start_to_close: Duration::from_secs(5 * 60),
+    priority_key: PRIORITY_STAGE_DEDUP,
     initial_interval: Duration::from_secs(5),
     maximum_interval: Duration::from_secs(60),
     maximum_attempts: 2,
 };
 
 const VERIFIER_PROFILE: ActivityProfile = ActivityProfile {
-    // 2 * 15m start_to_close + rate-limit/retry backoffs + KEDA cold-start slack.
-    schedule_to_close: Duration::from_secs(40 * 60),
     start_to_close: Duration::from_secs(15 * 60),
+    priority_key: PRIORITY_STAGE_VERIFY,
     initial_interval: Duration::from_secs(10),
     maximum_interval: Duration::from_secs(90),
     maximum_attempts: 2,
@@ -100,13 +111,23 @@ impl TemporalAuditOps<'_> {
     }
 
     fn opts(&self, profile: &ActivityProfile) -> ActivityOptions {
-        ActivityOptions::with_close_timeouts(ActivityCloseTimeouts::ScheduleAndStartToClose {
-            schedule_to_close: profile.schedule_to_close,
-            start_to_close: profile.start_to_close,
-        })
+        build_activity_options(profile, self.cancel.clone())
+    }
+}
+
+fn build_activity_options(
+    profile: &ActivityProfile,
+    cancel: WorkflowCancellationToken,
+) -> ActivityOptions {
+    ActivityOptions::with_start_to_close_timeout(profile.start_to_close)
         .task_queue(REVIEW_WORKER_QUEUE.to_string())
         .heartbeat_timeout(REVIEWER_HEARTBEAT_TIMEOUT)
-        .cancellation_token(self.cancel.clone())
+        .priority(
+            Priority::builder()
+                .priority_key(profile.priority_key)
+                .build(),
+        )
+        .cancellation_token(cancel)
         .cancellation_type(ActivityCancellationType::WaitCancellationCompleted)
         .retry_policy(
             RetryPolicy::builder()
@@ -121,7 +142,6 @@ impl TemporalAuditOps<'_> {
                 .build(),
         )
         .build()
-    }
 }
 
 impl AuditOps for TemporalAuditOps<'_> {
@@ -130,7 +150,7 @@ impl AuditOps for TemporalAuditOps<'_> {
             .execute_activity(
                 RemoteReviewActivities::plan_review,
                 input,
-                self.opts(&PLANNER_DEDUP_PROFILE),
+                self.opts(&PLANNER_PROFILE),
             )
             .await
             .map_err(|err| self.map_err(err))
@@ -207,7 +227,7 @@ impl AuditOps for TemporalAuditOps<'_> {
             .execute_activity(
                 RemoteReviewActivities::deduplicate_findings,
                 input,
-                self.opts(&PLANNER_DEDUP_PROFILE),
+                self.opts(&DEDUPLICATOR_PROFILE),
             )
             .await
             .map_err(|err| self.map_err(err))
@@ -240,5 +260,86 @@ impl AuditOps for TemporalAuditOps<'_> {
 
     fn now(&self) -> DateTime<Utc> {
         system_time_to_utc(self.ctx.workflow_time())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct ProfileCase {
+        name: &'static str,
+        profile: &'static ActivityProfile,
+        expected_start_to_close: Duration,
+        expected_priority_key: u32,
+    }
+
+    #[test]
+    fn activity_options_use_start_to_close_and_stage_priority_ordering() {
+        let cases = [
+            ProfileCase {
+                name: "planner",
+                profile: &PLANNER_PROFILE,
+                expected_start_to_close: Duration::from_secs(5 * 60),
+                expected_priority_key: 3,
+            },
+            ProfileCase {
+                name: "reviewer",
+                profile: &REVIEWER_PROFILE,
+                expected_start_to_close: Duration::from_secs(20 * 60),
+                expected_priority_key: 3,
+            },
+            ProfileCase {
+                name: "deduplicator",
+                profile: &DEDUPLICATOR_PROFILE,
+                expected_start_to_close: Duration::from_secs(5 * 60),
+                expected_priority_key: 2,
+            },
+            ProfileCase {
+                name: "verifier",
+                profile: &VERIFIER_PROFILE,
+                expected_start_to_close: Duration::from_secs(15 * 60),
+                expected_priority_key: 1,
+            },
+        ];
+
+        for case in cases {
+            let opts = build_activity_options(case.profile, WorkflowCancellationToken::new());
+            assert_eq!(
+                opts.close_timeouts.start_to_close(),
+                Some(case.expected_start_to_close),
+                "{}: start_to_close mismatch",
+                case.name
+            );
+            assert_eq!(
+                opts.close_timeouts.schedule_to_close(),
+                None,
+                "{}: schedule_to_close must be omitted to avoid queue-wait timeouts",
+                case.name
+            );
+            assert_eq!(
+                opts.schedule_to_start_timeout, None,
+                "{}: schedule_to_start_timeout must be omitted",
+                case.name
+            );
+            assert_eq!(
+                opts.heartbeat_timeout,
+                Some(REVIEWER_HEARTBEAT_TIMEOUT),
+                "{}: heartbeat_timeout mismatch",
+                case.name
+            );
+            assert_eq!(
+                opts.priority.as_ref().and_then(|p| p.priority_key),
+                Some(case.expected_priority_key),
+                "{}: priority_key mismatch",
+                case.name
+            );
+        }
+
+        const {
+            assert!(VERIFIER_PROFILE.priority_key < DEDUPLICATOR_PROFILE.priority_key);
+            assert!(DEDUPLICATOR_PROFILE.priority_key < PLANNER_PROFILE.priority_key);
+            assert!(PLANNER_PROFILE.priority_key == REVIEWER_PROFILE.priority_key);
+        }
     }
 }
