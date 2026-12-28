@@ -15,8 +15,7 @@ use uuid::Uuid;
 use super::watch::poll_until_actionable;
 use super::{PushArgs, parse_review_id};
 use crate::gitdiff::{
-    RepoContext, ReviewOptions, collect_review_snapshot_with_context, evaluate_diff_gate,
-    resolve_repo_context,
+    RepoContext, ReviewOptions, collect_review_snapshot, evaluate_diff_gate, resolve_repo_context,
 };
 use crate::non_empty;
 
@@ -140,10 +139,9 @@ pub(crate) async fn run_push(
     let repo_ctx = resolve_repo_context(None).await?;
     let target = resolve_push_target(explicit_id.as_deref(), &repo_ctx, temporal).await?;
 
-    let snap = collect_review_snapshot_with_context(
+    let snap = collect_review_snapshot(
         repo_ctx,
         &ReviewOptions {
-            work_dir: None,
             base: args.base,
             prior_base_sha: target.prior_base_sha,
             prior_head_sha: target.prior_head_sha,

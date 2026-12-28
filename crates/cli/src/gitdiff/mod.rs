@@ -40,7 +40,6 @@ pub struct RepoContext {
 /// Options for local git snapshot collection.
 #[derive(Debug, Clone, Default)]
 pub struct ReviewOptions {
-    pub work_dir: Option<PathBuf>,
     pub base: Option<String>,
     pub prior_base_sha: Option<String>,
     pub prior_head_sha: Option<String>,
@@ -112,14 +111,8 @@ pub async fn resolve_repo_context(work_dir: Option<&Path>) -> Result<RepoContext
     })
 }
 
-/// Collects a full-repository snapshot from the local git repository.
-pub async fn collect_review_snapshot(opts: &ReviewOptions) -> Result<ReviewSnapshot> {
-    let repo_ctx = resolve_repo_context(opts.work_dir.as_deref()).await?;
-    collect_review_snapshot_with_context(repo_ctx, opts).await
-}
-
 /// Collects a full-repository snapshot using an already-resolved [`RepoContext`].
-pub async fn collect_review_snapshot_with_context(
+pub async fn collect_review_snapshot(
     repo_ctx: RepoContext,
     opts: &ReviewOptions,
 ) -> Result<ReviewSnapshot> {

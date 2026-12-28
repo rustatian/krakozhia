@@ -17,8 +17,9 @@ const MAX_CONSECUTIVE_RPC_ERRORS: u32 = 40;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PollErrorAction {
-    Retry { wait: Duration, log_warning: bool },
-    Fail,
+    Retry { log_warning: bool },
+    FailExhausted,
+    FailPermanent,
 }
 
 pub(crate) async fn run_watch(
@@ -58,19 +59,15 @@ fn next_retry_backoff(current: Duration) -> Duration {
     current.saturating_mul(2).min(MAX_RETRY_BACKOFF)
 }
 
-fn classify_poll_error(
-    err: &TemporalClientError,
-    consecutive_rpc_errors: u32,
-    retry_backoff: Duration,
-) -> PollErrorAction {
-    if !is_retryable_poll_error(err) || consecutive_rpc_errors >= MAX_CONSECUTIVE_RPC_ERRORS {
-        return PollErrorAction::Fail;
+fn classify_poll_error(err: &TemporalClientError, consecutive_rpc_errors: u32) -> PollErrorAction {
+    if !is_retryable_poll_error(err) {
+        return PollErrorAction::FailPermanent;
+    }
+    if consecutive_rpc_errors >= MAX_CONSECUTIVE_RPC_ERRORS {
+        return PollErrorAction::FailExhausted;
     }
     let log_warning = consecutive_rpc_errors == 1 || consecutive_rpc_errors.is_multiple_of(10);
-    PollErrorAction::Retry {
-        wait: retry_backoff,
-        log_warning,
-    }
+    PollErrorAction::Retry { log_warning }
 }
 
 pub(super) async fn poll_until_actionable(
@@ -97,8 +94,9 @@ pub(super) async fn poll_until_actionable(
             }
             Err(err) => {
                 consecutive_rpc_errors = consecutive_rpc_errors.saturating_add(1);
-                match classify_poll_error(&err, consecutive_rpc_errors, retry_backoff) {
-                    PollErrorAction::Retry { wait, log_warning } => {
+                match classify_poll_error(&err, consecutive_rpc_errors) {
+                    PollErrorAction::Retry { log_warning } => {
+                        let wait = retry_backoff;
                         if log_warning {
                             writeln!(
                                 stderr,
@@ -110,14 +108,14 @@ pub(super) async fn poll_until_actionable(
                         retry_backoff = next_retry_backoff(retry_backoff);
                         wait
                     }
-                    PollErrorAction::Fail if is_retryable_poll_error(&err) => {
+                    PollErrorAction::FailExhausted => {
                         return Err(err).with_context(|| {
                             format!(
                                 "poll {review_id} failed after {consecutive_rpc_errors} consecutive RPC errors"
                             )
                         });
                     }
-                    PollErrorAction::Fail => return Err(err.into()),
+                    PollErrorAction::FailPermanent => return Err(err.into()),
                 }
             }
         };
@@ -191,42 +189,29 @@ mod tests {
             &TemporalClientError::InvalidInput("bad".to_string())
         ));
 
-        let wait = Duration::from_secs(4);
         assert_eq!(
-            classify_poll_error(&rpc_err, 1, wait),
-            PollErrorAction::Retry {
-                wait,
-                log_warning: true
-            }
+            classify_poll_error(&rpc_err, 1),
+            PollErrorAction::Retry { log_warning: true }
         );
         assert_eq!(
-            classify_poll_error(&rpc_err, 2, wait),
-            PollErrorAction::Retry {
-                wait,
-                log_warning: false
-            }
+            classify_poll_error(&rpc_err, 2),
+            PollErrorAction::Retry { log_warning: false }
         );
         assert_eq!(
-            classify_poll_error(&rpc_err, 10, wait),
-            PollErrorAction::Retry {
-                wait,
-                log_warning: true
-            }
+            classify_poll_error(&rpc_err, 10),
+            PollErrorAction::Retry { log_warning: true }
         );
         assert_eq!(
-            classify_poll_error(&rpc_err, MAX_CONSECUTIVE_RPC_ERRORS - 1, wait),
-            PollErrorAction::Retry {
-                wait,
-                log_warning: false
-            }
+            classify_poll_error(&rpc_err, MAX_CONSECUTIVE_RPC_ERRORS - 1),
+            PollErrorAction::Retry { log_warning: false }
         );
         assert_eq!(
-            classify_poll_error(&rpc_err, MAX_CONSECUTIVE_RPC_ERRORS, wait),
-            PollErrorAction::Fail
+            classify_poll_error(&rpc_err, MAX_CONSECUTIVE_RPC_ERRORS),
+            PollErrorAction::FailExhausted
         );
         assert_eq!(
-            classify_poll_error(&rejected_err, 1, wait),
-            PollErrorAction::Fail
+            classify_poll_error(&rejected_err, 1),
+            PollErrorAction::FailPermanent
         );
 
         let d1 = INITIAL_RETRY_BACKOFF;

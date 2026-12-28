@@ -3,7 +3,7 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-use krakozhia::gitdiff::{ReviewOptions, collect_review_snapshot};
+use krakozhia::gitdiff::{ReviewOptions, collect_review_snapshot, resolve_repo_context};
 use krakozhia::{RunEnv, run};
 use krakozhia_artifacts::MAX_SNAPSHOT_FILE_BYTES;
 use tempfile::TempDir;
@@ -91,12 +91,17 @@ async fn gitdiff_collects_full_repo_before_diff_and_skips_ignored_and_oversized(
     run_git(repo.path(), &["add", "."]);
     run_git(repo.path(), &["commit", "-m", "feat: add snapshot files"]);
     let head_sha = run_git(repo.path(), &["rev-parse", "HEAD"]);
+    let repo_ctx = resolve_repo_context(Some(repo.path()))
+        .await
+        .expect("resolve repo context");
 
-    let committed = collect_review_snapshot(&ReviewOptions {
-        work_dir: Some(repo.path().to_path_buf()),
-        base: Some(base_sha.clone()),
-        ..Default::default()
-    })
+    let committed = collect_review_snapshot(
+        repo_ctx.clone(),
+        &ReviewOptions {
+            base: Some(base_sha.clone()),
+            ..Default::default()
+        },
+    )
     .await
     .expect("collect committed snapshot");
 
@@ -144,12 +149,14 @@ async fn gitdiff_collects_full_repo_before_diff_and_skips_ignored_and_oversized(
     run_git(repo.path(), &["add", "app.rs"]);
     run_git(repo.path(), &["commit", "-m", "fix: v2 delta"]);
 
-    let rev2 = collect_review_snapshot(&ReviewOptions {
-        work_dir: Some(repo.path().to_path_buf()),
-        base: Some(base_sha.clone()),
-        prior_base_sha: Some(base_sha.clone()),
-        prior_head_sha: Some(head_sha.clone()),
-    })
+    let rev2 = collect_review_snapshot(
+        repo_ctx.clone(),
+        &ReviewOptions {
+            base: Some(base_sha.clone()),
+            prior_base_sha: Some(base_sha.clone()),
+            prior_head_sha: Some(head_sha.clone()),
+        },
+    )
     .await
     .expect("collect rev2 delta snapshot");
     assert_eq!(rev2.snapshot_input.meta.prior_head_sha, head_sha);
@@ -167,24 +174,28 @@ async fn gitdiff_collects_full_repo_before_diff_and_skips_ignored_and_oversized(
     );
 
     // Rebase onto a different base_sha falls back cleanly to Full instead of diffing upstream commits.
-    let rebased = collect_review_snapshot(&ReviewOptions {
-        work_dir: Some(repo.path().to_path_buf()),
-        base: Some(base_sha.clone()),
-        prior_base_sha: Some("1111111111111111111111111111111111111111".to_string()),
-        prior_head_sha: Some(head_sha.clone()),
-    })
+    let rebased = collect_review_snapshot(
+        repo_ctx.clone(),
+        &ReviewOptions {
+            base: Some(base_sha.clone()),
+            prior_base_sha: Some("1111111111111111111111111111111111111111".to_string()),
+            prior_head_sha: Some(head_sha.clone()),
+        },
+    )
     .await
     .expect("rebased branch must fall back cleanly");
     assert!(rebased.snapshot_input.delta_patch.is_none());
     assert!(rebased.snapshot_input.meta.delta_changed_files.is_empty());
 
     // Unreachable prior SHA falls back cleanly to Full (delta_patch = None) instead of failing.
-    let missing_prior = collect_review_snapshot(&ReviewOptions {
-        work_dir: Some(repo.path().to_path_buf()),
-        base: Some(base_sha.clone()),
-        prior_base_sha: Some(base_sha.clone()),
-        prior_head_sha: Some("deadbeefdeadbeefdeadbeefdeadbeefdeadbeef".to_string()),
-    })
+    let missing_prior = collect_review_snapshot(
+        repo_ctx,
+        &ReviewOptions {
+            base: Some(base_sha.clone()),
+            prior_base_sha: Some(base_sha.clone()),
+            prior_head_sha: Some("deadbeefdeadbeefdeadbeefdeadbeefdeadbeef".to_string()),
+        },
+    )
     .await
     .expect("missing prior commit must fall back cleanly");
     assert!(missing_prior.snapshot_input.delta_patch.is_none());

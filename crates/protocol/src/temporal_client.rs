@@ -382,7 +382,6 @@ fn map_grpc_status(wf_id: &str, status: &Status) -> TemporalClientError {
         Code::InvalidArgument
         | Code::AlreadyExists
         | Code::PermissionDenied
-        | Code::FailedPrecondition
         | Code::OutOfRange
         | Code::Unimplemented
         | Code::DataLoss
@@ -498,8 +497,11 @@ mod tests {
             ),
             (
                 "failed precondition",
-                WorkflowQueryError::Rpc(Status::new(Code::FailedPrecondition, "query failed")),
-                ExpectedKind::Rejected,
+                WorkflowQueryError::Rpc(Status::new(
+                    Code::FailedPrecondition,
+                    "no poller seen for task queue recently",
+                )),
+                ExpectedKind::Rpc,
             ),
             (
                 "invalid argument",
