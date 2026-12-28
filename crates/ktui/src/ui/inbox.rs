@@ -440,6 +440,26 @@ fn render_review_row<'a>(
             ));
         }
     }
+    if summary.has_warnings {
+        let sep = usize::from(!info_parts.is_empty());
+        let warn_label = if info_used + sep + 4 <= info_budget {
+            Some("WARN")
+        } else if info_used + sep + 2 <= info_budget {
+            Some("!W")
+        } else {
+            None
+        };
+        if let Some(label) = warn_label {
+            if sep > 0 {
+                info_parts.push(Span::raw(" "));
+            }
+            info_used += sep + label.len();
+            info_parts.push(Span::styled(
+                label,
+                Style::new().fg(FG_WARNING).add_modifier(Modifier::BOLD),
+            ));
+        }
+    }
     if !cols.wide && (summary.added_lines > 0 || summary.deleted_lines > 0) {
         let diff_label = format!("+{}", summary.added_lines);
         let sep = usize::from(!info_parts.is_empty());

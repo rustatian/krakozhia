@@ -728,3 +728,60 @@ fn modals_and_escape_sanitization_render_cleanly() {
     assert!(clean_text.contains("TitleSafe"));
     assert!(clean_text.contains("BodyClean"));
 }
+
+#[test]
+fn payload_gate_warnings_render_in_inbox_detail_banner_and_overview() {
+    let mut inbox = sample_inbox_state();
+    inbox.inbox.status_filter = InboxStatusFilter::All;
+    inbox.inbox.reviews[0].has_warnings = true;
+    inbox.inbox.reviews[2].has_warnings = true;
+    let inbox_text = buffer_text(&render_frame(&inbox, 120, 24).buf);
+    assert!(
+        inbox_text.contains("WARN"),
+        "expected WARN badge in inbox:\n{inbox_text}"
+    );
+    assert_eq!(
+        inbox_text.matches("WARN").count(),
+        2,
+        "expected WARN badge for both open and approved warned reviews:\n{inbox_text}"
+    );
+
+    let mut state = sample_detail_state();
+    if let Some(detail) = state.detail.as_mut() {
+        detail.warnings = vec![
+            "KB sync skipped: payload 1.62 MiB exceeds 1.50 MiB gate.\x1b[31m".to_string(),
+            "Workflow state (1.62 MiB) approaches the 2.00 MiB Temporal limit.".to_string(),
+        ];
+    }
+
+    // Persistent banner renders on Graph tab with (+1 more in 3:Overview) and stripped ANSI escapes.
+    let graph_text = buffer_text(&render_frame(&state, 120, 24).buf);
+    assert!(!graph_text.contains('\x1b'));
+    assert!(
+        graph_text.contains("WARN: KB sync skipped: payload 1.62 MiB exceeds 1.50 MiB gate."),
+        "missing warning banner on Graph tab:\n{graph_text}"
+    );
+    assert!(
+        graph_text.contains("(+1 more in 3:Overview)"),
+        "missing multi-warning suffix:\n{graph_text}"
+    );
+
+    // Narrow 30-col terminal drops suffix so warning text remains visible.
+    let narrow_graph = buffer_text(&render_frame(&state, 30, 16).buf);
+    assert!(
+        narrow_graph.contains("WARN: KB sync skipped"),
+        "narrow warning banner must preserve warning text:\n{narrow_graph}"
+    );
+    assert!(!narrow_graph.contains("3:Overview"));
+
+    // Overview renders the full Warnings section above Revision Summary.
+    if let Some(detail) = state.detail.as_mut() {
+        detail.select_tab(DetailTab::Overview);
+    }
+    let overview_text = buffer_text(&render_frame(&state, 120, 24).buf);
+    assert!(overview_text.contains("Warnings"));
+    assert!(overview_text.contains("KB sync skipped: payload 1.62 MiB exceeds 1.50 MiB gate."));
+    assert!(
+        overview_text.contains("Workflow state (1.62 MiB) approaches the 2.00 MiB Temporal limit.")
+    );
+}

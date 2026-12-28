@@ -464,7 +464,7 @@ pub(super) fn apply_action_result(
                     if !matches_route {
                         return;
                     }
-                    state.apply_review_detail(wf_state.detail);
+                    state.apply_workflow_state(*wf_state);
                 }
                 Err(err) => {
                     if !err.is_not_found {
@@ -485,7 +485,7 @@ pub(super) fn apply_action_result(
                 if matches_active {
                     ctx.review_fetch_seq = ctx.review_fetch_seq.wrapping_add(1);
                     ctx.detail_poll_in_flight = false;
-                    state.apply_review_detail(wf_state.detail);
+                    state.apply_workflow_state(*wf_state);
                 }
                 state.set_toast(ToastLevel::Success, message);
                 spawn_inbox_refresh(ctx, InboxRefreshTrigger::StateChanged, DEFAULT_LIST_LIMIT);

@@ -421,6 +421,9 @@ pub(super) fn write_state_output(
             writeln!(stdout, "Error: {}", audit.audit.error_message.trim())?;
         }
     }
+    for warning in &state.warnings {
+        writeln!(stdout, "Warning: {warning}")?;
+    }
     Ok(())
 }
 
@@ -635,5 +638,17 @@ mod tests {
         .unwrap();
         assert_eq!(from_file.len(), 1);
         assert_eq!(from_file[0].finding_id, 7);
+
+        let warned = ReviewWorkflowState {
+            warnings: vec![
+                "KB sync skipped: payload 1.60 MiB exceeds 1.50 MiB gate. Move KB sync to RustFS."
+                    .to_string(),
+            ],
+            ..Default::default()
+        };
+        let mut text_out = Vec::new();
+        write_state_output(&mut text_out, &warned, false).unwrap();
+        let rendered = String::from_utf8(text_out).unwrap();
+        assert!(rendered.contains("Warning: KB sync skipped: payload 1.60 MiB exceeds 1.50 MiB"));
     }
 }

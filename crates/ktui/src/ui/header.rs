@@ -9,6 +9,7 @@ use crate::state::{AppState, DetailTab, Route, ToastLevel};
 use super::theme::{
     BG_PANEL, FG_ACCENT, FG_ERROR, FG_MUTED, FG_SUCCESS, FG_TEXT, FG_WARNING, active_pill_style,
     bar_pad, muted_style, panel_style, review_status_badge, sanitize_terminal_text, truncate_chars,
+    truncate_display_width,
 };
 
 pub(super) fn render_detail_header(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
@@ -86,6 +87,35 @@ pub(super) fn render_detail_header(frame: &mut Frame<'_>, area: Rect, state: &Ap
         Paragraph::new(Line::from(tab_spans)).style(header_bg),
         rows[1],
     );
+}
+
+pub(super) fn render_warning_banner(frame: &mut Frame<'_>, area: Rect, warnings: &[String]) {
+    if area.width == 0 || area.height == 0 || warnings.is_empty() {
+        return;
+    }
+    let pad = bar_pad(area.width);
+    let prefix = format!("{pad}WARN: ");
+    let extra = warnings.len().saturating_sub(1);
+    let suffix = match (extra, area.width) {
+        (0, _) | (_, ..32) => String::new(),
+        (n, 32..56) => format!(" (+{n})"),
+        (n, 56..) => format!(" (+{n} more in 3:Overview)"),
+    };
+    let reserved = prefix.len().saturating_add(suffix.len());
+    let first_budget = usize::from(area.width).saturating_sub(reserved);
+    let first = truncate_display_width(&warnings[0], first_budget);
+    let line = Line::from(vec![
+        Span::styled(
+            prefix,
+            Style::new().fg(FG_WARNING).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(first, Style::new().fg(FG_WARNING)),
+        Span::styled(
+            suffix,
+            Style::new().fg(FG_WARNING).add_modifier(Modifier::BOLD),
+        ),
+    ]);
+    frame.render_widget(Paragraph::new(line).style(panel_style()), area);
 }
 
 pub(super) fn render_footer(frame: &mut Frame<'_>, area: Rect, state: &AppState) {

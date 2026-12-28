@@ -200,16 +200,48 @@ pub fn render_with_cache(
             header::render_footer(frame, chunks[1], state);
         }
         Route::Detail { .. } => {
-            let chunks = Layout::default()
-                .direction(Direction::Vertical)
-                .constraints([
-                    Constraint::Length(2),
-                    Constraint::Min(1),
-                    Constraint::Length(1),
-                ])
-                .split(area);
-            header::render_detail_header(frame, chunks[0], state);
-            let body = inset_body(chunks[1]);
+            struct DetailAreas {
+                header: Rect,
+                body: Rect,
+                footer: Rect,
+            }
+            let warnings = state
+                .detail
+                .as_ref()
+                .map_or(&[][..], |d| d.warnings.as_slice());
+            let areas = if warnings.is_empty() {
+                let chunks = Layout::default()
+                    .direction(Direction::Vertical)
+                    .constraints([
+                        Constraint::Length(2),
+                        Constraint::Min(1),
+                        Constraint::Length(1),
+                    ])
+                    .split(area);
+                DetailAreas {
+                    header: chunks[0],
+                    body: chunks[1],
+                    footer: chunks[2],
+                }
+            } else {
+                let chunks = Layout::default()
+                    .direction(Direction::Vertical)
+                    .constraints([
+                        Constraint::Length(2),
+                        Constraint::Length(1),
+                        Constraint::Min(1),
+                        Constraint::Length(1),
+                    ])
+                    .split(area);
+                header::render_warning_banner(frame, chunks[1], warnings);
+                DetailAreas {
+                    header: chunks[0],
+                    body: chunks[2],
+                    footer: chunks[3],
+                }
+            };
+            header::render_detail_header(frame, areas.header, state);
+            let body = inset_body(areas.body);
             let active_tab = state
                 .detail
                 .as_ref()
@@ -235,7 +267,7 @@ pub fn render_with_cache(
                     );
                 }
             }
-            header::render_footer(frame, chunks[2], state);
+            header::render_footer(frame, areas.footer, state);
         }
     }
 
