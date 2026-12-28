@@ -91,7 +91,7 @@ WITH donor_ranked AS (
     JOIN kb_projects p ON p.slug = m.old_slug
 ),
 best_base AS (
-    SELECT new_slug, name, repo_full_name
+    SELECT new_slug, name, description, repo_full_name
     FROM donor_ranked
     WHERE prio = 1
 ),
@@ -103,18 +103,10 @@ best_name AS (
     WHERE description <> '' OR lower(name) <> old_slug
     ORDER BY new_slug, prio ASC
 ),
-best_desc AS (
-    SELECT DISTINCT ON (new_slug)
-        new_slug,
-        description
-    FROM donor_ranked
-    WHERE description <> ''
-    ORDER BY new_slug, prio ASC
-),
 best_parent AS (
     SELECT DISTINCT ON (dr.new_slug)
         dr.new_slug,
-        dr.parent_slug
+        COALESCE(pm.new_slug, dr.parent_slug) AS parent_slug
     FROM donor_ranked dr
     LEFT JOIN _kb_project_merges pm ON pm.old_slug = dr.parent_slug
     WHERE dr.parent_slug IS NOT NULL
@@ -155,7 +147,7 @@ SELECT
     COALESCE(bn.name, bb.name) AS name,
     (bn.name IS NOT NULL) AS has_custom_name,
     bp.parent_slug,
-    COALESCE(bd.description, '') AS description,
+    bb.description,
     bb.repo_full_name,
     COALESCE(mm.metadata_json, '{}'::jsonb) AS metadata_json,
     db.created_at,
@@ -163,7 +155,6 @@ SELECT
 FROM best_base bb
 JOIN donor_bounds db ON db.new_slug = bb.new_slug
 LEFT JOIN best_name bn ON bn.new_slug = bb.new_slug
-LEFT JOIN best_desc bd ON bd.new_slug = bb.new_slug
 LEFT JOIN best_parent bp ON bp.new_slug = bb.new_slug
 LEFT JOIN merged_meta mm ON mm.new_slug = bb.new_slug;
 
@@ -199,14 +190,13 @@ WITH desired_parents AS (
         CASE
             WHEN pm.new_slug IS NOT NULL THEN pm.new_slug
             WHEN p.parent_slug IS NULL AND d.parent_slug IS NOT NULL
-            THEN COALESCE(dpm.new_slug, d.parent_slug)
+            THEN d.parent_slug
             ELSE p.parent_slug
         END AS parent_slug,
         (pm.new_slug IS NOT NULL OR (p.parent_slug IS NULL AND d.parent_slug IS NOT NULL)) AS changed
     FROM kb_projects p
     LEFT JOIN _kb_project_merges pm ON pm.old_slug = p.parent_slug
     LEFT JOIN _kb_project_donors d ON d.new_slug = p.slug
-    LEFT JOIN _kb_project_merges dpm ON dpm.old_slug = d.parent_slug
     WHERE NOT EXISTS (SELECT 1 FROM _kb_project_merges om WHERE om.old_slug = p.slug)
 ),
 resolved_parents AS (

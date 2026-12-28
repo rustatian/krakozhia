@@ -37,16 +37,19 @@ pub(crate) async fn lock_kb_projects_tx(
 }
 
 /// Finds the existing project slug owning `repo_full_name` (case-insensitive).
-pub(crate) async fn find_kb_project_slug_by_repo_tx(
-    tx: &mut Transaction<'_, Postgres>,
+pub(crate) async fn find_kb_project_slug_by_repo<'e, E>(
+    executor: E,
     repo_full_name: &str,
-) -> Result<Option<String>, StoreError> {
+) -> Result<Option<String>, StoreError>
+where
+    E: sqlx::PgExecutor<'e>,
+{
     let slug = sqlx::query_scalar(
         "SELECT slug FROM kb_projects
          WHERE repo_full_name <> '' AND lower(repo_full_name) = lower($1)",
     )
     .bind(repo_full_name)
-    .fetch_optional(&mut **tx)
+    .fetch_optional(executor)
     .await?;
     Ok(slug)
 }
@@ -101,7 +104,7 @@ impl Store {
         lock_kb_projects_tx(&mut tx).await?;
         if !repo_full_name.is_empty()
             && let Some(existing_slug) =
-                find_kb_project_slug_by_repo_tx(&mut tx, &repo_full_name).await?
+                find_kb_project_slug_by_repo(&mut *tx, &repo_full_name).await?
             && existing_slug != slug
         {
             return Err(StoreError::InvalidArgument(format!(

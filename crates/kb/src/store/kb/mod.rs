@@ -47,7 +47,7 @@ mod projects;
 mod search;
 
 pub use docs::{KbChunkWrite, KbDocUpsertInput, KbExistingDocCheck, KbUnchangedDocResult};
-pub(crate) use projects::{find_kb_project_slug_by_repo_tx, lock_kb_projects_tx};
+pub(crate) use projects::{find_kb_project_slug_by_repo, lock_kb_projects_tx};
 pub use search::KbSearchParams;
 
 const PG_FOREIGN_KEY_VIOLATION: &str = "23503";

@@ -506,14 +506,28 @@ async fn review_history_http_sync_reembed_skip_search_and_stats_mcp() {
 async fn review_sync_resolves_canonical_project_and_avoids_collisions() {
     use sha2::{Digest, Sha256};
 
+    let long_repo = "very-long-organization-name/service-component-boundary-extra-repo";
+    let long_hash = hex::encode(Sha256::digest(long_repo.as_bytes()));
+    let long_hash8 = &long_hash[..8];
+    let long_hashed_1 =
+        format!("very-long-organization-name-service-component-boundary-{long_hash8}");
+    let long_hashed_2 =
+        format!("very-long-organization-name-service-component-boundar-{long_hash8}-2");
+    assert_eq!(long_hashed_2.len(), 64);
+
     let db = TestDb::new().await;
     for (slug, repo) in [
         ("benchmarks", "rapira-rs/benchmarks"),
-        ("general", ""),
         ("flyhr-ai", ""),
         ("c", "x/c"),
         ("raw-c", "x/raw-c"),
         ("a-b-c", "a/b-c"),
+        ("service-component-boundary-extra-repo", "x/r1"),
+        (
+            "very-long-organization-name-service-component-boundary-extra-rep",
+            "x/r2",
+        ),
+        (long_hashed_1.as_str(), "x/r3"),
     ] {
         db.store
             .upsert_kb_project(&krakozhia_protocol::kb::UpsertKbProjectRequest {
@@ -573,6 +587,13 @@ async fn review_sync_resolves_canonical_project_and_avoids_collisions() {
             "other-bench",
         ),
         ("rev-canon-8", "raw-c", "a-b/c", abc_hashed_slug.as_str()),
+        ("rev-canon-9", "---", "", "general"),
+        (
+            "rev-canon-10",
+            "service-component-boundary-extra-repo",
+            long_repo,
+            long_hashed_2.as_str(),
+        ),
     ];
 
     for (review_id, raw_project, repo_full_name, expected_slug) in cases {
@@ -639,6 +660,8 @@ async fn review_sync_resolves_canonical_project_and_avoids_collisions() {
     let projects = db.store.list_kb_projects(None).await.unwrap();
     let flyhr = projects.iter().find(|p| p.slug == "flyhr-ai").unwrap();
     assert_eq!(flyhr.repo_full_name, "");
+    let general = projects.iter().find(|p| p.slug == "general").unwrap();
+    assert_eq!(general.repo_full_name, "");
     let widget_count = projects
         .iter()
         .filter(|p| {
@@ -659,11 +682,15 @@ async fn review_sync_resolves_canonical_project_and_avoids_collisions() {
         "flyhr-ai",
         "general",
         "local-sandbox",
+        long_hashed_1.as_str(),
+        long_hashed_2.as_str(),
         "org-general",
         "other-bench",
         "raw-c",
         "roadrunner-server-benchmarks",
         "rustatian-flyhr-ai",
+        "service-component-boundary-extra-repo",
+        "very-long-organization-name-service-component-boundary-extra-rep",
         "widget",
     ];
     expected.sort_unstable();

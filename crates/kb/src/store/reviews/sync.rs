@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 use sqlx::{Postgres, Row, Transaction};
 
 use super::{build_finding_search_text, decode_finding_row};
-use crate::store::kb::{find_kb_project_slug_by_repo_tx, lock_kb_projects_tx, validate_vector};
+use crate::store::kb::{find_kb_project_slug_by_repo, lock_kb_projects_tx, validate_vector};
 use crate::store::{Store, StoreError, api_err, parse_enum};
 
 /// Existing persisted embedding metadata for one finding, used to skip redundant re-embedding.
@@ -100,13 +100,8 @@ impl Store {
             return Ok(slug);
         }
 
-        if let Some(existing_slug) = sqlx::query_scalar::<_, String>(
-            "SELECT slug FROM kb_projects
-             WHERE repo_full_name <> '' AND lower(repo_full_name) = lower($1)",
-        )
-        .bind(repo_full_name)
-        .fetch_optional(&self.pool)
-        .await?
+        if let Some(existing_slug) =
+            find_kb_project_slug_by_repo(&self.pool, repo_full_name).await?
         {
             return Ok(existing_slug);
         }
@@ -114,52 +109,43 @@ impl Store {
         let mut proj_tx = self.pool.begin().await?;
         lock_kb_projects_tx(&mut proj_tx).await?;
         if let Some(existing_slug) =
-            find_kb_project_slug_by_repo_tx(&mut proj_tx, repo_full_name).await?
+            find_kb_project_slug_by_repo(&mut *proj_tx, repo_full_name).await?
         {
             proj_tx.commit().await?;
             return Ok(existing_slug);
         }
 
         let owner_repo = sanitize_kb_project_slug(&repo_full_name.replace('/', "-"));
+        let owner_base = owner_repo.as_deref().unwrap_or("repo");
         let hash_hex = hex::encode(Sha256::digest(
             repo_full_name.to_ascii_lowercase().as_bytes(),
         ));
         let hash8 = &hash_hex[..8];
-        let base_prefix = truncate_slug_prefix(
-            owner_repo.as_deref().unwrap_or("repo"),
-            KB_MAX_SLUG_BYTES - 9,
-        );
-        let hashed_candidate = format!("{base_prefix}-{hash8}");
 
-        let mut candidates = Vec::with_capacity(4);
+        let mut primary = Vec::with_capacity(3);
         for candidate in [
             repo_slug_from_full_name(repo_full_name),
             sanitize_kb_project_slug(raw_project),
             owner_repo.clone(),
-            Some(hashed_candidate),
         ]
         .into_iter()
         .flatten()
         {
-            if !candidates.contains(&candidate) {
-                candidates.push(candidate);
+            if candidate != "general" && !primary.contains(&candidate) {
+                primary.push(candidate);
             }
         }
 
-        for candidate in candidates {
-            if try_claim_project_slug_tx(&mut proj_tx, &candidate, repo_full_name).await? {
-                proj_tx.commit().await?;
-                return Ok(candidate);
-            }
-        }
+        let hashed = (1u32..=100).map(|n| {
+            let tail = match n {
+                1 => format!("-{hash8}"),
+                _ => format!("-{hash8}-{n}"),
+            };
+            let prefix = truncate_slug_prefix(owner_base, KB_MAX_SLUG_BYTES - tail.len());
+            format!("{prefix}{tail}")
+        });
 
-        for suffix in 2u32..=100 {
-            let tail = format!("-{hash8}-{suffix}");
-            let prefix = truncate_slug_prefix(
-                owner_repo.as_deref().unwrap_or("repo"),
-                KB_MAX_SLUG_BYTES - tail.len(),
-            );
-            let candidate = format!("{prefix}{tail}");
+        for candidate in primary.into_iter().chain(hashed) {
             if try_claim_project_slug_tx(&mut proj_tx, &candidate, repo_full_name).await? {
                 proj_tx.commit().await?;
                 return Ok(candidate);

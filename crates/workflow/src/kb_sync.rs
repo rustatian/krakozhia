@@ -159,7 +159,7 @@ mod tests {
         for body in [
             r#"{"review_id":"rev-1","project_slug":"","revisions_synced":0,"audits_synced":0,"findings_synced":0,"embedded_findings":0}"#,
             r#"{"review_id":"rev-1","project_slug":"   ","revisions_synced":0,"audits_synced":0,"findings_synced":0,"embedded_findings":0}"#,
-            r#"{"review_id":"rev-1"}"#,
+            r#"{"review_id":"rev-1","project_slug":"benchmarks"}"#,
             "not-json",
             "",
         ] {

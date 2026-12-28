@@ -157,8 +157,8 @@ mod tests {
             "INSERT INTO kb_projects (slug, name, parent_slug, description, repo_full_name, metadata_json, created_at, updated_at) VALUES
              ('rapira', 'Rapira', NULL, 'Rapira runtime', 'rapira-rs/rapira', '{}'::jsonb, '2026-12-20T00:00:00Z', '2026-12-20T00:00:00Z'),
              ('rapira-benchmarks', 'Rapira Benchmarks', 'rapira', 'Bench harness', 'rapira-rs/benchmarks', '{}'::jsonb, '2026-12-21T00:00:00Z', '2026-12-21T00:00:00Z'),
-             ('redlamp-me', 'Redlamp.me', NULL, 'Algorithms platform', 'rustatian/redlamp.me', '{\"tier\":\"core\",\"shared\":\"d1\"}'::jsonb, '2026-12-24T00:00:00Z', '2026-12-24T00:00:00Z'),
-             ('redlamp-legacy', 'redlamp-legacy', 'rapira', '', 'Rustatian/Redlamp.Me', '{\"legacy\":\"kept\",\"shared\":\"d2\"}'::jsonb, '2026-12-20T00:00:00Z', '2026-12-29T00:00:00Z'),
+             ('redlamp-me', 'Redlamp.me', NULL, 'Algorithms platform', 'rustatian/redlamp.me', '{\"tier\":\"core\",\"donor_shared\":\"d1\",\"shared\":\"d1\"}'::jsonb, '2026-12-24T00:00:00Z', '2026-12-24T00:00:00Z'),
+             ('redlamp-legacy', 'redlamp-legacy', 'rapira', '', 'Rustatian/Redlamp.Me', '{\"legacy\":\"kept\",\"donor_shared\":\"d2\",\"shared\":\"d2\"}'::jsonb, '2026-12-20T00:00:00Z', '2026-12-29T00:00:00Z'),
              ('redlamp.me', 'redlamp.me', NULL, '', 'rustatian/redlamp.me', '{\"extra\":\"yes\",\"shared\":\"target\"}'::jsonb, '2026-12-28T00:00:00Z', '2026-12-28T00:00:00Z'),
              ('parent-old', 'Parent Old', NULL, 'Parent desc', 'org/parent-repo', '{}'::jsonb, '2026-12-20T00:00:00Z', '2026-12-20T00:00:00Z'),
              ('child-old', 'Child Old', 'parent-old', 'Child desc', 'org/child-repo', '{}'::jsonb, '2026-12-21T00:00:00Z', '2026-12-21T00:00:00Z'),
@@ -303,6 +303,7 @@ mod tests {
             serde_json::json!({
                 "tier": "core",
                 "legacy": "kept",
+                "donor_shared": "d1",
                 "extra": "yes",
                 "shared": "target"
             })
