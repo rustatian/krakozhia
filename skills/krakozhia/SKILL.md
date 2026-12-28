@@ -24,8 +24,26 @@ Use the `krakozhia` CLI for code reviews and skills bundle uploads, and `krakozh
 
 ## Other Commands
 
-- **Build, install, and test:** Run `make build-push` to build `linux/amd64` Fedora 45 images on BuildKit (`wodka`) and push `kb`, `workflow`, and `worker` to `registry.lab.rustatian.me/krakozhia`. Run `make install` to install `krakozhia` and `ktui`, `make sync-skills` to upload `skills/bundle.tar.zst`, `make test` to run workspace checks and `kb/hooks` tests, and `ktui [review_id]` to open reviews inside Rex (`OSC 7501`, `OSC 7577`).
+- **Build, install, and test:** Run `make build-push` (or `make build-push-kb`, `make build-push-workflow`, `make build-push-worker`) to build `linux/amd64` Fedora 45 images on BuildKit (`wodka`) and push them to `registry.lab.rustatian.me/krakozhia` (`TAG` defaults to the exact Git tag on `HEAD`, with `sha-<short>` fallback). Run `make install` (or `make install-cli`, `make install-ktui`) to install local binaries, `make sync-skills` to upload `skills/bundle.tar.zst`, `make test` to run workspace checks and `kb/hooks` tests, and `ktui [review_id]` to open reviews inside Rex (`OSC 7501`, `OSC 7577`).
 - **Inspect or watch reviews:** `krakozhia review watch <id> [--timeout DUR] [--ignore-approved]` (always prints JSON; do not pass `--json`) and `krakozhia review list [--project P] [--status S] [-k N] [--json]`. RustFS expires `reviews/` snapshots automatically after 14 days.
 - **Review skills bundle:** `krakozhia skills upload [--manifest kb/review-skills.json] [--dry-run] [--json]` validates frontmatter, merges optional overlays into `SKILL.md`, and uploads `skills/bundle.tar.zst`. Workers refresh the cached bundle automatically by RustFS ETag.
 - **Knowledge Base (11 MCP tools):** `krakozhia-kb` exposes `kb_list_projects`, `kb_upsert_project`, `kb_save_doc`, `kb_get_doc`, `kb_list_docs`, `kb_search`, `kb_record_benchmark`, `kb_query_benchmarks`, `kb_get_review`, `kb_search_reviews`, and `kb_review_stats` on `/mcp`. Hybrid search uses `gemini-embedding-2` (1536-dim `pgvector` HNSW), `tsvector` FTS, and `pg_trgm` fallback with RRF fusion. Keep `AGENTS.md`, rules, hooks, and skills in `kb/` rather than storing them as KB documents.
 - **Workflow host and reviewer workers:** `krakozhia-workflow` runs as a standalone always-on pod polling `krakozhia-review-workflow` (`ReviewWorkflow` with in-process audit passes and trusted `sync_review_to_kb` HTTP sync to `KRAKOZHIA_KB_URL`). `krakozhia-worker` runs in KEDA-scaled pods (`--concurrency 1 --work-root /work`, max 6 pods, with optional `--cli-bin`, `--cli-mode`, `--cli-arg`), caches `skills/bundle.tar.zst` by ETag, reads S3 credentials from mounted secret files (`KRAKOZHIA_S3_ACCESS_KEY_FILE` and `KRAKOZHIA_S3_SECRET_KEY_FILE`), runs with `cwd = repo/`, defaults to `gemini-4-neon-high`, returns outcomes inline through Temporal, and receives no database DSN, KB URL, API token, or GitHub token.
+
+## Release and Deploy Flow
+
+Release deploys use immutable SemVer Git tags (`vX.Y.Z`) instead of raw commit SHAs. Never overwrite a published image tag. For a release, set `[workspace.package].version` in `Cargo.toml` to `X.Y.Z`, run `make test`, create a signed commit on `main`, create a signed annotated tag (`git tag -s vX.Y.Z -m "vX.Y.Z"`), push `main` and the tag (`git push origin main vX.Y.Z`), and execute only the actions required for the changed paths below:
+
+| What changed | Build and local action | Cluster manifest target (`rustatian/infrastructure`) |
+| :--- | :--- | :--- |
+| `crates/protocol` | Cut tag, `make build-push`, `make install` | Pin tag in `02-deployment.yaml`, `04-workflow.yaml`, and `05-worker.yaml` (`seed-cli-auth` and `worker`) |
+| `crates/artifacts` | Cut tag, `make build-push-worker`, `make install-cli` | Pin tag in `05-worker.yaml` (`seed-cli-auth` and `worker`) |
+| `crates/kb` or `Dockerfile` (`kb`) | Cut tag, `make build-push-kb` | Pin tag in `02-deployment.yaml` |
+| `crates/workflow` or `Dockerfile` (`workflow`) | Cut tag, `make build-push-workflow` | Pin tag in `04-workflow.yaml` |
+| `crates/worker` or `deploy/docker/Dockerfile.worker` | Cut tag, `make build-push-worker` | Pin tag in `05-worker.yaml` (`seed-cli-auth` and `worker`) |
+| `crates/cli` | Cut tag, `make install-cli` | None (local binary only) |
+| `crates/ktui` | Cut tag, `make install-ktui` | None (local binary only) |
+| `kb/skills/**` or `kb/review-skills.json` | Run `make sync-skills` | None (uploads `skills/bundle.tar.zst` to RustFS; workers refresh by ETag) |
+| `skills/krakozhia/SKILL.md` | Copy to `~/.agents/skills/krakozhia/SKILL.md` | If workers need the updated embedded `KRAKOZHIA_SKILL.md`, cut tag, run `make build-push-worker`, and pin `05-worker.yaml` (`seed-cli-auth` and `worker`) |
+
+When cluster manifests under `infrastructure/k8s/applications/krakozhia/manifests/` change, bump `04-workflow.yaml` and `05-worker.yaml` in the same commit whenever both change so ArgoCD upgrades the workflow host and activity workers together. Validate edited manifests with `kubectl apply --dry-run=server --server-side --force-conflicts -f <files>`, push `master`, trigger `kubectl -n argocd annotate application krakozhia argocd.argoproj.io/refresh=hard --overwrite`, and wait with `kubectl -n krakozhia wait --for=jsonpath='{.spec.template.spec.containers[0].image}'='<image>' deployment/<name>` plus `kubectl -n krakozhia rollout status deployment/<name>`.
