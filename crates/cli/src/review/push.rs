@@ -134,6 +134,7 @@ pub(super) async fn run_push(
                 file_count: snap.file_count,
                 models: model_override,
                 fixed_finding_ids,
+                ..Default::default()
             };
             match temporal.push_revision(&id, &input).await {
                 Ok(state) => state,
@@ -164,6 +165,7 @@ pub(super) async fn run_push(
                 deleted_lines: snap.deleted_lines,
                 file_count: snap.file_count,
                 models: model_override.unwrap_or_default(),
+                ..Default::default()
             };
             let initial_memo = ReviewSummary {
                 review: Review {
@@ -178,11 +180,13 @@ pub(super) async fn run_push(
                     current_revision: 1,
                     created_at: now,
                     updated_at: now,
+                    ..Default::default()
                 },
                 file_count: snap.file_count,
                 added_lines: snap.added_lines,
                 deleted_lines: snap.deleted_lines,
                 audit_summary: None,
+                has_warnings: false,
             };
             if let Err(err) = temporal
                 .start_review(temporal_task_queue, &input, &initial_memo)
@@ -232,11 +236,7 @@ pub(super) fn resolve_model_config(override_model: Option<&str>) -> ReviewModelC
     let Some(model) = non_empty(override_model) else {
         return ReviewModelConfig::default();
     };
-    ReviewModelConfig {
-        planner_model: model.to_string(),
-        reviewer_model: model.to_string(),
-        synthesizer_model: model.to_string(),
-    }
+    ReviewModelConfig::all(model)
 }
 
 pub(super) fn read_markdown_file(raw_path: &str, flag_name: &str) -> Result<String> {

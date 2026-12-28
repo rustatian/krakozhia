@@ -6,7 +6,9 @@ use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::finding::{ReviewFinding, ReviewFindingLikelihood, ReviewFindingTriageStatus};
+use crate::finding::{
+    ReviewFinding, ReviewFindingLikelihood, ReviewFindingSeverity, ReviewFindingTriageStatus,
+};
 use crate::is_zero_i32;
 
 const DEFAULT_REVIEW_MODEL: &str = "gemini-4-neon-high";
@@ -14,6 +16,25 @@ const DEFAULT_REVIEW_MODEL: &str = "gemini-4-neon-high";
 fn default_review_model() -> String {
     DEFAULT_REVIEW_MODEL.to_string()
 }
+
+/// Review depth level controlling specialist fan-out.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewDepth {
+    /// Single general finder pass plus verification.
+    Quick,
+    /// Planner with up to 4 specialist lenses (general finder on tiny diffs) plus verification.
+    #[default]
+    Standard,
+    /// Full specialist coverage across all applicable lenses plus verification.
+    Deep,
+}
+
+impl_str_enum!(ReviewDepth, "review depth", {
+    Quick => "quick",
+    Standard => "standard",
+    Deep => "deep",
+});
 
 /// Configurable model parameters for an audit pass.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -23,6 +44,10 @@ pub struct ReviewModelConfig {
     #[serde(default = "default_review_model")]
     pub reviewer_model: String,
     #[serde(default = "default_review_model")]
+    pub deduplicator_model: String,
+    #[serde(default = "default_review_model")]
+    pub verifier_model: String,
+    #[serde(default = "default_review_model")]
     pub synthesizer_model: String,
 }
 
@@ -31,16 +56,32 @@ impl Default for ReviewModelConfig {
         Self {
             planner_model: default_review_model(),
             reviewer_model: default_review_model(),
+            deduplicator_model: default_review_model(),
+            verifier_model: default_review_model(),
             synthesizer_model: default_review_model(),
         }
     }
 }
 
 impl ReviewModelConfig {
+    /// Builds a model config assigning one model to every audit stage.
+    pub fn all(model: impl Into<String>) -> Self {
+        let model = model.into();
+        Self {
+            planner_model: model.clone(),
+            reviewer_model: model.clone(),
+            deduplicator_model: model.clone(),
+            verifier_model: model.clone(),
+            synthesizer_model: model,
+        }
+    }
+
     /// Returns the configured model identifier for `step`, falling back to `DEFAULT_REVIEW_MODEL`.
     pub fn model_for(&self, step: ReviewStep) -> &str {
         let raw = match step {
             ReviewStep::Planner => self.planner_model.trim(),
+            ReviewStep::Deduplicator => self.deduplicator_model.trim(),
+            ReviewStep::Verifier => self.verifier_model.trim(),
             ReviewStep::Synthesizer => self.synthesizer_model.trim(),
             ReviewStep::General
             | ReviewStep::CorrectnessSecurity
@@ -123,6 +164,10 @@ pub enum ReviewStep {
     PerformanceSystems,
     /// Infrastructure and operations specialist.
     InfraOps,
+    /// Stage 2 duplicate grouping and broken-anchor filtering.
+    Deduplicator,
+    /// Stage 3 adversarial verification batch.
+    Verifier,
     /// Stage 2 deduplication and dismissal synthesis.
     Synthesizer,
 }
@@ -138,6 +183,8 @@ impl ReviewStep {
             Self::TestsVerification => "tests-verification",
             Self::PerformanceSystems => "performance-systems",
             Self::InfraOps => "infra-ops",
+            Self::Deduplicator => "deduplicator",
+            Self::Verifier => "verifier",
             Self::Synthesizer => "synthesizer",
         }
     }
@@ -151,6 +198,8 @@ impl ReviewStep {
             | Self::TestsVerification
             | Self::PerformanceSystems
             | Self::InfraOps => ReviewAuditNodeKind::Specialist,
+            Self::Deduplicator => ReviewAuditNodeKind::Deduplicator,
+            Self::Verifier => ReviewAuditNodeKind::Verifier,
             Self::Synthesizer => ReviewAuditNodeKind::Synthesizer,
         }
     }
@@ -165,6 +214,8 @@ impl ReviewStep {
             Self::TestsVerification => "Tests & Verification",
             Self::PerformanceSystems => "Performance & Systems",
             Self::InfraOps => "Infra & Ops",
+            Self::Deduplicator => "Deduplicator",
+            Self::Verifier => "Verifier",
             Self::Synthesizer => "Synthesizer",
         }
     }
@@ -177,7 +228,11 @@ impl ReviewStep {
             Self::TestsVerification => Some(SpecialistLens::TestsVerification),
             Self::PerformanceSystems => Some(SpecialistLens::PerformanceSystems),
             Self::InfraOps => Some(SpecialistLens::InfraOps),
-            Self::Planner | Self::General | Self::Synthesizer => None,
+            Self::Planner
+            | Self::General
+            | Self::Deduplicator
+            | Self::Verifier
+            | Self::Synthesizer => None,
         }
     }
 }
@@ -275,6 +330,10 @@ pub enum ReviewAuditNodeKind {
     Reviewer,
     /// Specialist lens reviewer.
     Specialist,
+    /// Stage 2 deduplication node.
+    Deduplicator,
+    /// Stage 3 adversarial verification batch node.
+    Verifier,
     /// Stage 2 deduplication and synthesis node.
     Synthesizer,
 }
@@ -283,6 +342,8 @@ impl_str_enum!(ReviewAuditNodeKind, "audit node kind", {
     Planner => "planner",
     Reviewer => "reviewer",
     Specialist => "specialist",
+    Deduplicator => "deduplicator",
+    Verifier => "verifier",
     Synthesizer => "synthesizer",
 });
 
@@ -306,6 +367,10 @@ pub struct ReviewAuditSummary {
     pub total_findings: i32,
     pub confirmed_count: i32,
     pub dismissed_count: i32,
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub unverified_count: i32,
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub disputed_count: i32,
     pub approved_fix_count: i32,
     pub fixed_count: i32,
 }
@@ -317,6 +382,8 @@ pub struct ReviewAudit {
     pub review_id: String,
     pub revision: i32,
     pub mode: ReviewAuditMode,
+    #[serde(default)]
+    pub depth: ReviewDepth,
     /// Base revision number for delta audits.
     #[serde(default, skip_serializing_if = "is_zero_i32")]
     pub base_revision: i32,
@@ -366,12 +433,33 @@ impl ReviewAuditRun {
         models: &ReviewModelConfig,
         now: DateTime<Utc>,
     ) -> Self {
+        Self::queued_with_key(
+            id,
+            audit_id,
+            step.node_key(),
+            step,
+            step.label(),
+            models,
+            now,
+        )
+    }
+
+    /// Builds a queued run record with a custom batch node key and display label.
+    pub fn queued_with_key(
+        id: i64,
+        audit_id: &str,
+        node_key: &str,
+        step: ReviewStep,
+        label: &str,
+        models: &ReviewModelConfig,
+        now: DateTime<Utc>,
+    ) -> Self {
         Self {
             id,
             audit_id: audit_id.to_string(),
-            node_key: step.node_key().to_string(),
+            node_key: node_key.to_string(),
             node_kind: step.node_kind(),
-            label: step.label().to_string(),
+            label: label.to_string(),
             model: models.model_for(step).to_string(),
             status: ReviewAuditRunStatus::Queued,
             stage_message: "Queued".to_string(),
@@ -444,6 +532,75 @@ pub struct AuditPlan {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skipped: Vec<SkippedSpecialist>,
 }
+
+/// Per-finding dispute submitted by a coding agent with runtime or test proof.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DisputeDecisionInput {
+    /// Finding identifier to dispute.
+    pub finding_id: i64,
+    /// Concrete runtime, source, or test proof showing why the finding is a false positive.
+    pub note: String,
+}
+
+/// Output produced by the Stage 2 deduplicator activity.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DeduplicatorOutput {
+    /// Short deduplication summary Markdown.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub summary_md: String,
+    /// Duplicate finding clusters sharing one root cause.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clusters: Vec<DuplicateCluster>,
+    /// Findings dropped only because their anchor is broken and unrecoverable.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub broken_anchor_dismissals: Vec<SynthesizerDismissal>,
+}
+
+/// Verdict emitted by an adversarial verifier worker for one candidate finding.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum VerifierVerdictKind {
+    /// Candidate defect is reproducible and valid on a real code path.
+    #[default]
+    Verified,
+    /// Candidate finding is a false positive, speculative nit, or repeats a prior dismissal.
+    Dismissed,
+}
+
+impl_str_enum!(VerifierVerdictKind, "verifier verdict", {
+    Verified => "verified",
+    Dismissed => "dismissed",
+});
+
+/// Verification verdict for one finding inside a verifier batch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct VerifierFindingVerdict {
+    /// Candidate finding identifier.
+    pub finding_id: i64,
+    /// Verified or dismissed outcome.
+    pub verdict: VerifierVerdictKind,
+    /// Calibrated severity after checking real impact and reachability.
+    pub calibrated_severity: ReviewFindingSeverity,
+    /// Optional calibrated likelihood.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calibrated_likelihood: Option<ReviewFindingLikelihood>,
+    /// Concise proof citing file paths, line numbers, and callers.
+    pub verifier_note: String,
+}
+
+/// Output produced by one Stage 3 adversarial verifier batch activity.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct VerifierBatchOutput {
+    /// Short summary of this verification batch.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub summary_md: String,
+    /// Verification verdicts for findings in this batch.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verdicts: Vec<VerifierFindingVerdict>,
+}
+
+/// Duplicate finding cluster emitted during deduplication.
+pub type DuplicateCluster = SynthesizerCluster;
 
 /// Duplicate finding cluster emitted by the synthesizer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -619,9 +776,43 @@ mod tests {
             DEFAULT_REVIEW_MODEL
         );
         assert_eq!(
+            models.model_for(ReviewStep::Deduplicator),
+            DEFAULT_REVIEW_MODEL
+        );
+        assert_eq!(models.model_for(ReviewStep::Verifier), DEFAULT_REVIEW_MODEL);
+        assert_eq!(
             models.model_for(ReviewStep::Synthesizer),
             DEFAULT_REVIEW_MODEL
         );
+        let custom = ReviewModelConfig {
+            planner_model: "p-mod".to_string(),
+            reviewer_model: "r-mod".to_string(),
+            deduplicator_model: "d-mod".to_string(),
+            verifier_model: "v-mod".to_string(),
+            synthesizer_model: "s-mod".to_string(),
+        };
+        assert_eq!(custom.model_for(ReviewStep::Planner), "p-mod");
+        assert_eq!(custom.model_for(ReviewStep::General), "r-mod");
+        assert_eq!(custom.model_for(ReviewStep::Deduplicator), "d-mod");
+        assert_eq!(custom.model_for(ReviewStep::Verifier), "v-mod");
+        let all_models = ReviewModelConfig::all("gemini-4-neon-xhigh");
+        assert_eq!(
+            all_models.model_for(ReviewStep::Verifier),
+            "gemini-4-neon-xhigh"
+        );
+        assert_eq!(
+            all_models.model_for(ReviewStep::Deduplicator),
+            "gemini-4-neon-xhigh"
+        );
+        for depth in [ReviewDepth::Quick, ReviewDepth::Standard, ReviewDepth::Deep] {
+            assert_eq!(ReviewDepth::from_str(depth.as_str()), Ok(depth));
+        }
+        for verdict in [
+            VerifierVerdictKind::Verified,
+            VerifierVerdictKind::Dismissed,
+        ] {
+            assert_eq!(VerifierVerdictKind::from_str(verdict.as_str()), Ok(verdict));
+        }
         for st in [
             ReviewAuditStatus::Reviewing,
             ReviewAuditStatus::AwaitingTriage,
@@ -639,6 +830,8 @@ mod tests {
             (ReviewAuditNodeKind::Planner, false),
             (ReviewAuditNodeKind::Reviewer, true),
             (ReviewAuditNodeKind::Specialist, true),
+            (ReviewAuditNodeKind::Deduplicator, false),
+            (ReviewAuditNodeKind::Verifier, false),
             (ReviewAuditNodeKind::Synthesizer, false),
         ] {
             assert_eq!(kind.is_reviewer(), expected, "{kind}");

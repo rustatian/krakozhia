@@ -296,6 +296,7 @@ pub(super) fn dispatch_effects(
                             &SubmitFixPlanInput {
                                 audit_id,
                                 approved_finding_ids: live_confirmed_ids,
+                                ..Default::default()
                             },
                         )
                         .await

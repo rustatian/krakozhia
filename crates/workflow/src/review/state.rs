@@ -192,6 +192,8 @@ impl ReviewWorkflow {
         ReviewWorkflowState {
             detail: self.detail.clone(),
             phase: self.derive_phase(),
+            models: self.models.clone(),
+            warnings: Vec::new(),
         }
     }
 
@@ -247,6 +249,7 @@ impl ReviewWorkflow {
                 dismissed_count,
                 approved_fix_count,
                 fixed_count,
+                ..Default::default()
             }
         });
 
@@ -256,6 +259,7 @@ impl ReviewWorkflow {
             added_lines: self.added_lines,
             deleted_lines: self.deleted_lines,
             audit_summary,
+            has_warnings: false,
         }
     }
 
@@ -280,6 +284,7 @@ impl ReviewWorkflow {
             error_message: String::new(),
             created_at: now,
             updated_at: now,
+            ..Default::default()
         };
         self.detail.latest_audit = Some(ReviewAuditDetailResponse {
             audit,
@@ -306,6 +311,7 @@ impl ReviewWorkflow {
             prior_triage_md: req.prior_triage_md,
             gate: req.gate,
             models: self.models.clone(),
+            ..Default::default()
         };
         self.pending_audit = Some(AuditPassWorkflowInput {
             ctx,
@@ -366,6 +372,7 @@ impl ReviewWorkflow {
             step_summary_md: input.step_summary_md.clone(),
             snapshot_origin: input.snapshot_origin,
             created_at: now,
+            ..Default::default()
         };
         self.detail.revisions.push(ReviewRevisionInfo {
             revision: next_rev,

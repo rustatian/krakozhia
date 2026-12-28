@@ -66,6 +66,18 @@ impl_str_enum!(ReviewFindingSeverity, "finding severity", {
     Low => "low",
 });
 
+impl ReviewFindingSeverity {
+    /// Returns deterministic sort rank (`0` is highest severity).
+    pub const fn rank(self) -> u8 {
+        match self {
+            Self::Critical => 0,
+            Self::High => 1,
+            Self::Medium => 2,
+            Self::Low => 3,
+        }
+    }
+}
+
 /// Finding trigger likelihood level.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -128,6 +140,65 @@ impl_str_enum!(ReviewFindingCategory, "finding category", {
     Other => "other",
 });
 
+impl ReviewFindingCategory {
+    /// Returns deterministic sort rank placing correctness and security defects first.
+    pub const fn rank(self) -> u8 {
+        match self {
+            Self::Security => 0,
+            Self::DataLoss => 1,
+            Self::Concurrency => 2,
+            Self::Bug => 3,
+            Self::Spec => 4,
+            Self::Performance => 5,
+            Self::Test => 6,
+            Self::DeadTest => 7,
+            Self::Standards => 8,
+            Self::Simplification => 9,
+            Self::Other => 10,
+        }
+    }
+}
+
+/// Verification and dispute lifecycle state for a finding.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum FindingVerificationStatus {
+    /// Emitted by a finder and waiting for verification.
+    #[default]
+    Pending,
+    /// Verified by an adversarial verifier worker against repository code.
+    Verified,
+    /// Dismissed by a verifier or deduplicator with proof.
+    VerifierDismissed,
+    /// Passed through without verification because the verifier batch failed.
+    Unverified,
+    /// Disputed by the local coding agent with runtime or test proof.
+    Disputed,
+    /// Dismissed by the human reviewer in `ktui`.
+    HumanDismissed,
+}
+
+impl_str_enum!(FindingVerificationStatus, "verification status", {
+    Pending => "pending",
+    Verified => "verified",
+    VerifierDismissed => "verifier_dismissed",
+    Unverified => "unverified",
+    Disputed => "disputed",
+    HumanDismissed => "human_dismissed",
+});
+
+impl FindingVerificationStatus {
+    /// Returns true when the finding is dismissed by either the verifier or human reviewer.
+    pub const fn is_dismissed(self) -> bool {
+        matches!(self, Self::VerifierDismissed | Self::HumanDismissed)
+    }
+
+    /// Returns true when the finding awaits human review or fix selection.
+    pub const fn is_actionable(self) -> bool {
+        matches!(self, Self::Verified | Self::Unverified | Self::Disputed)
+    }
+}
+
 /// Main-agent triage verdict on a finding.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -183,6 +254,9 @@ pub struct ReviewFinding {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duplicate_of_id: Option<i64>,
     pub severity: ReviewFindingSeverity,
+    /// Original severity emitted by the finder when recalibrated by the verifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_severity: Option<ReviewFindingSeverity>,
     pub likelihood: ReviewFindingLikelihood,
     pub category: ReviewFindingCategory,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -207,6 +281,12 @@ pub struct ReviewFinding {
     pub triage_status: ReviewFindingTriageStatus,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub main_agent_note: String,
+    #[serde(default)]
+    pub verification_status: FindingVerificationStatus,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub verifier_note: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub dispute_note: String,
     pub human_decision: ReviewFindingHumanDecision,
     #[serde(default, skip_serializing_if = "is_zero_i32")]
     pub fixed_in_revision: i32,
@@ -366,5 +446,33 @@ mod tests {
         assert_eq!(out[0].start_line, 0);
         assert_eq!(out[0].end_line, 0);
         assert_eq!(out[0].snippet, long_snippet);
+    }
+
+    #[test]
+    fn verification_status_and_severity_category_ranks_are_ordered() {
+        use std::str::FromStr as _;
+
+        let statuses = [
+            (FindingVerificationStatus::Pending, false, false),
+            (FindingVerificationStatus::Verified, false, true),
+            (FindingVerificationStatus::VerifierDismissed, true, false),
+            (FindingVerificationStatus::Unverified, false, true),
+            (FindingVerificationStatus::Disputed, false, true),
+            (FindingVerificationStatus::HumanDismissed, true, false),
+        ];
+        for (status, want_dismissed, want_actionable) in statuses {
+            assert_eq!(
+                FindingVerificationStatus::from_str(status.as_str()),
+                Ok(status)
+            );
+            assert_eq!(status.is_dismissed(), want_dismissed, "{status}");
+            assert_eq!(status.is_actionable(), want_actionable, "{status}");
+        }
+        assert!(ReviewFindingSeverity::Critical.rank() < ReviewFindingSeverity::High.rank());
+        assert!(ReviewFindingSeverity::High.rank() < ReviewFindingSeverity::Medium.rank());
+        assert!(ReviewFindingSeverity::Medium.rank() < ReviewFindingSeverity::Low.rank());
+        assert!(ReviewFindingCategory::Security.rank() < ReviewFindingCategory::Bug.rank());
+        assert!(ReviewFindingCategory::Bug.rank() < ReviewFindingCategory::Test.rank());
+        assert!(ReviewFindingCategory::Test.rank() < ReviewFindingCategory::Simplification.rank());
     }
 }

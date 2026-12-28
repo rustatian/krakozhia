@@ -3,7 +3,7 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::audit::{ReviewAuditDetailResponse, ReviewAuditSummary};
+use crate::audit::{ReviewAuditDetailResponse, ReviewAuditSummary, ReviewDepth};
 use crate::is_zero_i32;
 
 /// Normalizes an `owner/repo` string (stripping trailing `.git`), returning empty on invalid input.
@@ -109,6 +109,8 @@ pub struct Review {
     #[serde(default)]
     pub base_sha: String,
     pub status: ReviewStatus,
+    #[serde(default)]
+    pub depth: ReviewDepth,
     pub current_revision: i32,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -140,6 +142,8 @@ pub struct ReviewRevision {
     pub step_summary_md: String,
     #[serde(default)]
     pub snapshot_origin: SnapshotOrigin,
+    #[serde(default)]
+    pub depth: ReviewDepth,
     pub created_at: DateTime<Utc>,
 }
 
@@ -152,6 +156,9 @@ pub struct ReviewSummary {
     pub deleted_lines: i32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audit_summary: Option<ReviewAuditSummary>,
+    /// True when `ReviewWorkflowState::warnings` is non-empty.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_warnings: bool,
 }
 
 /// Full review workbench state returned by `ReviewWorkflow::get_state`.
@@ -189,10 +196,16 @@ pub struct RevisionSnapshotMeta {
     pub base_sha: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub head_sha: String,
+    /// Previous revision head SHA when `delta.patch` is included in this snapshot.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub prior_head_sha: String,
     #[serde(default)]
     pub snapshot_origin: SnapshotOrigin,
     #[serde(default)]
     pub changed_files: Vec<RevisionChangedFile>,
+    /// Files changed between `prior_head_sha` and `head_sha` in delta snapshots.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub delta_changed_files: Vec<RevisionChangedFile>,
     #[serde(default)]
     pub tracked_file_count: usize,
     #[serde(default)]
@@ -213,5 +226,24 @@ mod tests {
         for (status, expected) in cases {
             assert_eq!(status.is_closed(), expected, "{status}");
         }
+    }
+
+    #[test]
+    fn review_summary_has_warnings_omits_false_and_round_trips_true() {
+        let clean = ReviewSummary::default();
+        let json = serde_json::to_string(&clean).expect("serialize clean summary");
+        assert!(!json.contains("has_warnings"));
+        let decoded: ReviewSummary =
+            serde_json::from_str(&json).expect("deserialize clean summary");
+        assert!(!decoded.has_warnings);
+
+        let warned = ReviewSummary {
+            has_warnings: true,
+            ..Default::default()
+        };
+        let encoded = serde_json::to_string(&warned).expect("serialize warned summary");
+        let round_tripped: ReviewSummary =
+            serde_json::from_str(&encoded).expect("deserialize warned summary");
+        assert!(round_tripped.has_warnings);
     }
 }

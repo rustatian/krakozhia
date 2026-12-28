@@ -223,6 +223,7 @@ fn base_wf(now: DateTime<Utc>, tiny_diff: bool) -> ReviewWorkflow {
             deleted_lines: 2,
             file_count: 1,
             models: ReviewModelConfig::default(),
+            ..Default::default()
         },
     )
 }
@@ -333,6 +334,7 @@ async fn full_lifecycle_triage_validators_memo_gating_and_delta_push() {
     let fix_plan = SubmitFixPlanInput {
         audit_id,
         approved_finding_ids: vec![1],
+        ..Default::default()
     };
     assert!(ops.wf.borrow().check_submit_fix_plan(&fix_plan).is_ok());
     ops.wf.borrow_mut().apply_submit_fix_plan(now, fix_plan);
