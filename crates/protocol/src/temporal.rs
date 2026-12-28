@@ -581,6 +581,9 @@ pub struct ReviewWorkflowState {
     pub phase: ReviewPhase,
     #[serde(default)]
     pub models: ReviewModelConfig,
+    /// Persistent operator warnings such as payload size gates or skipped KB sync.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// Output returned when `ReviewWorkflow` closes (`Approved`).
@@ -588,4 +591,28 @@ pub struct ReviewWorkflowState {
 pub struct ReviewWorkflowOutput {
     pub review_id: String,
     pub status: ReviewStatus,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn review_workflow_state_warnings_omit_empty_and_round_trip() {
+        let empty = ReviewWorkflowState::default();
+        let json = serde_json::to_string(&empty).expect("serialize empty state");
+        assert!(!json.contains("warnings"));
+        let decoded: ReviewWorkflowState =
+            serde_json::from_str(&json).expect("deserialize empty state");
+        assert!(decoded.warnings.is_empty());
+
+        let with_warning = ReviewWorkflowState {
+            warnings: vec!["KB sync skipped: payload exceeds 1.5 MiB gate".to_string()],
+            ..Default::default()
+        };
+        let encoded = serde_json::to_string(&with_warning).expect("serialize warning state");
+        let round_tripped: ReviewWorkflowState =
+            serde_json::from_str(&encoded).expect("deserialize warning state");
+        assert_eq!(round_tripped.warnings, with_warning.warnings);
+    }
 }

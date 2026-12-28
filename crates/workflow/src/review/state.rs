@@ -193,6 +193,7 @@ impl ReviewWorkflow {
             detail: self.detail.clone(),
             phase: self.derive_phase(),
             models: self.models.clone(),
+            warnings: Vec::new(),
         }
     }
 
@@ -258,6 +259,7 @@ impl ReviewWorkflow {
             added_lines: self.added_lines,
             deleted_lines: self.deleted_lines,
             audit_summary,
+            has_warnings: false,
         }
     }
 

@@ -186,6 +186,7 @@ pub(super) async fn run_push(
                 added_lines: snap.added_lines,
                 deleted_lines: snap.deleted_lines,
                 audit_summary: None,
+                has_warnings: false,
             };
             if let Err(err) = temporal
                 .start_review(temporal_task_queue, &input, &initial_memo)
