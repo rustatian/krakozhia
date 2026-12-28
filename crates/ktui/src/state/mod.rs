@@ -15,7 +15,7 @@ pub use guards::{
     sorted_actionable_finding_ids,
 };
 pub(crate) use guards::{
-    can_approve_summary, is_audit_findings_cleared, is_finding_visible_by_default,
+    is_audit_findings_cleared, is_finding_visible_by_default, summary_awaits_human_action,
 };
 pub use inbox::{InboxState, InboxStatusFilter, NewReviewNotice, RunningPollUpdate};
 pub use phases::{PhaseGroup, PhaseListLayout, PhaseNodeView, build_review_phase_list};

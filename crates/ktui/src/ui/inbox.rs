@@ -4,8 +4,9 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Padding, Paragraph, Row, Table, Wrap};
 
-use crate::state::{AppState, InboxStatusFilter, can_approve_summary, is_blocking_audit_status};
-use krakozhia_protocol::audit::ReviewAuditStatus;
+use crate::state::{
+    AppState, InboxStatusFilter, is_blocking_audit_status, summary_awaits_human_action,
+};
 use krakozhia_protocol::review::{ReviewStatus, ReviewSummary};
 
 use super::LayoutTier;
@@ -435,12 +436,7 @@ fn render_review_row<'a>(
         &sanitized_project_text(&summary.review.project),
         usize::from(cols.project_w),
     );
-    let title_prefix = if can_approve_summary(summary)
-        && !summary
-            .audit_summary
-            .as_ref()
-            .is_some_and(|a| a.status == ReviewAuditStatus::FixesApproved)
-    {
+    let title_prefix = if summary_awaits_human_action(summary) {
         "✓ "
     } else {
         ""
@@ -736,12 +732,7 @@ fn render_reviews_compact_list(frame: &mut Frame<'_>, area: Rect, state: &AppSta
                 } else {
                     status_badge.span()
                 };
-                let title_raw = if can_approve_summary(summary)
-                    && !summary
-                        .audit_summary
-                        .as_ref()
-                        .is_some_and(|a| a.status == ReviewAuditStatus::FixesApproved)
-                {
+                let title_raw = if summary_awaits_human_action(summary) {
                     format!("✓ {}", summary.review.title)
                 } else {
                     summary.review.title.clone()

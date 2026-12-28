@@ -97,7 +97,7 @@ pub async fn run(args: &[String], env: &mut RunEnv<'_>) -> Result<()> {
             let temporal = ReviewTemporalClient::connect(temporal_addr, temporal_ns)
                 .await
                 .with_context(|| format!("connect temporal {temporal_addr}"))?;
-            run_watch(watch_args, &temporal, env.stdout).await
+            run_watch(watch_args, &temporal, env.stdout, env.stderr).await
         }
     }
 }

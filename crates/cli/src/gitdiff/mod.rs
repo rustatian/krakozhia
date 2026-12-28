@@ -115,6 +115,14 @@ pub async fn resolve_repo_context(work_dir: Option<&Path>) -> Result<RepoContext
 /// Collects a full-repository snapshot from the local git repository.
 pub async fn collect_review_snapshot(opts: &ReviewOptions) -> Result<ReviewSnapshot> {
     let repo_ctx = resolve_repo_context(opts.work_dir.as_deref()).await?;
+    collect_review_snapshot_with_context(repo_ctx, opts).await
+}
+
+/// Collects a full-repository snapshot using an already-resolved [`RepoContext`].
+pub async fn collect_review_snapshot_with_context(
+    repo_ctx: RepoContext,
+    opts: &ReviewOptions,
+) -> Result<ReviewSnapshot> {
     let refs = resolve_git_review_refs(&repo_ctx.repo_root, opts).await?;
     let GitRawAndNumstat { entries, numstats } =
         run_git_raw_and_numstat(&repo_ctx.repo_root, &refs.base_sha, &refs.head_sha).await?;

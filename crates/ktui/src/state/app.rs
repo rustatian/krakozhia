@@ -8,7 +8,7 @@ use krakozhia_protocol::review::{ReviewDetail, ReviewStatus, ReviewSummary};
 use krakozhia_protocol::temporal::ReviewWorkflowState;
 
 use super::detail::DetailState;
-use super::guards::{can_approve_detail, can_approve_summary, is_blocking_audit_status};
+use super::guards::{can_approve_detail, is_blocking_audit_status, summary_awaits_human_action};
 use super::inbox::{InboxState, RunningPollUpdate};
 
 const ACTIVE_TICK_INTERVAL: Duration = Duration::from_millis(85);
@@ -246,18 +246,10 @@ fn derive_inbox_rex_status(reviews: &[ReviewSummary]) -> RexStatusReport {
             Some("Audit run failed".to_string()),
         );
     }
-    if let Some(blocked) = reviews.iter().find(|summary| {
-        !summary.review.status.is_closed()
-            && !summary
-                .audit_summary
-                .as_ref()
-                .is_some_and(|audit| audit.status == ReviewAuditStatus::FixesApproved)
-            && (summary
-                .audit_summary
-                .as_ref()
-                .is_some_and(|audit| audit.status == ReviewAuditStatus::AwaitingHuman)
-                || can_approve_summary(summary))
-    }) {
+    if let Some(blocked) = reviews
+        .iter()
+        .find(|summary| summary_awaits_human_action(summary))
+    {
         return rex_report(
             RexStatusState::Blocked,
             Some(blocked.review.title.clone()),

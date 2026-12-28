@@ -95,9 +95,7 @@ pub(super) fn spawn_inbox_refresh(
     for &scope in scopes_for_inbox_refresh(trigger) {
         let in_flight = match scope {
             ReviewListScope::CompletedOnly => ctx.completed_poll_in_flight,
-            ReviewListScope::RunningOnly | ReviewListScope::RunningAndCompleted => {
-                ctx.running_poll_in_flight
-            }
+            ReviewListScope::RunningOnly => ctx.running_poll_in_flight,
         };
         if force || !in_flight {
             spawn_list_reviews(ctx, scope, limit);
@@ -116,7 +114,7 @@ pub(super) fn spawn_list_reviews(ctx: &mut RuntimeContext, scope: ReviewListScop
             ctx.completed_poll_in_flight = true;
             ctx.completed_poll_seq
         }
-        ReviewListScope::RunningOnly | ReviewListScope::RunningAndCompleted => {
+        ReviewListScope::RunningOnly => {
             ctx.running_poll_seq = ctx.running_poll_seq.wrapping_add(1);
             ctx.running_poll_in_flight = true;
             ctx.running_poll_seq
@@ -421,7 +419,7 @@ pub(super) fn apply_action_result(
                     }
                 }
             }
-            ReviewListScope::RunningOnly | ReviewListScope::RunningAndCompleted => {
+            ReviewListScope::RunningOnly => {
                 if seq != ctx.running_poll_seq {
                     return;
                 }
