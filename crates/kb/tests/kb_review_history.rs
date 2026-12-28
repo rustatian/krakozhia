@@ -501,3 +501,135 @@ async fn review_history_http_sync_reembed_skip_search_and_stats_mcp() {
     let _ = mock_handle.await;
     db.drop_schema().await;
 }
+
+#[tokio::test]
+async fn review_sync_resolves_canonical_project_and_avoids_collisions() {
+    let db = TestDb::new().await;
+    for (slug, repo) in [
+        ("benchmarks", "rapira-rs/benchmarks"),
+        ("general", ""),
+        ("flyhr-ai", ""),
+    ] {
+        db.store
+            .upsert_kb_project(&krakozhia_protocol::kb::UpsertKbProjectRequest {
+                slug: slug.to_string(),
+                name: slug.to_string(),
+                parent_slug: None,
+                description: String::new(),
+                repo_full_name: repo.to_string(),
+                metadata_json: json!({}),
+            })
+            .await
+            .unwrap();
+    }
+
+    let state = AppState {
+        store: db.store.clone(),
+        metrics: Arc::new(MetricsRegistry::new()),
+        embedder: Arc::new(GeminiEmbedder::new("http://127.0.0.1:9", None).unwrap()),
+        version: "test".to_string(),
+    };
+    let server = RunningServer::start(state).await;
+
+    let cases = [
+        (
+            "rev-canon-1",
+            "rapira-benchmarks",
+            "rapira-rs/benchmarks",
+            "benchmarks",
+        ),
+        (
+            "rev-canon-2",
+            "wrong-folder",
+            "rapira-rs/contract",
+            "contract",
+        ),
+        (
+            "rev-canon-3",
+            "benchmarks",
+            "roadrunner-server/benchmarks",
+            "roadrunner-server-benchmarks",
+        ),
+        ("rev-canon-4", "general", "org/general", "org-general"),
+        ("rev-canon-5", "local-sandbox", "", "local-sandbox"),
+        (
+            "rev-canon-6",
+            "other-folder",
+            "rustatian/flyhr-ai",
+            "flyhr-ai",
+        ),
+    ];
+
+    for (review_id, raw_project, repo_full_name, expected_slug) in cases {
+        let mut payload = sample_payload(Utc::now());
+        payload.review.id = review_id.to_string();
+        payload.review.project = raw_project.to_string();
+        payload.review.repo_full_name = repo_full_name.to_string();
+        payload.revisions[0].review_id = review_id.to_string();
+        if review_id == "rev-canon-1" {
+            let audit_id = format!("{review_id}-a1");
+            payload.audits[0].audit.id = audit_id.clone();
+            payload.audits[0].audit.review_id = review_id.to_string();
+            payload.audits[0].runs.clear();
+            payload.audits[0].findings.truncate(1);
+            payload.audits[0].findings[0].audit_id = audit_id;
+            payload.audits[0].findings[0].review_id = review_id.to_string();
+        } else {
+            payload.audits.clear();
+        }
+
+        let resp = server
+            .client
+            .post(format!("{}{}", server.base_url, KB_REVIEW_SYNC_PATH))
+            .json(&payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "case {review_id}");
+        let out: KbReviewSyncResponse = resp.json().await.unwrap();
+        assert_eq!(out.project_slug, expected_slug, "case {review_id}");
+    }
+
+    let projects = db.store.list_kb_projects(None).await.unwrap();
+    let slugs: Vec<&str> = projects.iter().map(|p| p.slug.as_str()).collect();
+    assert_eq!(
+        slugs,
+        vec![
+            "benchmarks",
+            "contract",
+            "flyhr-ai",
+            "general",
+            "local-sandbox",
+            "org-general",
+            "roadrunner-server-benchmarks",
+        ]
+    );
+    let flyhr = projects.iter().find(|p| p.slug == "flyhr-ai").unwrap();
+    assert_eq!(flyhr.repo_full_name, "rustatian/flyhr-ai");
+
+    let stats_json = server
+        .call_tool(
+            1,
+            "kb_review_stats",
+            json!({ "project_slug": "benchmarks" }),
+        )
+        .await;
+    let stats: KbReviewStatsResponse = serde_json::from_value(stats_json).unwrap();
+    assert_eq!(stats.total_reviews, 1);
+    assert_eq!(stats.by_project[0].key, "benchmarks");
+
+    let search_json = server
+        .call_tool(
+            2,
+            "kb_search_reviews",
+            json!({ "project_slug": "benchmarks" }),
+        )
+        .await;
+    let search: KbReviewSearchResponse = serde_json::from_value(search_json).unwrap();
+    assert_eq!(search.hits.len(), 1);
+    assert_eq!(search.hits[0].review_id, "rev-canon-1");
+    assert_eq!(search.hits[0].project_slug, "benchmarks");
+
+    server.stop().await;
+    db.drop_schema().await;
+}

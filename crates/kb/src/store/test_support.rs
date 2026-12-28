@@ -23,6 +23,15 @@ impl TestDb {
     ///
     /// Panics if `KRAKOZHIA_TEST_DSN` is unset or empty.
     pub async fn new() -> Self {
+        Self::new_with_migrate(true).await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn new_unmigrated() -> Self {
+        Self::new_with_migrate(false).await
+    }
+
+    async fn new_with_migrate(run_migrate: bool) -> Self {
         let dsn = std::env::var("KRAKOZHIA_TEST_DSN")
             .ok()
             .filter(|v| !v.trim().is_empty())
@@ -73,7 +82,9 @@ impl TestDb {
             .expect("connect schema pool");
 
         let store = Store::from_pool(pool);
-        store.migrate().await.expect("migrate test schema");
+        if run_migrate {
+            store.migrate().await.expect("migrate test schema");
+        }
         Self {
             store,
             admin_pool,

@@ -41,6 +41,49 @@ pub fn validate_kb_project_slug(raw: &str) -> Result<String, ApiError> {
     Ok(slug)
 }
 
+/// Sanitizes an arbitrary project name into a valid knowledge base project slug.
+pub fn sanitize_kb_project_slug(raw: &str) -> Option<String> {
+    if let Ok(valid) = validate_kb_project_slug(raw) {
+        return Some(valid);
+    }
+    let mut cleaned = String::new();
+    let mut prev_dot = false;
+    for ch in raw.trim().chars() {
+        let lower = ch.to_ascii_lowercase();
+        let mapped = if lower.is_ascii_alphanumeric() || matches!(lower, '_' | '-') {
+            prev_dot = false;
+            lower
+        } else if lower == '.' {
+            if prev_dot || cleaned.is_empty() {
+                continue;
+            }
+            prev_dot = true;
+            '.'
+        } else if !cleaned.is_empty() && !cleaned.ends_with('-') {
+            prev_dot = false;
+            '-'
+        } else {
+            continue;
+        };
+        if cleaned.is_empty() && !mapped.is_ascii_alphanumeric() {
+            continue;
+        }
+        cleaned.push(mapped);
+        if cleaned.len() >= KB_MAX_SLUG_BYTES {
+            break;
+        }
+    }
+    let trimmed = cleaned.trim_end_matches(['.', '-']);
+    validate_kb_project_slug(trimmed).ok()
+}
+
+/// Derives the canonical project slug from an `owner/repo` string.
+pub fn repo_slug_from_full_name(raw_repo_full_name: &str) -> Option<String> {
+    let normalized = crate::review::normalize_repo_full_name(raw_repo_full_name);
+    let (_, repo) = normalized.split_once('/')?;
+    sanitize_kb_project_slug(repo)
+}
+
 /// Normalizes, validates, deduplicates, and sorts knowledge base tags.
 pub fn normalize_kb_tags(tags: &[String]) -> Result<Vec<String>, ApiError> {
     let mut unique = BTreeSet::new();
@@ -199,5 +242,29 @@ mod tests {
         assert_eq!(deltas[0].delta_pct, Some(25.0));
         assert_eq!(deltas[1].metric, "zero");
         assert_eq!(deltas[1].delta_pct, None);
+    }
+
+    #[test]
+    fn repo_slug_from_full_name_derives_canonical_repo_slug() {
+        let cases = [
+            ("rapira-rs/benchmarks", Some("benchmarks")),
+            ("rustatian/redlamp.me", Some("redlamp.me")),
+            ("rustatian/reflection_read", Some("reflection_read")),
+            ("rapira-rs/rapira-rs.github.io", Some("rapira-rs.github.io")),
+            ("roadrunner-server/aws-lambda", Some("aws-lambda")),
+            ("Rustatian/Redlamp.Me.git", Some("redlamp.me")),
+            ("owner/.github", Some("github")),
+            ("owner/a..b", Some("a.b")),
+            ("", None),
+            ("not-a-repo", None),
+            ("owner/---", None),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(
+                repo_slug_from_full_name(input).as_deref(),
+                expected,
+                "input={input}"
+            );
+        }
     }
 }

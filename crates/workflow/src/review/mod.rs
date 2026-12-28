@@ -359,30 +359,37 @@ async fn run_kb_sync(ctx: &mut WorkflowContext<ReviewWorkflow>) -> WorkflowResul
         }
     }
 
+    let mut project_changed = false;
     if run_activity {
         let opts = kb_sync_activity_options(ctx);
-        if let Err(err) = ctx
+        match ctx
             .execute_activity(KbSyncActivities::sync_review_to_kb, payload, opts)
             .await
         {
-            if ctx.cancellation_token().is_cancelled() || err.as_cancelled().is_some() {
-                return Err(WorkflowTermination::cancelled());
+            Ok(Some(canonical_slug)) => {
+                project_changed = ctx.state_mut(|s| s.set_canonical_project(&canonical_slug));
             }
-            // KB sync is non-blocking so a brief KB outage never blocks a review.
-            if !ctx.is_replaying() {
-                tracing::warn!(error = %err, "krakozhia-kb review sync failed");
+            Ok(None) => {}
+            Err(err) => {
+                if ctx.cancellation_token().is_cancelled() || err.as_cancelled().is_some() {
+                    return Err(WorkflowTermination::cancelled());
+                }
+                // KB sync is non-blocking so a brief KB outage never blocks a review.
+                if !ctx.is_replaying() {
+                    tracing::warn!(error = %err, "krakozhia-kb review sync failed");
+                }
+                let msg = if ctx.state(ReviewWorkflow::is_closed) {
+                    "KB sync failed while closing review. Review state in Temporal is complete, but krakozhia-kb is stale."
+                } else {
+                    "KB sync failed. Review state stays in Temporal and will retry on the next update."
+                };
+                warnings.push(msg.to_string());
             }
-            let msg = if ctx.state(ReviewWorkflow::is_closed) {
-                "KB sync failed while closing review. Review state in Temporal is complete, but krakozhia-kb is stale."
-            } else {
-                "KB sync failed. Review state stays in Temporal and will retry on the next update."
-            };
-            warnings.push(msg.to_string());
         }
     }
 
-    let memo_changed = ctx.state_mut(|s| s.set_kb_sync_warnings(warnings));
-    if memo_changed {
+    let warnings_changed = ctx.state_mut(|s| s.set_kb_sync_warnings(warnings));
+    if project_changed || warnings_changed {
         sync_memo(ctx);
     }
     Ok(())

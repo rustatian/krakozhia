@@ -225,6 +225,18 @@ impl ReviewWorkflow {
         had_warnings != self.has_warnings()
     }
 
+    pub(crate) fn set_canonical_project(&mut self, project_slug: &str) -> bool {
+        let trimmed = project_slug.trim();
+        if trimmed.is_empty() || trimmed == self.detail.review.project {
+            return false;
+        }
+        self.detail.review.project = trimmed.to_string();
+        if let Some(pending) = &mut self.pending_audit {
+            pending.ctx.project = trimmed.to_string();
+        }
+        true
+    }
+
     pub(crate) fn snapshot_state(&self) -> ReviewWorkflowState {
         ReviewWorkflowState {
             detail: self.detail.clone(),
@@ -560,5 +572,47 @@ fn cancel_audit_runs(latest: &mut ReviewAuditDetailResponse, reason: &str, now: 
             run.finished_at.get_or_insert(now);
             run.updated_at = now;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use krakozhia_protocol::audit::ReviewDepth;
+    use krakozhia_protocol::review::SnapshotOrigin;
+    use krakozhia_protocol::temporal::ReviewWorkflowInput;
+
+    use super::*;
+
+    #[test]
+    fn set_canonical_project_updates_review_and_pending_audit_context() {
+        let now = Utc::now();
+        let mut wf = ReviewWorkflow::from_input(
+            now,
+            ReviewWorkflowInput {
+                review_id: "rev-canon-1".to_string(),
+                project: "rapira-benchmarks".to_string(),
+                repo_full_name: "rapira-rs/benchmarks".to_string(),
+                title: "Benchmark fix".to_string(),
+                branch: "main".to_string(),
+                base_ref: "origin/main".to_string(),
+                base_sha: "aaa111".to_string(),
+                head_sha: "bbb222".to_string(),
+                snapshot_origin: SnapshotOrigin::Commit,
+                snapshot_key: "reviews/rev-canon-1/rev-1-1.tar.zst".to_string(),
+                depth: ReviewDepth::Standard,
+                file_count: 1,
+                added_lines: 2,
+                deleted_lines: 1,
+                ..Default::default()
+            },
+        );
+
+        assert!(!wf.set_canonical_project(""));
+        assert!(!wf.set_canonical_project("   "));
+        assert!(!wf.set_canonical_project("rapira-benchmarks"));
+        assert!(wf.set_canonical_project("benchmarks"));
+        assert_eq!(wf.detail.review.project, "benchmarks");
+        assert_eq!(wf.pending_audit.as_ref().unwrap().ctx.project, "benchmarks");
+        assert!(!wf.set_canonical_project("benchmarks"));
     }
 }

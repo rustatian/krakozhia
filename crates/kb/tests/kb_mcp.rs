@@ -724,3 +724,65 @@ async fn test_db_drop_cleans_schema_without_deadlock_on_current_thread_runtime()
     );
     verifier.drop_schema().await;
 }
+
+#[tokio::test]
+async fn upsert_kb_project_enforces_unique_repo_full_name() {
+    let db = TestDb::new().await;
+
+    db.store
+        .upsert_kb_project(&UpsertKbProjectRequest {
+            slug: "benchmarks".to_string(),
+            name: "Benchmarks".to_string(),
+            parent_slug: None,
+            description: String::new(),
+            repo_full_name: "rapira-rs/benchmarks".to_string(),
+            metadata_json: json!({}),
+        })
+        .await
+        .unwrap();
+
+    // Case-insensitive duplicate on a different slug must fail.
+    let err = db
+        .store
+        .upsert_kb_project(&UpsertKbProjectRequest {
+            slug: "rapira-benchmarks".to_string(),
+            name: "Rapira Benchmarks".to_string(),
+            parent_slug: None,
+            description: String::new(),
+            repo_full_name: "Rapira-RS/Benchmarks".to_string(),
+            metadata_json: json!({}),
+        })
+        .await
+        .expect_err("duplicate repo_full_name must be rejected");
+    assert!(err.to_string().contains("benchmarks"), "{err}");
+
+    // Updating the owning slug with the same repo_full_name succeeds.
+    db.store
+        .upsert_kb_project(&UpsertKbProjectRequest {
+            slug: "benchmarks".to_string(),
+            name: "Rapira Benchmarks".to_string(),
+            parent_slug: None,
+            description: "Updated".to_string(),
+            repo_full_name: "rapira-rs/benchmarks".to_string(),
+            metadata_json: json!({}),
+        })
+        .await
+        .unwrap();
+
+    // Multiple projects with empty repo_full_name succeed.
+    for slug in ["general", "flyhr-ai"] {
+        db.store
+            .upsert_kb_project(&UpsertKbProjectRequest {
+                slug: slug.to_string(),
+                name: slug.to_string(),
+                parent_slug: None,
+                description: String::new(),
+                repo_full_name: String::new(),
+                metadata_json: json!({}),
+            })
+            .await
+            .unwrap();
+    }
+
+    db.drop_schema().await;
+}
