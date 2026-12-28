@@ -16,8 +16,8 @@ Use this procedure to prepare and merge a Rapira minor or patch release across `
 1. Inspect the open `release-please` PR on `rapira-rs/rapira` (branch `release-please--branches--main--components--rapira_core`).
 2. List commits since the previous tag with `git log vPREV..origin/main` and map commits to PRs and issues using `gh api repos/rapira-rs/rapira/commits/<sha>/pulls`.
 3. Inspect open PRs on `rapira-rs/rapira-rs.github.io` and companion repositories (`rapira-rs/sdk-php`, `rapira-rs/contract`).
-4. Check every open website blog post and companion SDK PR for runtime requirements, configuration pins, or operational warnings. If a caveat exists only in a blog post or SDK README, draft the English (`en`) update for canonical reference documentation in `rapira-rs/rapira-rs.github.io`, and after English approval sync across all five locales (`en`, `ru`, `es`, `zh`, `pl`).
-5. Triage automated review comments on open website PRs against actual code and docs. Fix valid findings across all five locales and resolve bot review threads without replying.
+4. Check every open website blog post and companion SDK PR for runtime requirements, configuration pins, or operational warnings. If a caveat exists only in a blog post or SDK README, update the canonical English reference documentation in `rapira-rs/rapira-rs.github.io`.
+5. Triage automated review comments on open website PRs against actual code and docs. Fix valid findings and resolve bot review threads without replying.
 
 ## 2. Curate `CHANGELOG.md` and `release-please` PR Body
 
@@ -30,11 +30,11 @@ Use this procedure to prepare and merge a Rapira minor or patch release across `
 
 ## 3. Prepare `docs/vX.Y` on `rapira-rs/rapira-rs.github.io`
 
-Create branch `docs/vX.Y` in `rapira-rs/rapira-rs.github.io`. Draft the English (`en`) updates first for user review, then sync all five locales (`en`, `ru`, `es`, `zh`, `pl`):
+Create branch `docs/vX.Y` in `rapira-rs/rapira-rs.github.io` (`rapira-rs.github.io` is English-only; `static/{ru,es,zh,pl}/` are static redirects):
 
-1. Update `data/roadmap/{meta,en,ru,es,zh,pl}.toml`: move shipped items to `shipped`, promote the next milestone to `active`, and align items with `rapira-rs/rapira` GitHub milestones and open issues.
-2. Add `## vX.Y.0 {#vX-Y-0}` to `content/*/docs/releases.md` summarizing user-visible changes and linking to the updated docs pages.
-3. Audit documentation pages against `vPREV..origin/main` for feature drift: remove claims about dropped features, document new limits or defaults, and update hardcoded previous-version download URLs in `content/*/docs/installation.md`.
+1. Update `data/roadmap/{meta,en}.toml`: move shipped items to `shipped`, promote the next milestone to `active`, and align items with `rapira-rs/rapira` GitHub milestones and open issues.
+2. Add `## vX.Y.0 {#vX-Y-0}` to `content/docs/releases.md` summarizing user-visible changes and linking to the updated docs pages.
+3. Audit documentation pages against `vPREV..origin/main` for feature drift: remove claims about dropped features, document new limits or defaults, and update hardcoded previous-version download URLs in `content/docs/installation.md`.
 4. Commit the changes with `git commit -s -S` on `docs/vX.Y`. Do not push or open the PR before user confirmation.
 
 ## 4. Validate the Combined Website Locally
@@ -46,10 +46,11 @@ Validate all open website PRs together with `docs/vX.Y` before pushing or mergin
 3. Check changed files for em-dashes, en-dashes, and hard-wrapped prose.
 4. Run the full static site validation pipeline in the combined worktree:
    ```fish
-   hugo --gc --minify
+   hugo --gc --minify --cleanDestinationDir
    pagefind_extended --site public
    lychee --offline --root-dir "$PWD/public" public
    lychee --offline --include-fragments --index-files index.html --root-dir "$PWD/public" public
+   node --test tests/app.test.mjs tests/site.test.mjs
    ```
 5. Confirm `hugo`, `pagefind_extended`, and both `lychee` runs exit with zero errors. Remove the temporary worktree after validation.
 
