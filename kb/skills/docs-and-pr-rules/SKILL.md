@@ -18,4 +18,5 @@ description: Documentation formatting, commenting, verification, SVG alignment, 
 - Validate automated and bot review comments against real code paths: skip speculative suggestions, resolve bot threads without replying, and treat zero-comment quota notices as non-blocking.
 - When consolidating multiple Dependabot PRs into one target PR, merge `origin/master` and each included Dependabot branch with `git merge --no-ff --no-commit <ref> && git commit -s -S -m "..."` so merge commits stay signed and GitHub marks the consolidated PRs as merged on merge; close any skipped Dependabot PRs with `gh pr close <N> --delete-branch` without posting a comment.
 - Run CI job containers with `--init` so PID 1 reaps orphaned worker processes instead of leaving zombies.
+- In GitHub Actions jobs that call a local action (`uses: ./.github/actions/<name>`), ensure the last preceding workspace-root `actions/checkout` (omitted `path`, `.`, or `./`) omits `ref` and `repository` overrides and includes `.github/actions/<name>` when `sparse-checkout` is set.
 - Never assign to `status` in shell commands (`status` is read-only in `zsh`); use `rc=$?` instead.
