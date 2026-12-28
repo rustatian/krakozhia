@@ -14,7 +14,8 @@ use super::inbox::{InboxState, RunningPollUpdate};
 const ACTIVE_TICK_INTERVAL: Duration = Duration::from_millis(85);
 const IDLE_TICK_INTERVAL: Duration = Duration::from_millis(1000);
 pub const SPINNER_FRAMES: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
-const REX_APP_NAME: &str = "ktui";
+// Matches Rex's built-in `block-glyph-inspector` tab icon via OSC 7501 `app=`.
+const REX_APP_NAME: &str = "inspector";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum Route {
@@ -426,7 +427,7 @@ mod tests {
     fn derive_rex_status_transitions_cover_working_blocked_error_done_idle() {
         let mut app = AppState::new();
         assert_eq!(app.derive_rex_status().state, RexStatusState::Idle);
-        assert_eq!(app.derive_rex_status().app.as_deref(), Some("ktui"));
+        assert_eq!(app.derive_rex_status().app.as_deref(), Some("inspector"));
 
         let wf_state = |status, audit_status, runs| ReviewWorkflowState {
             detail: detail_with_audit(status, audit_status, runs),
