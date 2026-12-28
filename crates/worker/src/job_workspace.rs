@@ -148,14 +148,16 @@ fn filter_bundle_skills(
 
 /// Prepared ephemeral job workspace containing the full extracted repository.
 pub struct JobWorkspace {
-    /// Ephemeral job directory holding `repo/`, `before/`, `diff.patch`, `review.json`, and outputs.
+    /// Ephemeral job directory holding `repo/`, `before/`, `diff.patch`, optional `delta.patch`, `review.json`, and outputs.
     pub job_dir: PathBuf,
     /// Full repository directory passed as CLI `cwd` (`<job_dir>/repo`).
     pub repo_dir: PathBuf,
+    /// Optional delta diff file (`<job_dir>/delta.patch`) for Revision 2+ delta audits.
+    pub delta_patch_path: Option<PathBuf>,
     /// Optional previous revision repository directory for delta audits (`<job_dir>/base/repo`).
     pub base_repo_dir: Option<PathBuf>,
     pub review_json_path: PathBuf,
-    pub prior_triage_path: Option<PathBuf>,
+    pub prior_decisions_path: Option<PathBuf>,
     pub krakozhia_skill_path: PathBuf,
     pub host_skills_path: PathBuf,
     /// Matched skill directories passed via `--add-dir` to the reviewer CLI.
@@ -186,6 +188,8 @@ pub struct MaterializeJobRequest<'a> {
     /// Optional explicit skill names assigned by the planner.
     pub skill_filter: Option<&'a [String]>,
     pub lens_slug: Option<&'a str>,
+    /// When true in delta mode, scope skill path matching to `meta.delta_changed_files`.
+    pub use_delta_skill_scope: bool,
 }
 
 /// Downloads `reviews/{id}/rev-{n}-{attempt}.tar.zst`, optional base snapshot, and writes guidance files.
@@ -218,12 +222,22 @@ pub async fn materialize_repo_job(
             None
         };
 
-        // Derive the full touched-path list from extracted `meta.json` so Temporal payloads stay small
-        // while skill path matching covers every changed file.
-        let full_touched_paths: Vec<String> = if meta.changed_files.is_empty() {
-            req.ctx.gate.touched_paths.clone()
+        // Derive the touched-path list from extracted `meta.json` so Temporal payloads stay small
+        // while skill path matching covers every changed file (scoped to delta files when requested).
+        let active_meta_files = if req.use_delta_skill_scope && !meta.delta_changed_files.is_empty()
+        {
+            &meta.delta_changed_files
         } else {
-            meta.changed_files
+            &meta.changed_files
+        };
+        let full_touched_paths: Vec<String> = if active_meta_files.is_empty() {
+            if req.use_delta_skill_scope && !req.ctx.gate.delta_touched_paths.is_empty() {
+                req.ctx.gate.delta_touched_paths.clone()
+            } else {
+                req.ctx.gate.touched_paths.clone()
+            }
+        } else {
+            active_meta_files
                 .iter()
                 .filter(|f| !matches!(f.omitted_reason.trim(), "lockfile" | "binary" | "submodule"))
                 .map(|f| f.path.clone())
@@ -268,17 +282,20 @@ pub async fn materialize_repo_job(
                     .collect();
 
                 write_under_root(&setup_job_dir, "review.json", &review_json_bytes, 0o400)?;
-                let prior_triage_trimmed = prior_triage_md.trim();
-                let prior_triage_path = if prior_triage_trimmed.is_empty() {
+                let delta_candidate = setup_job_dir.join("delta.patch");
+                let delta_patch_path = delta_candidate.is_file().then_some(delta_candidate);
+
+                let prior_trimmed = prior_triage_md.trim();
+                let prior_decisions_path = if prior_trimmed.is_empty() {
                     None
                 } else {
                     write_under_root(
                         &setup_job_dir,
-                        "PRIOR_TRIAGE.md",
-                        format!("{prior_triage_trimmed}\n").as_bytes(),
+                        "PRIOR_DECISIONS.md",
+                        format!("{prior_trimmed}\n").as_bytes(),
                         0o400,
                     )?;
-                    Some(setup_job_dir.join("PRIOR_TRIAGE.md"))
+                    Some(setup_job_dir.join("PRIOR_DECISIONS.md"))
                 };
 
                 let krak_skill = format!("{}\n", KRAKOZHIA_SKILL_MD.trim());
@@ -295,15 +312,17 @@ pub async fn materialize_repo_job(
 
                 let skill_dirs = skill_entries.into_iter().map(|s| s.dir).collect();
                 Ok(WrittenGuidance {
-                    prior_triage_path,
+                    delta_patch_path,
+                    prior_decisions_path,
                     skill_dirs,
                 })
             })
             .await??;
 
         Ok(PreparedJobDir {
+            delta_patch_path: written.delta_patch_path,
             base_repo_dir,
-            prior_triage_path: written.prior_triage_path,
+            prior_decisions_path: written.prior_decisions_path,
             skill_dirs: written.skill_dirs,
             staged_skills,
         })
@@ -313,9 +332,10 @@ pub async fn materialize_repo_job(
     match setup_result {
         Ok(parts) => Ok(JobWorkspace {
             repo_dir: job_dir.join("repo"),
+            delta_patch_path: parts.delta_patch_path,
             base_repo_dir: parts.base_repo_dir,
             review_json_path: job_dir.join("review.json"),
-            prior_triage_path: parts.prior_triage_path,
+            prior_decisions_path: parts.prior_decisions_path,
             krakozhia_skill_path: job_dir.join("KRAKOZHIA_SKILL.md"),
             host_skills_path: job_dir.join("HOST_SKILLS.md"),
             job_dir,
@@ -332,14 +352,16 @@ pub async fn materialize_repo_job(
 }
 
 struct PreparedJobDir {
+    delta_patch_path: Option<PathBuf>,
     base_repo_dir: Option<PathBuf>,
-    prior_triage_path: Option<PathBuf>,
+    prior_decisions_path: Option<PathBuf>,
     skill_dirs: Vec<PathBuf>,
     staged_skills: Vec<SkillsBundleEntry>,
 }
 
 struct WrittenGuidance {
-    prior_triage_path: Option<PathBuf>,
+    delta_patch_path: Option<PathBuf>,
+    prior_decisions_path: Option<PathBuf>,
     skill_dirs: Vec<PathBuf>,
 }
 

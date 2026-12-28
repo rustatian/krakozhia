@@ -8,11 +8,12 @@ use std::time::Duration;
 use krakozhia_artifacts::{ArtifactError, ArtifactStore, create_dir_all_private};
 use krakozhia_protocol::audit::SpecialistLens;
 use krakozhia_protocol::temporal::{
-    ACTIVITY_PLAN_REVIEW, ACTIVITY_REVIEW_CORRECTNESS_SECURITY, ACTIVITY_REVIEW_GENERAL,
-    ACTIVITY_REVIEW_INFRA_OPS, ACTIVITY_REVIEW_PERFORMANCE_SYSTEMS,
+    ACTIVITY_DEDUPLICATE_FINDINGS, ACTIVITY_PLAN_REVIEW, ACTIVITY_REVIEW_CORRECTNESS_SECURITY,
+    ACTIVITY_REVIEW_GENERAL, ACTIVITY_REVIEW_INFRA_OPS, ACTIVITY_REVIEW_PERFORMANCE_SYSTEMS,
     ACTIVITY_REVIEW_STANDARDS_SIMPLIFICATION, ACTIVITY_REVIEW_TESTS_VERIFICATION,
-    ACTIVITY_SYNTHESIZE_FINDINGS, GeneralReviewInput, PlanOutcome, PlanReviewInput,
-    SpecialistReviewInput, StepOutcome, SynthesisOutcome, SynthesizeInput,
+    ACTIVITY_SYNTHESIZE_FINDINGS, ACTIVITY_VERIFY_FINDINGS, DeduplicateInput, DeduplicateOutcome,
+    GeneralReviewInput, PlanOutcome, PlanReviewInput, SpecialistReviewInput, StepOutcome,
+    SynthesisOutcome, SynthesizeInput, VerifyBatchInput, VerifyBatchOutcome,
 };
 use krakozhia_protocol::temporal_client::{TemporalClientError, connect_temporal_client};
 use temporalio_macros::activities;
@@ -24,9 +25,11 @@ use thiserror::Error;
 use crate::config::WorkerConfig;
 use crate::skills_cache::SkillsBundleCache;
 
+pub mod deduplicator;
 pub mod planner;
 pub mod specialist;
 pub mod synthesizer;
+pub mod verifier;
 
 const WORKER_GRACEFUL_SHUTDOWN: Duration = Duration::from_secs(20 * 60);
 
@@ -129,6 +132,24 @@ impl WorkerState {
         input: SpecialistReviewInput,
     ) -> Result<StepOutcome, ActivityError> {
         specialist::run_specialist_review(&self, ctx, SpecialistLens::InfraOps, input).await
+    }
+
+    #[activity(name = ACTIVITY_DEDUPLICATE_FINDINGS)]
+    pub async fn deduplicate_findings(
+        self: Arc<Self>,
+        ctx: ActivityContext,
+        input: DeduplicateInput,
+    ) -> Result<DeduplicateOutcome, ActivityError> {
+        deduplicator::run_deduplicate_findings(&self, ctx, input).await
+    }
+
+    #[activity(name = ACTIVITY_VERIFY_FINDINGS)]
+    pub async fn verify_findings(
+        self: Arc<Self>,
+        ctx: ActivityContext,
+        input: VerifyBatchInput,
+    ) -> Result<VerifyBatchOutcome, ActivityError> {
+        verifier::run_verify_findings(&self, ctx, input).await
     }
 
     #[activity(name = ACTIVITY_SYNTHESIZE_FINDINGS)]

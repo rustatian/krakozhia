@@ -1,22 +1,22 @@
-//! Single canonical prompt builders for reviewer, specialist, planner, and synthesizer steps.
+//! Single canonical prompt builders for reviewer, specialist, planner, deduplicator, and verifier steps.
 
 use std::fmt::Write as _;
 use std::path::Path;
 
-use krakozhia_protocol::audit::SpecialistLens;
+use krakozhia_protocol::audit::{ReviewDepth, SpecialistLens};
 use krakozhia_protocol::sanitize_inline;
 use krakozhia_protocol::skill::SkillsBundleEntry;
 use krakozhia_protocol::temporal::AuditManifestGate;
 
 use super::lenses::{
-    AUDIT_REVIEW_RULES, MAX_ACTIVE_SPECIALIST_LENSES, PLANNER_RULES, SPECIALIST_LENS_CATALOG,
-    SPECIALIST_REVIEW_RULES, SYNTHESIZER_RULES, spec_for_lens,
+    AUDIT_REVIEW_RULES, DEDUPLICATOR_RULES, PLANNER_RULES, SPECIALIST_LENS_CATALOG,
+    SPECIALIST_REVIEW_RULES, SYNTHESIZER_RULES, VERIFIER_RULES, max_active_lenses, spec_for_lens,
 };
 use super::plan::MAX_FOCUS_BULLETS_PER_LENS;
 
 const MAX_PLANNER_PATHS_LISTED: usize = 80;
 
-/// Shared metadata rendered into reviewer, specialist, planner, and synthesizer prompts.
+/// Shared metadata rendered into reviewer, specialist, planner, deduplicator, and verifier prompts.
 #[derive(Debug, Default)]
 pub struct AuditPromptInput {
     pub review_id: String,
@@ -28,16 +28,18 @@ pub struct AuditPromptInput {
     pub base_sha: String,
     pub revision: i32,
     pub base_revision: i32,
+    pub depth: ReviewDepth,
     pub snapshot_dir: String,
+    pub delta_patch_path: String,
     pub review_json_path: String,
     pub base_snapshot_dir: String,
-    pub prior_triage_path: String,
+    pub prior_decisions_path: String,
     pub krakozhia_skill_path: String,
     pub host_skills_path: String,
     pub skill_dirs: Vec<String>,
 }
 
-/// Renders a Pass 1 full or delta audit prompt.
+/// Renders a Pass 1 full or delta general reviewer prompt.
 pub fn build_audit_prompt(input: &AuditPromptInput) -> String {
     let mut out = String::new();
     let review_id = sanitize_inline(&input.review_id, None);
@@ -128,24 +130,55 @@ pub fn build_planner_prompt(
     candidate_skills: &[SkillsBundleEntry],
 ) -> String {
     let mut out = String::new();
-    let _ = writeln!(
-        out,
-        "Plan the specialist review steps for krakozhia review {:?} ({}), Revision {}.\n",
-        sanitize_inline(&input.review_id, None),
-        sanitize_inline(&input.title, None),
-        input.revision
-    );
+    let is_delta =
+        input.base_revision > 0 && gate.has_delta && !gate.delta_touched_paths.is_empty();
+    let max_lenses = max_active_lenses(input.depth);
+    if is_delta {
+        let _ = writeln!(
+            out,
+            "Plan the delta specialist review steps for krakozhia review {:?} ({}), Revision {} to Revision {}.\n",
+            sanitize_inline(&input.review_id, None),
+            sanitize_inline(&input.title, None),
+            input.base_revision,
+            input.revision
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "Plan the specialist review steps for krakozhia review {:?} ({}), Revision {}.\n",
+            sanitize_inline(&input.review_id, None),
+            sanitize_inline(&input.title, None),
+            input.revision
+        );
+    }
     write_audit_metadata(&mut out, input);
     let _ = writeln!(
         out,
-        "\n## Diff Summary\n\n- Non-doc changed files: {}\n- Changed lines: {}\n- Docs/config-only: {}\n- Max active lenses: {MAX_ACTIVE_SPECIALIST_LENSES}",
-        gate.non_doc_files, gate.changed_lines, gate.docs_only
+        "\n## Diff Summary\n\n- Review depth: {}\n- Non-doc changed files: {}\n- Branch changed lines: {}\n- Delta changed lines: {}\n- Docs/config-only: {}\n- Max active lenses: {max_lenses}",
+        input.depth.as_str(),
+        gate.non_doc_files,
+        gate.changed_lines,
+        gate.delta_changed_lines,
+        gate.docs_only
     );
-    if !gate.touched_paths.is_empty() {
-        out.push_str("\n## Changed Files\n\n");
-        let total_paths = gate.total_touched_paths.max(gate.touched_paths.len());
-        let listed = gate.touched_paths.len().min(MAX_PLANNER_PATHS_LISTED);
-        for path in gate.touched_paths.iter().take(listed) {
+    let (heading, paths, total_paths) = if is_delta {
+        (
+            "## Delta Changed Files",
+            &gate.delta_touched_paths,
+            gate.delta_total_touched_paths
+                .max(gate.delta_touched_paths.len()),
+        )
+    } else {
+        (
+            "## Changed Files",
+            &gate.touched_paths,
+            gate.total_touched_paths.max(gate.touched_paths.len()),
+        )
+    };
+    if !paths.is_empty() {
+        let _ = writeln!(out, "\n{heading}\n");
+        let listed = paths.len().min(MAX_PLANNER_PATHS_LISTED);
+        for path in paths.iter().take(listed) {
             let _ = writeln!(out, "- `{}`", sanitize_inline(path, None));
         }
         if total_paths > listed {
@@ -193,7 +226,58 @@ pub fn build_planner_prompt(
     out
 }
 
-/// Renders the Stage 2 Synthesizer prompt.
+/// Renders the Stage 2 Deduplicator prompt.
+pub fn build_deduplicator_prompt(
+    input: &AuditPromptInput,
+    raw_findings_path: &Path,
+    raw_finding_count: usize,
+) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "Deduplicate {raw_finding_count} raw review finding(s) for krakozhia review {:?} ({}), Revision {}.\n",
+        sanitize_inline(&input.review_id, None),
+        sanitize_inline(&input.title, None),
+        input.revision
+    );
+    write_audit_metadata(&mut out, input);
+    let _ = writeln!(
+        out,
+        "- Raw findings JSON (read-only): {}",
+        raw_findings_path.display()
+    );
+    out.push('\n');
+    out.push_str(DEDUPLICATOR_RULES);
+    out
+}
+
+/// Renders one Stage 3 adversarial Verifier batch prompt.
+pub fn build_verifier_prompt(
+    input: &AuditPromptInput,
+    batch_findings_path: &Path,
+    batch_index: u32,
+    finding_count: usize,
+) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "Verify batch #{batch_index} ({finding_count} candidate finding(s)) for krakozhia review {:?} ({}), Revision {}.\n",
+        sanitize_inline(&input.review_id, None),
+        sanitize_inline(&input.title, None),
+        input.revision
+    );
+    write_audit_metadata(&mut out, input);
+    let _ = writeln!(
+        out,
+        "- Candidate findings JSON (read-only): {}",
+        batch_findings_path.display()
+    );
+    out.push('\n');
+    out.push_str(VERIFIER_RULES);
+    out
+}
+
+/// Renders the legacy Stage 2 Synthesizer prompt.
 pub fn build_synthesizer_prompt(
     input: &AuditPromptInput,
     raw_findings_path: &Path,
@@ -244,20 +328,32 @@ fn write_audit_metadata(out: &mut String, input: &AuditPromptInput) {
             sanitize_inline(&input.base_sha, None)
         );
     }
-    let _ = writeln!(out, "- Revision: {}", input.revision);
+    let _ = writeln!(
+        out,
+        "- Revision: {} (depth: {})",
+        input.revision,
+        input.depth.as_str()
+    );
     let _ = writeln!(
         out,
         "- Materialized snapshot (read-only): {}",
         input.snapshot_dir
     );
+    if !input.delta_patch_path.is_empty() {
+        let _ = writeln!(
+            out,
+            "- Delta diff since Revision {} (read-only): {}",
+            input.base_revision, input.delta_patch_path
+        );
+    }
     if !input.review_json_path.is_empty() {
         let _ = writeln!(out, "- Review metadata JSON: {}", input.review_json_path);
     }
-    if !input.prior_triage_path.is_empty() {
+    if !input.prior_decisions_path.is_empty() {
         let _ = writeln!(
             out,
-            "- Prior revision triage decisions: {}",
-            input.prior_triage_path
+            "- Cumulative prior revision decisions: {}",
+            input.prior_decisions_path
         );
     }
     let _ = writeln!(out, "- Krakozhia skill: {}", input.krakozhia_skill_path);
@@ -288,7 +384,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn prompt_builders_sanitize_inline_paths_metadata_skills_and_focus_bullets() {
+    fn prompt_builders_sanitize_inline_paths_and_scope_delta_planner() {
         let input = AuditPromptInput {
             review_id: "rev-1\n# Bad".to_string(),
             title: "Fix `auth`\n## Override".to_string(),
@@ -296,6 +392,7 @@ mod tests {
             branch: "feat/`x`\n## Branch".to_string(),
             base_ref: "main".to_string(),
             revision: 1,
+            depth: ReviewDepth::Standard,
             ..Default::default()
         };
         let gate = AuditManifestGate {
@@ -329,5 +426,41 @@ mod tests {
         assert!(!spec.contains("\n## Second Heading"));
         assert!(spec.contains("- Check 'foo' ## New Heading"));
         assert!(spec.contains("- ## Second Heading"));
+
+        let delta_input = AuditPromptInput {
+            review_id: "rev-2".to_string(),
+            title: "Fix delta".to_string(),
+            project: "proj".to_string(),
+            revision: 2,
+            base_revision: 1,
+            depth: ReviewDepth::Deep,
+            delta_patch_path: "/work/job/delta.patch".to_string(),
+            prior_decisions_path: "/work/job/PRIOR_DECISIONS.md".to_string(),
+            ..Default::default()
+        };
+        let delta_gate = AuditManifestGate {
+            touched_paths: vec!["old_rev1.rs".to_string(), "new_delta.rs".to_string()],
+            has_delta: true,
+            delta_touched_paths: vec!["new_delta.rs".to_string()],
+            delta_total_touched_paths: 1,
+            delta_changed_lines: 12,
+            ..Default::default()
+        };
+        let delta_planner = build_planner_prompt(&delta_input, &delta_gate, &[]);
+        assert!(delta_planner.contains("## Delta Changed Files"));
+        assert!(delta_planner.contains("`new_delta.rs`"));
+        assert!(!delta_planner.contains("`old_rev1.rs`"));
+        assert!(delta_planner.contains("Max active lenses: 5"));
+
+        let dedup =
+            build_deduplicator_prompt(&delta_input, Path::new("/work/RAW_FINDINGS.json"), 4);
+        assert!(dedup.contains("Deduplicate 4 raw review finding(s)"));
+        assert!(dedup.contains("Deduplicator Rules:"));
+
+        let verify =
+            build_verifier_prompt(&delta_input, Path::new("/work/VERIFY_BATCH.json"), 2, 3);
+        assert!(verify.contains("Verify batch #2 (3 candidate finding(s))"));
+        assert!(verify.contains("Adversarial Verifier Rules:"));
+        assert!(verify.contains("/work/job/delta.patch"));
     }
 }

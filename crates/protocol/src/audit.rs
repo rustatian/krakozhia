@@ -581,9 +581,9 @@ pub struct VerifierFindingVerdict {
     pub verdict: VerifierVerdictKind,
     /// Calibrated severity after checking real impact and reachability.
     pub calibrated_severity: ReviewFindingSeverity,
-    /// Optional calibrated likelihood.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub calibrated_likelihood: Option<ReviewFindingLikelihood>,
+    /// Calibrated likelihood after checking trigger reachability.
+    #[serde(default)]
+    pub calibrated_likelihood: ReviewFindingLikelihood,
     /// Concise proof citing file paths, line numbers, and callers.
     pub verifier_note: String,
 }
