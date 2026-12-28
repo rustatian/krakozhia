@@ -55,7 +55,7 @@ const fn stage_bucket(kind: ReviewAuditNodeKind) -> usize {
     match kind {
         ReviewAuditNodeKind::Planner => 0,
         ReviewAuditNodeKind::Specialist | ReviewAuditNodeKind::Reviewer => 1,
-        ReviewAuditNodeKind::Deduplicator | ReviewAuditNodeKind::Synthesizer => 2,
+        ReviewAuditNodeKind::Deduplicator => 2,
         ReviewAuditNodeKind::Verifier => 3,
     }
 }
@@ -70,10 +70,7 @@ fn run_display_label(run: &ReviewAuditRun) -> &str {
 }
 
 fn effective_raw_finding_count(run: &ReviewAuditRun, audit: &ReviewAuditDetailResponse) -> i32 {
-    if matches!(
-        run.node_kind,
-        ReviewAuditNodeKind::Deduplicator | ReviewAuditNodeKind::Synthesizer
-    ) {
+    if run.node_kind == ReviewAuditNodeKind::Deduplicator {
         return if run.status == ReviewAuditRunStatus::Completed {
             audit
                 .findings

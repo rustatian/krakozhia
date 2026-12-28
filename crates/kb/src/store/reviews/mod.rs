@@ -7,7 +7,7 @@ mod sync;
 use std::fmt::Write as _;
 
 use krakozhia_protocol::finding::{
-    FindingVerificationStatus, ReviewFinding, ReviewFindingReference, ReviewFindingTriageStatus,
+    FindingVerificationStatus, ReviewFinding, ReviewFindingReference,
 };
 use krakozhia_protocol::kb::validate_kb_project_slug;
 use krakozhia_protocol::truncate_utf8;
@@ -58,28 +58,6 @@ pub(crate) fn normalize_review_project_slug(raw: &str) -> String {
     validate_kb_project_slug(trimmed).unwrap_or_else(|_| "general".to_string())
 }
 
-/// Resolves the canonical verification status for a finding during sync.
-pub(crate) fn effective_verification_status(f: &ReviewFinding) -> FindingVerificationStatus {
-    if f.verification_status != FindingVerificationStatus::Pending {
-        return f.verification_status;
-    }
-    match f.triage_status {
-        ReviewFindingTriageStatus::Confirmed => FindingVerificationStatus::Verified,
-        ReviewFindingTriageStatus::Dismissed => FindingVerificationStatus::VerifierDismissed,
-        ReviewFindingTriageStatus::Pending => FindingVerificationStatus::Pending,
-    }
-}
-
-/// Resolves the canonical verifier note for a finding during sync.
-pub(crate) fn effective_verifier_note(f: &ReviewFinding) -> &str {
-    let note = f.verifier_note.trim();
-    if !note.is_empty() {
-        note
-    } else {
-        f.main_agent_note.trim()
-    }
-}
-
 /// Prepared search text and SHA-256 content hash for one review finding.
 pub(crate) struct FindingSearchText {
     pub text: String,
@@ -105,7 +83,7 @@ pub(crate) fn build_finding_search_text(f: &ReviewFinding) -> FindingSearchText 
             f.end_line
         );
     }
-    let verifier_note = effective_verifier_note(f);
+    let verifier_note = f.verifier_note.trim();
     if !verifier_note.is_empty() {
         let _ = writeln!(out, "verifier: {verifier_note}");
     }
@@ -129,17 +107,6 @@ pub(crate) fn decode_finding_row(row: &PgRow) -> Result<ReviewFinding, StoreErro
     let original_severity = orig_sev_raw.as_deref().map(parse_enum).transpose()?;
     let verification_status: FindingVerificationStatus =
         parse_enum(row.get("verification_status"))?;
-    let verifier_note: String = row.get("verifier_note");
-    let triage_status = match verification_status {
-        FindingVerificationStatus::Verified | FindingVerificationStatus::Unverified => {
-            ReviewFindingTriageStatus::Confirmed
-        }
-        FindingVerificationStatus::VerifierDismissed
-        | FindingVerificationStatus::HumanDismissed => ReviewFindingTriageStatus::Dismissed,
-        FindingVerificationStatus::Pending | FindingVerificationStatus::Disputed => {
-            ReviewFindingTriageStatus::Pending
-        }
-    };
     Ok(ReviewFinding {
         id: row.get("finding_id"),
         audit_id: row.get("audit_id"),
@@ -163,10 +130,8 @@ pub(crate) fn decode_finding_row(row: &PgRow) -> Result<ReviewFinding, StoreErro
         trigger_md: row.get("trigger_md"),
         suggested_fix_md: row.get("suggested_fix_md"),
         references: references.0,
-        triage_status,
-        main_agent_note: verifier_note.clone(),
         verification_status,
-        verifier_note,
+        verifier_note: row.get("verifier_note"),
         dispute_note: row.get("dispute_note"),
         human_decision: parse_enum(row.get("human_decision"))?,
         fixed_in_revision: row.get("fixed_in_revision"),

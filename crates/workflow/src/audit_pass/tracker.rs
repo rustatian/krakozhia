@@ -5,8 +5,10 @@ use krakozhia_protocol::audit::{
     ReviewAuditRun, ReviewAuditRunStatus, ReviewModelConfig, ReviewStep,
 };
 use krakozhia_protocol::temporal::{
-    AuditProgress, DeduplicateOutcome, PlanOutcome, StepOutcome, VerifyBatchOutcome,
+    DeduplicateOutcome, PlanOutcome, StepOutcome, VerifyBatchOutcome,
 };
+
+use super::AuditProgress;
 
 #[derive(Clone, Copy)]
 pub(super) struct NodeSpec<'a> {

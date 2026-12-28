@@ -8,9 +8,7 @@ use krakozhia_protocol::audit::{
     DeduplicatorOutput, ReviewAuditDetailResponse, VerifierBatchOutput, VerifierVerdictKind,
     flatten_duplicate_clusters,
 };
-use krakozhia_protocol::finding::{
-    FindingVerificationStatus, ReviewFinding, ReviewFindingTriageStatus,
-};
+use krakozhia_protocol::finding::{FindingVerificationStatus, ReviewFinding};
 use krakozhia_protocol::sanitize_inline;
 
 const MAX_PRIOR_DECISIONS_BYTES: usize = 24 * 1024;
@@ -57,11 +55,9 @@ pub(crate) fn apply_deduplication_output(
     for dismissal in &output.broken_anchor_dismissals {
         if let Some(finding) = findings.iter_mut().find(|f| f.id == dismissal.finding_id) {
             finding.verification_status = FindingVerificationStatus::VerifierDismissed;
-            finding.triage_status = ReviewFindingTriageStatus::Dismissed;
             let reason = dismissal.reason.trim();
             if finding.verifier_note.trim().is_empty() && !reason.is_empty() {
                 finding.verifier_note = reason.to_string();
-                finding.main_agent_note = reason.to_string();
             }
             finding.updated_at = now;
         }
@@ -87,7 +83,6 @@ pub(crate) fn apply_verifier_batch_verdicts(
         }
         let Some(verdict) = verdict_map.get(&finding.id) else {
             finding.verification_status = FindingVerificationStatus::Unverified;
-            finding.triage_status = ReviewFindingTriageStatus::Confirmed;
             finding.updated_at = now;
             continue;
         };
@@ -99,18 +94,11 @@ pub(crate) fn apply_verifier_batch_verdicts(
         let note = verdict.verifier_note.trim();
         if !note.is_empty() {
             finding.verifier_note = note.to_string();
-            finding.main_agent_note = note.to_string();
         }
-        match verdict.verdict {
-            VerifierVerdictKind::Verified => {
-                finding.verification_status = FindingVerificationStatus::Verified;
-                finding.triage_status = ReviewFindingTriageStatus::Confirmed;
-            }
-            VerifierVerdictKind::Dismissed => {
-                finding.verification_status = FindingVerificationStatus::VerifierDismissed;
-                finding.triage_status = ReviewFindingTriageStatus::Dismissed;
-            }
-        }
+        finding.verification_status = match verdict.verdict {
+            VerifierVerdictKind::Verified => FindingVerificationStatus::Verified,
+            VerifierVerdictKind::Dismissed => FindingVerificationStatus::VerifierDismissed,
+        };
         finding.updated_at = now;
     }
 }
@@ -129,11 +117,6 @@ pub(crate) fn finalize_and_rank_findings(findings: &mut [ReviewFinding], now: Da
         };
         if let Some(&status) = canonical_status.get(&canon_id) {
             finding.verification_status = status;
-            finding.triage_status = if status.is_dismissed() {
-                ReviewFindingTriageStatus::Dismissed
-            } else {
-                ReviewFindingTriageStatus::Confirmed
-            };
             finding.updated_at = now;
         }
     }
@@ -236,10 +219,8 @@ pub(crate) fn render_prior_decisions_summary(audits: &[ReviewAuditDetailResponse
             let title = sanitize_inline(&f.title, Some(MAX_PRIOR_TITLE_BYTES));
             let raw_note = if !f.dispute_note.trim().is_empty() {
                 f.dispute_note.as_str()
-            } else if !f.verifier_note.trim().is_empty() {
-                f.verifier_note.as_str()
             } else {
-                f.main_agent_note.as_str()
+                f.verifier_note.as_str()
             };
             let note = sanitize_inline(raw_note, Some(MAX_PRIOR_NOTE_BYTES));
             let mut line = format!(

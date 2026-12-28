@@ -158,8 +158,7 @@ fn sample_detail_state() -> AppState {
                 review_id: "rev_1".to_string(),
                 revision: 2,
                 status: ReviewAuditStatus::Reviewing,
-                triage_summary_md: "One critical issue confirmed; one duplicate hidden."
-                    .to_string(),
+                summary_md: "One critical issue confirmed; one duplicate hidden.".to_string(),
                 ..Default::default()
             },
             runs: vec![

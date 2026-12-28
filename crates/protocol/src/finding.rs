@@ -199,25 +199,6 @@ impl FindingVerificationStatus {
     }
 }
 
-/// Main-agent triage verdict on a finding.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum ReviewFindingTriageStatus {
-    /// Not triaged yet.
-    #[default]
-    Pending,
-    /// Confirmed defect or rule violation.
-    Confirmed,
-    /// Dismissed finding with rationale.
-    Dismissed,
-}
-
-impl_str_enum!(ReviewFindingTriageStatus, "triage status", {
-    Pending => "pending",
-    Confirmed => "confirmed",
-    Dismissed => "dismissed",
-});
-
 /// Human fix-queue decision on a primary finding.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -237,7 +218,7 @@ impl_str_enum!(ReviewFindingHumanDecision, "human decision", {
     Rejected => "rejected",
 });
 
-/// Structured finding with triage and human fix-queue state.
+/// Structured finding with verification, dispute, and human fix-queue state.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewFinding {
     pub id: i64,
@@ -278,9 +259,6 @@ pub struct ReviewFinding {
     pub suggested_fix_md: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub references: Vec<ReviewFindingReference>,
-    pub triage_status: ReviewFindingTriageStatus,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub main_agent_note: String,
     #[serde(default)]
     pub verification_status: FindingVerificationStatus,
     #[serde(default, skip_serializing_if = "String::is_empty")]

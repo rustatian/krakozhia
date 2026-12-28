@@ -1,4 +1,4 @@
-//! Multi-agent review audit state, specialist plans, synthesis, and triage DTOs.
+//! Multi-agent review audit state, specialist plans, deduplication, verification, and dispute DTOs.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -6,9 +6,7 @@ use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::finding::{
-    ReviewFinding, ReviewFindingLikelihood, ReviewFindingSeverity, ReviewFindingTriageStatus,
-};
+use crate::finding::{ReviewFinding, ReviewFindingLikelihood, ReviewFindingSeverity};
 use crate::is_zero_i32;
 
 const DEFAULT_REVIEW_MODEL: &str = "gemini-4-neon-high";
@@ -47,8 +45,6 @@ pub struct ReviewModelConfig {
     pub deduplicator_model: String,
     #[serde(default = "default_review_model")]
     pub verifier_model: String,
-    #[serde(default = "default_review_model")]
-    pub synthesizer_model: String,
 }
 
 impl Default for ReviewModelConfig {
@@ -58,7 +54,6 @@ impl Default for ReviewModelConfig {
             reviewer_model: default_review_model(),
             deduplicator_model: default_review_model(),
             verifier_model: default_review_model(),
-            synthesizer_model: default_review_model(),
         }
     }
 }
@@ -71,8 +66,7 @@ impl ReviewModelConfig {
             planner_model: model.clone(),
             reviewer_model: model.clone(),
             deduplicator_model: model.clone(),
-            verifier_model: model.clone(),
-            synthesizer_model: model,
+            verifier_model: model,
         }
     }
 
@@ -82,7 +76,6 @@ impl ReviewModelConfig {
             ReviewStep::Planner => self.planner_model.trim(),
             ReviewStep::Deduplicator => self.deduplicator_model.trim(),
             ReviewStep::Verifier => self.verifier_model.trim(),
-            ReviewStep::Synthesizer => self.synthesizer_model.trim(),
             ReviewStep::General
             | ReviewStep::CorrectnessSecurity
             | ReviewStep::StandardsSimplification
@@ -146,7 +139,7 @@ impl SpecialistLens {
     }
 }
 
-/// Deterministic execution step inside `AuditPassWorkflow`.
+/// Deterministic execution step inside an in-process review audit pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReviewStep {
@@ -168,8 +161,6 @@ pub enum ReviewStep {
     Deduplicator,
     /// Stage 3 adversarial verification batch.
     Verifier,
-    /// Stage 2 deduplication and dismissal synthesis.
-    Synthesizer,
 }
 
 impl ReviewStep {
@@ -185,7 +176,6 @@ impl ReviewStep {
             Self::InfraOps => "infra-ops",
             Self::Deduplicator => "deduplicator",
             Self::Verifier => "verifier",
-            Self::Synthesizer => "synthesizer",
         }
     }
 
@@ -200,7 +190,6 @@ impl ReviewStep {
             | Self::InfraOps => ReviewAuditNodeKind::Specialist,
             Self::Deduplicator => ReviewAuditNodeKind::Deduplicator,
             Self::Verifier => ReviewAuditNodeKind::Verifier,
-            Self::Synthesizer => ReviewAuditNodeKind::Synthesizer,
         }
     }
 
@@ -216,7 +205,6 @@ impl ReviewStep {
             Self::InfraOps => "Infra & Ops",
             Self::Deduplicator => "Deduplicator",
             Self::Verifier => "Verifier",
-            Self::Synthesizer => "Synthesizer",
         }
     }
 
@@ -228,11 +216,7 @@ impl ReviewStep {
             Self::TestsVerification => Some(SpecialistLens::TestsVerification),
             Self::PerformanceSystems => Some(SpecialistLens::PerformanceSystems),
             Self::InfraOps => Some(SpecialistLens::InfraOps),
-            Self::Planner
-            | Self::General
-            | Self::Deduplicator
-            | Self::Verifier
-            | Self::Synthesizer => None,
+            Self::Planner | Self::General | Self::Deduplicator | Self::Verifier => None,
         }
     }
 }
@@ -260,9 +244,7 @@ pub enum ReviewAuditStatus {
     /// Audit nodes are executing.
     #[default]
     Reviewing,
-    /// Pass 1 finished and awaits main-agent triage.
-    AwaitingTriage,
-    /// Triage finished and awaits human fix selection.
+    /// Verification finished and findings await human review in `ktui`.
     AwaitingHuman,
     /// Human approved a subset of fixes.
     FixesApproved,
@@ -276,7 +258,6 @@ pub enum ReviewAuditStatus {
 
 impl_str_enum!(ReviewAuditStatus, "audit status", {
     Reviewing => "reviewing",
-    AwaitingTriage => "awaiting_triage",
     AwaitingHuman => "awaiting_human",
     FixesApproved => "fixes_approved",
     Completed => "completed",
@@ -334,8 +315,6 @@ pub enum ReviewAuditNodeKind {
     Deduplicator,
     /// Stage 3 adversarial verification batch node.
     Verifier,
-    /// Stage 2 deduplication and synthesis node.
-    Synthesizer,
 }
 
 impl_str_enum!(ReviewAuditNodeKind, "audit node kind", {
@@ -344,7 +323,6 @@ impl_str_enum!(ReviewAuditNodeKind, "audit node kind", {
     Specialist => "specialist",
     Deduplicator => "deduplicator",
     Verifier => "verifier",
-    Synthesizer => "synthesizer",
 });
 
 impl ReviewAuditNodeKind {
@@ -389,7 +367,7 @@ pub struct ReviewAudit {
     pub base_revision: i32,
     pub status: ReviewAuditStatus,
     #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub triage_summary_md: String,
+    pub summary_md: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub error_message: String,
     pub created_at: DateTime<Utc>,
@@ -479,24 +457,6 @@ pub struct ReviewAuditDetailResponse {
     pub findings: Vec<ReviewFinding>,
 }
 
-/// Per-finding verdict inside `submit_triage`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct TriageDecisionInput {
-    /// Finding identifier.
-    pub finding_id: i64,
-    /// Confirmed or dismissed verdict.
-    pub triage_status: ReviewFindingTriageStatus,
-    /// Optional likelihood override.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub likelihood: Option<ReviewFindingLikelihood>,
-    /// Optional canonical finding identifier when deduplicating.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub duplicate_of_id: Option<i64>,
-    /// Verification note with file and line evidence.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub main_agent_note: String,
-}
-
 /// Specialist lens chosen by `plan_review` or deterministic fallback.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PlannedSpecialist {
@@ -553,7 +513,7 @@ pub struct DeduplicatorOutput {
     pub clusters: Vec<DuplicateCluster>,
     /// Findings dropped only because their anchor is broken and unrecoverable.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub broken_anchor_dismissals: Vec<SynthesizerDismissal>,
+    pub broken_anchor_dismissals: Vec<BrokenAnchorDismissal>,
 }
 
 /// Verdict emitted by an adversarial verifier worker for one candidate finding.
@@ -600,11 +560,8 @@ pub struct VerifierBatchOutput {
 }
 
 /// Duplicate finding cluster emitted during deduplication.
-pub type DuplicateCluster = SynthesizerCluster;
-
-/// Duplicate finding cluster emitted by the synthesizer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct SynthesizerCluster {
+pub struct DuplicateCluster {
     /// Canonical surviving finding identifier.
     pub canonical_finding_id: i64,
     /// Duplicate finding identifiers merged into the canonical entry.
@@ -615,27 +572,13 @@ pub struct SynthesizerCluster {
     pub found_by_nodes: Vec<String>,
 }
 
-/// Auto-dismissal entry emitted by the synthesizer.
+/// Unrecoverable broken-anchor dismissal emitted by the Stage 2 deduplicator.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct SynthesizerDismissal {
+pub struct BrokenAnchorDismissal {
     /// Dismissed finding identifier.
     pub finding_id: i64,
     /// Short dismissal reason.
     pub reason: String,
-}
-
-/// Output produced by the Stage 2 synthesizer activity.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct SynthesizerOutput {
-    /// Synthesis summary Markdown.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub summary_md: String,
-    /// Duplicate finding clusters.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub clusters: Vec<SynthesizerCluster>,
-    /// Auto-dismissed noisy findings.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub dismissals: Vec<SynthesizerDismissal>,
 }
 
 /// Flattens chained, overlapping, and cyclic duplicate clusters to deterministic canonical roots.
@@ -647,10 +590,10 @@ pub struct SynthesizerOutput {
 /// 4. The smallest declared `canonical_finding_id` never listed in `duplicate_ids`.
 /// 5. The smallest component member ID.
 pub fn flatten_duplicate_clusters(
-    clusters: &[SynthesizerCluster],
+    clusters: &[DuplicateCluster],
     dismissed_ids: &BTreeSet<i64>,
     valid_ids: Option<&BTreeSet<i64>>,
-) -> Vec<SynthesizerCluster> {
+) -> Vec<DuplicateCluster> {
     #[derive(PartialEq, Eq, PartialOrd, Ord)]
     struct RootRank {
         tier: u8,
@@ -718,7 +661,7 @@ pub fn flatten_duplicate_clusters(
         components.entry(rep).or_default().insert(id);
     }
 
-    let mut flattened: Vec<SynthesizerCluster> = components
+    let mut flattened: Vec<DuplicateCluster> = components
         .into_values()
         .filter_map(|group| {
             if group.len() < 2 {
@@ -746,7 +689,7 @@ pub fn flatten_duplicate_clusters(
                     found_by_nodes.extend(nodes.iter().cloned());
                 }
             }
-            Some(SynthesizerCluster {
+            Some(DuplicateCluster {
                 canonical_finding_id: root,
                 duplicate_ids,
                 found_by_nodes: found_by_nodes.into_iter().collect(),
@@ -780,16 +723,11 @@ mod tests {
             DEFAULT_REVIEW_MODEL
         );
         assert_eq!(models.model_for(ReviewStep::Verifier), DEFAULT_REVIEW_MODEL);
-        assert_eq!(
-            models.model_for(ReviewStep::Synthesizer),
-            DEFAULT_REVIEW_MODEL
-        );
         let custom = ReviewModelConfig {
             planner_model: "p-mod".to_string(),
             reviewer_model: "r-mod".to_string(),
             deduplicator_model: "d-mod".to_string(),
             verifier_model: "v-mod".to_string(),
-            synthesizer_model: "s-mod".to_string(),
         };
         assert_eq!(custom.model_for(ReviewStep::Planner), "p-mod");
         assert_eq!(custom.model_for(ReviewStep::General), "r-mod");
@@ -815,7 +753,6 @@ mod tests {
         }
         for st in [
             ReviewAuditStatus::Reviewing,
-            ReviewAuditStatus::AwaitingTriage,
             ReviewAuditStatus::AwaitingHuman,
             ReviewAuditStatus::FixesApproved,
             ReviewAuditStatus::Completed,
@@ -832,7 +769,6 @@ mod tests {
             (ReviewAuditNodeKind::Specialist, true),
             (ReviewAuditNodeKind::Deduplicator, false),
             (ReviewAuditNodeKind::Verifier, false),
-            (ReviewAuditNodeKind::Synthesizer, false),
         ] {
             assert_eq!(kind.is_reviewer(), expected, "{kind}");
         }
@@ -840,13 +776,12 @@ mod tests {
 
     #[test]
     fn flatten_duplicate_clusters_honors_canonical_id_dismissals_cycles_and_valid_ids() {
-        let cluster = |canonical_finding_id: i64, duplicate_ids: Vec<i64>, nodes: &[&str]| {
-            SynthesizerCluster {
+        let cluster =
+            |canonical_finding_id: i64, duplicate_ids: Vec<i64>, nodes: &[&str]| DuplicateCluster {
                 canonical_finding_id,
                 duplicate_ids,
                 found_by_nodes: nodes.iter().map(|s| (*s).to_string()).collect(),
-            }
-        };
+            };
 
         let higher_canon = flatten_duplicate_clusters(
             &[cluster(5, vec![1], &[" correctness-security ", ""])],

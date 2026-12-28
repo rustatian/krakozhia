@@ -242,7 +242,6 @@ pub(super) const fn review_status_badge(status: ReviewStatus) -> Badge {
 pub(super) const fn audit_status_badge(status: ReviewAuditStatus) -> Badge {
     match status {
         ReviewAuditStatus::Reviewing => Badge::new("REVIEW", FG_ACCENT),
-        ReviewAuditStatus::AwaitingTriage => Badge::new("TRIAGE", FG_ACCENT),
         ReviewAuditStatus::AwaitingHuman => Badge::new("HUMAN", FG_WARNING),
         ReviewAuditStatus::FixesApproved => Badge::new("FIXING", FG_PURPLE),
         ReviewAuditStatus::Completed => Badge::new("DONE", FG_SUCCESS),

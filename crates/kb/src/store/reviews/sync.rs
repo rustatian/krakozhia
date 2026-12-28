@@ -9,10 +9,7 @@ use krakozhia_protocol::review::{Review, ReviewRevision, normalize_repo_full_nam
 use pgvector::Vector;
 use sqlx::Row;
 
-use super::{
-    build_finding_search_text, decode_finding_row, effective_verification_status,
-    effective_verifier_note, normalize_review_project_slug,
-};
+use super::{build_finding_search_text, decode_finding_row, normalize_review_project_slug};
 use crate::store::kb::validate_vector;
 use crate::store::{Store, StoreError, api_err, parse_enum};
 
@@ -205,7 +202,7 @@ impl Store {
             .bind(audit.depth.as_str())
             .bind(audit.base_revision)
             .bind(audit.status.as_str())
-            .bind(&audit.triage_summary_md)
+            .bind(&audit.summary_md)
             .bind(&audit.error_message)
             .bind(sqlx::types::Json(&audit_detail.runs))
             .bind(audit.created_at)
@@ -215,8 +212,8 @@ impl Store {
             result.audits_synced += 1;
 
             for finding in &audit_detail.findings {
-                let verification_status = effective_verification_status(finding);
-                let verifier_note = effective_verifier_note(finding);
+                let verification_status = finding.verification_status;
+                let verifier_note = finding.verifier_note.trim();
                 let prepared = build_finding_search_text(finding);
                 let embed_update = embeddings.get(&finding.id);
                 let new_vector = embed_update.map(|u| Vector::from(u.vector.clone()));
@@ -438,7 +435,7 @@ impl Store {
                 depth: parse_enum(row.get("depth"))?,
                 base_revision: row.get("base_revision"),
                 status: parse_enum(row.get("status"))?,
-                triage_summary_md: row.get("summary_md"),
+                summary_md: row.get("summary_md"),
                 error_message: row.get("error_message"),
                 created_at: row.get("created_at"),
                 updated_at: row.get("updated_at"),
