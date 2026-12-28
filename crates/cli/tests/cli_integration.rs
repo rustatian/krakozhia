@@ -210,13 +210,11 @@ async fn gitdiff_collects_full_repo_before_diff_and_skips_ignored_and_oversized(
 }
 
 #[tokio::test]
-async fn skills_upload_dry_run_packs_manifest_with_overlay() {
+async fn skills_upload_dry_run_packs_manifest() {
     let tmp = TempDir::new().expect("create tempdir");
     let skills_root = tmp.path().join("skills");
     write_skill(&skills_root, "rust-rules", "Rust rules");
     write_skill(&skills_root, "swift-testing-pro", "Swift testing");
-    let overlay_path = tmp.path().join("swift-testing-pro.md");
-    fs::write(&overlay_path, "Overlay guidance\n").expect("write overlay");
 
     let manifest_path = tmp.path().join("review-skills.json");
     let manifest_json = serde_json::json!({
@@ -232,8 +230,7 @@ async fn skills_upload_dry_run_packs_manifest_with_overlay() {
                 "source": skills_root.to_str().unwrap(),
                 "languages": ["swift"],
                 "path_patterns": ["**/*Tests.swift"],
-                "lenses": ["tests-verification"],
-                "overlay": overlay_path.to_str().unwrap()
+                "lenses": ["tests-verification"]
             }
         ]
     });

@@ -115,7 +115,6 @@ async fn seed_context_and_bundle(artifacts: &ArtifactStore) -> ReviewActivityCon
             name: "sample".to_string(),
             description: "sample skill".to_string(),
             languages: vec!["rust".to_string()],
-            overlay_md: "Overlay note".to_string(),
             content_hash: "a".repeat(64),
             ..Default::default()
         },
@@ -169,7 +168,7 @@ async fn skills_cache_handles_missing_etag_cold_start_corrupt_and_delta_workspac
     let b1 = cache.refresh(&artifacts).await.unwrap();
     assert_eq!(b1.manifest.skills.len(), 1);
     let skill_md = fs::read_to_string(b1.dir.join("sample/SKILL.md")).unwrap();
-    assert!(skill_md.contains("Overlay note"));
+    assert!(skill_md.contains("Body"));
 
     let b2 = cache.refresh(&artifacts).await.unwrap();
     assert_eq!(b1.dir, b2.dir);

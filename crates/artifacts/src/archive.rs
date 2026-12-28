@@ -28,7 +28,6 @@ const MAX_BUNDLE_TOTAL_BYTES: usize = 64 * 1024 * 1024;
 const MAX_BUNDLE_ENTRIES: usize = 10_000;
 
 const ZSTD_LEVEL: i32 = 3;
-const SKILL_OVERLAY_HEADING: &str = "\n\n## Krakozhia Review Overlay\n\n";
 const TAR_BYTES_PER_ENTRY_SLACK: u64 = 2048;
 const TAR_TRAILER_SLACK_BYTES: u64 = 64 * 1024;
 
@@ -259,7 +258,6 @@ pub fn pack_skills_bundle_tar_zst(skills: &[SkillBundleInput]) -> Result<Bytes, 
         }
         let mut seen_files = BTreeSet::new();
         let mut has_skill_md = false;
-        let overlay = skill.meta.overlay_md.trim();
         for file in &skill.files {
             let rel = validate_relative_path(&file.rel_path)?;
             if seen_files.contains(&rel) {
@@ -267,24 +265,10 @@ pub fn pack_skills_bundle_tar_zst(skills: &[SkillBundleInput]) -> Result<Bytes, 
                     "duplicate file {name}/{rel} in bundle"
                 )));
             }
-            let mut merged = Vec::new();
-            let data: &[u8] = if rel == SKILL_MAIN_FILE {
+            if rel == SKILL_MAIN_FILE {
                 has_skill_md = true;
-                if overlay.is_empty() {
-                    &file.content
-                } else {
-                    merged.reserve(
-                        file.content.len() + SKILL_OVERLAY_HEADING.len() + overlay.len() + 1,
-                    );
-                    merged.extend_from_slice(&file.content);
-                    merged.extend_from_slice(SKILL_OVERLAY_HEADING.as_bytes());
-                    merged.extend_from_slice(overlay.as_bytes());
-                    merged.push(b'\n');
-                    &merged
-                }
-            } else {
-                &file.content
-            };
+            }
+            let data: &[u8] = &file.content;
             if data.len() > MAX_SKILL_FILE_BYTES {
                 return Err(ArtifactError::ArchiveLimit(format!(
                     "skill file {name}/{rel} exceeds {MAX_SKILL_FILE_BYTES} bytes"
@@ -531,12 +515,11 @@ mod tests {
     }
 
     #[test]
-    fn skills_bundle_round_trips_with_overlay() {
+    fn skills_bundle_round_trips_and_enforces_limits() {
         let input = vec![SkillBundleInput {
             meta: SkillsBundleEntry {
                 name: "rust-rules".to_string(),
                 description: "Rust rules".to_string(),
-                overlay_md: "Extra rule".to_string(),
                 content_hash: "a".repeat(64),
                 ..Default::default()
             },
@@ -553,24 +536,22 @@ mod tests {
         assert_eq!(manifest.skills.len(), 1);
         let skill_md = fs::read_to_string(tmp.path().join("rust-rules/SKILL.md")).unwrap();
         assert!(skill_md.contains("# Base"));
-        assert!(skill_md.contains("Extra rule"));
 
-        let oversized_overlay = vec![SkillBundleInput {
+        let oversized_skill = vec![SkillBundleInput {
             meta: SkillsBundleEntry {
                 name: "rust-rules".to_string(),
-                overlay_md: "x".repeat(64),
                 content_hash: "b".repeat(64),
                 ..Default::default()
             },
             files: vec![ReviewSkillFilePayload {
                 rel_path: "SKILL.md".to_string(),
-                content: vec![b'a'; MAX_SKILL_FILE_BYTES],
+                content: vec![b'a'; MAX_SKILL_FILE_BYTES + 1],
                 executable: false,
                 sha256: String::new(),
             }],
         }];
         assert!(matches!(
-            pack_skills_bundle_tar_zst(&oversized_overlay),
+            pack_skills_bundle_tar_zst(&oversized_skill),
             Err(ArtifactError::ArchiveLimit(_))
         ));
     }

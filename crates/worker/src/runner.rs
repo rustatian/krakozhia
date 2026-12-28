@@ -125,7 +125,6 @@ impl<R: ActivityRuntime> CliJobHandle<R> {
                 .as_ref()
                 .map(|p| p.display().to_string())
                 .unwrap_or_default(),
-            krakozhia_skill_path: self.ws.krakozhia_skill_path.display().to_string(),
             host_skills_path: self.ws.host_skills_path.display().to_string(),
             skill_dirs: self
                 .ws

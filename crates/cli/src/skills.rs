@@ -14,10 +14,10 @@ use krakozhia_artifacts::{
 };
 use krakozhia_protocol::lang::normalize_languages;
 use krakozhia_protocol::skill::{
-    MAX_SKILL_FILE_BYTES, MAX_SKILL_FILES, MAX_SKILL_OVERLAY_BYTES, MAX_SKILL_TOTAL_BYTES,
-    ReviewSkillFileDigest, ReviewSkillFilePayload, SKILL_MAIN_FILE, SkillFrontmatter,
-    SkillsBundleEntry, compute_skill_content_hash, normalize_path_patterns,
-    parse_skill_frontmatter, validate_skill_lens, validate_skill_name,
+    MAX_SKILL_FILE_BYTES, MAX_SKILL_FILES, MAX_SKILL_TOTAL_BYTES, ReviewSkillFileDigest,
+    ReviewSkillFilePayload, SKILL_MAIN_FILE, SkillFrontmatter, SkillsBundleEntry,
+    compute_skill_content_hash, normalize_path_patterns, parse_skill_frontmatter,
+    validate_skill_lens, validate_skill_name,
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -55,8 +55,6 @@ struct ManifestSkillEntry {
     path_patterns: Vec<String>,
     #[serde(default)]
     lenses: Vec<String>,
-    #[serde(default)]
-    overlay: String,
 }
 
 #[derive(Debug)]
@@ -136,19 +134,6 @@ fn build_bundle(manifest_path: &Path, dry_run: bool) -> Result<BuiltSkillsBundle
         let fm = validate_skill_frontmatter(&name, &walk.files[skill_md_idx].content)?;
         walk.files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
 
-        let overlay_md = if entry.overlay.trim().is_empty() {
-            String::new()
-        } else {
-            let overlay_path = expand_manifest_path(&entry.overlay, &repo_root, &agents_skills)?;
-            let text = fs::read_to_string(&overlay_path)
-                .with_context(|| format!("read overlay {}", overlay_path.display()))?;
-            let trimmed = text.trim().to_string();
-            if trimmed.len() > MAX_SKILL_OVERLAY_BYTES {
-                bail!("overlay for {name:?} exceeds {MAX_SKILL_OVERLAY_BYTES} bytes");
-            }
-            trimmed
-        };
-
         let project = normalize_project(&entry.project)?;
         let languages = normalize_languages(&entry.languages)?;
         let path_patterns = normalize_path_patterns(&entry.path_patterns)?;
@@ -163,7 +148,7 @@ fn build_bundle(manifest_path: &Path, dry_run: bool) -> Result<BuiltSkillsBundle
                 sha256: f.sha256.clone(),
             })
             .collect();
-        let content_hash = compute_skill_content_hash(&overlay_md, &digests);
+        let content_hash = compute_skill_content_hash(&digests);
 
         inputs.push(SkillBundleInput {
             meta: SkillsBundleEntry {
@@ -173,7 +158,6 @@ fn build_bundle(manifest_path: &Path, dry_run: bool) -> Result<BuiltSkillsBundle
                 languages,
                 path_patterns,
                 lenses,
-                overlay_md,
                 content_hash,
             },
             files: walk.files,
@@ -406,12 +390,10 @@ mod tests {
     }
 
     #[test]
-    fn build_bundle_merges_overlay_and_rejects_invalid_skills() {
+    fn build_bundle_packs_valid_and_rejects_invalid_skills() {
         let tmp = TempDir::new().unwrap();
         let skills_root = tmp.path().join("skills");
         write_valid_skill(&skills_root, "alpha", "Alpha skill");
-        let overlay = tmp.path().join("alpha.md");
-        fs::write(&overlay, "Extra overlay rule\n").unwrap();
 
         let manifest = tmp.path().join("manifest.json");
         fs::write(
@@ -419,8 +401,7 @@ mod tests {
             serde_json::json!({
                 "skills": [{
                     "name": "alpha",
-                    "source": skills_root.to_str().unwrap(),
-                    "overlay": overlay.to_str().unwrap()
+                    "source": skills_root.to_str().unwrap()
                 }]
             })
             .to_string(),
@@ -431,8 +412,8 @@ mod tests {
         let extract_dir = tmp.path().join("out");
         let extracted = extract_skills_bundle(&built.bytes, &extract_dir).unwrap();
         assert_eq!(extracted.skills[0].name, "alpha");
-        let merged = fs::read_to_string(extract_dir.join("alpha/SKILL.md")).unwrap();
-        assert!(merged.contains("Extra overlay rule"));
+        let skill_md = fs::read_to_string(extract_dir.join("alpha/SKILL.md")).unwrap();
+        assert!(skill_md.contains("Body"));
 
         fs::write(
             &manifest,

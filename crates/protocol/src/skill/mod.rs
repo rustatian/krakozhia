@@ -14,8 +14,6 @@ pub const MAX_SKILL_FILES: usize = 512;
 pub const MAX_SKILL_FILE_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum total byte size allowed for all files in a review skill bundle (16 MiB).
 pub const MAX_SKILL_TOTAL_BYTES: usize = 16 * 1024 * 1024;
-/// Maximum byte size allowed for a skill overlay Markdown string (256 KiB).
-pub const MAX_SKILL_OVERLAY_BYTES: usize = 256 * 1024;
 /// Canonical entrypoint file inside every review skill bundle.
 pub const SKILL_MAIN_FILE: &str = "SKILL.md";
 
@@ -77,9 +75,6 @@ pub struct SkillsBundleEntry {
     pub path_patterns: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lenses: Vec<String>,
-    /// Optional overlay Markdown appended to `SKILL.md`.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub overlay_md: String,
     /// Deterministic `review-skill-v1` SHA-256 hex digest.
     pub content_hash: String,
 }
@@ -148,15 +143,12 @@ pub fn validate_skill_lens(lens: &str) -> Result<String, ApiError> {
 }
 
 /// Computes the deterministic `review-skill-v1` SHA-256 hex digest for a skill.
-pub fn compute_skill_content_hash(overlay_md: &str, files: &[ReviewSkillFileDigest]) -> String {
+pub fn compute_skill_content_hash(files: &[ReviewSkillFileDigest]) -> String {
     let mut sorted: Vec<&ReviewSkillFileDigest> = files.iter().collect();
     sorted.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
 
-    let overlay_sum = hex::encode(Sha256::digest(overlay_md.trim().as_bytes()));
     let mut hasher = Sha256::new();
-    hasher.update(b"review-skill-v1\noverlay:");
-    hasher.update(overlay_sum.as_bytes());
-    hasher.update(b"\n");
+    hasher.update(b"review-skill-v1\n");
     for entry in sorted {
         hasher.update(entry.rel_path.as_bytes());
         let exec_marker: &[u8] = if entry.executable {
@@ -320,8 +312,8 @@ mod tests {
         let mut b = a.clone();
         b.reverse();
         assert_eq!(
-            compute_skill_content_hash("overlay", &a),
-            compute_skill_content_hash("  overlay\n", &b)
+            compute_skill_content_hash(&a),
+            compute_skill_content_hash(&b)
         );
     }
 }

@@ -33,7 +33,6 @@ pub struct AuditPromptInput {
     pub review_json_path: String,
     pub base_snapshot_dir: String,
     pub prior_decisions_path: String,
-    pub krakozhia_skill_path: String,
     pub host_skills_path: String,
     pub skill_dirs: Vec<String>,
 }
@@ -321,14 +320,13 @@ fn write_audit_metadata(out: &mut String, input: &AuditPromptInput) {
             input.prior_decisions_path
         );
     }
-    let _ = writeln!(out, "- Krakozhia skill: {}", input.krakozhia_skill_path);
-    let _ = writeln!(
-        out,
-        "- Available host skills catalog ({} skills): {}",
-        input.skill_dirs.len() + 1,
-        input.host_skills_path
-    );
     if !input.skill_dirs.is_empty() {
+        let _ = writeln!(
+            out,
+            "- Available host skills catalog ({} skills): {}",
+            input.skill_dirs.len(),
+            input.host_skills_path
+        );
         let _ = writeln!(
             out,
             "- Host skill directories (read-only): {}",

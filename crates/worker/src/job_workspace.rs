@@ -17,8 +17,6 @@ use uuid::Uuid;
 
 use crate::skills_cache::{SkillsBundleLease, WorkspaceError, sanitize_segment};
 
-const KRAKOZHIA_SKILL_MD: &str = include_str!("../../../skills/krakozhia/SKILL.md");
-
 const DEFAULT_CATALOG_INTRO: &str = "Consult any skill below whose domain, language, or framework matches the reviewed diff. Read its `SKILL.md` and relevant files under its `references/` directory before reporting findings in that domain.";
 
 /// Removes leftover `<work_root>/jobs` directories left behind by a previous crash or OOMKill.
@@ -158,7 +156,6 @@ pub struct JobWorkspace {
     pub base_repo_dir: Option<PathBuf>,
     pub review_json_path: PathBuf,
     pub prior_decisions_path: Option<PathBuf>,
-    pub krakozhia_skill_path: PathBuf,
     pub host_skills_path: PathBuf,
     /// Matched skill directories passed via `--add-dir` to the reviewer CLI.
     pub skill_dirs: Vec<PathBuf>,
@@ -298,16 +295,7 @@ pub async fn materialize_repo_job(
                     Some(setup_job_dir.join("PRIOR_DECISIONS.md"))
                 };
 
-                let krak_skill = format!("{}\n", KRAKOZHIA_SKILL_MD.trim());
-                write_under_root(
-                    &setup_job_dir,
-                    "KRAKOZHIA_SKILL.md",
-                    krak_skill.as_bytes(),
-                    0o400,
-                )?;
-
-                let krakozhia_skill_path = setup_job_dir.join("KRAKOZHIA_SKILL.md");
-                let catalog = render_catalog(&krakozhia_skill_path, &skill_entries);
+                let catalog = render_catalog(&skill_entries);
                 write_under_root(&setup_job_dir, "HOST_SKILLS.md", catalog.as_bytes(), 0o400)?;
 
                 let skill_dirs = skill_entries.into_iter().map(|s| s.dir).collect();
@@ -336,7 +324,6 @@ pub async fn materialize_repo_job(
             base_repo_dir: parts.base_repo_dir,
             review_json_path: job_dir.join("review.json"),
             prior_decisions_path: parts.prior_decisions_path,
-            krakozhia_skill_path: job_dir.join("KRAKOZHIA_SKILL.md"),
             host_skills_path: job_dir.join("HOST_SKILLS.md"),
             job_dir,
             skill_dirs: parts.skill_dirs,
@@ -370,7 +357,7 @@ struct StagedSkillDir {
     dir: PathBuf,
 }
 
-fn render_catalog(krak_path: &Path, entries: &[StagedSkillDir]) -> String {
+fn render_catalog(entries: &[StagedSkillDir]) -> String {
     let mut out = String::new();
     let _ = writeln!(
         out,
@@ -386,11 +373,6 @@ fn render_catalog(krak_path: &Path, entries: &[StagedSkillDir]) -> String {
         }
         out.push_str("\n\n");
     }
-    let _ = writeln!(
-        out,
-        "- `krakozhia` (`{}`): Publish interactive pre-push code reviews, triage findings, and manage skills.",
-        krak_path.display()
-    );
     for item in entries {
         let path = item.dir.join("SKILL.md");
         let name = sanitize_inline(&item.entry.name, None);
