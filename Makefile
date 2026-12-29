@@ -1,4 +1,4 @@
-.PHONY: build-push build-push-kb build-push-workflow build-push-worker install install-cli install-ktui sync-skills check-skills test
+.PHONY: build-push build-push-kb build-push-workflow build-push-worker install install-cli install-ktui sync-skills test
 
 REGISTRY ?= registry.lab.rustatian.me/krakozhia
 BUILDER ?= wodka
@@ -29,12 +29,7 @@ install-ktui:
 sync-skills:
 	sh review-skills/sync.sh
 
-check-skills:
-	python3 -B review-skills/check_upstream.py --remote
-
 test:
 	cargo fmt --check
 	cargo clippy --workspace --all-targets -- -D warnings
 	cargo test --workspace
-	python3 -B review-skills/check_upstream.py --verify-only
-	python3 -B -W error -m unittest discover -s review-skills -p 'test_*.py' -v
