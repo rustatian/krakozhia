@@ -206,7 +206,7 @@ fn sample_finding(
     }
 }
 
-fn base_wf(now: DateTime<Utc>, tiny_diff: bool) -> ReviewWorkflow {
+fn base_wf_with_gate(now: DateTime<Utc>, gate: AuditManifestGate) -> ReviewWorkflow {
     ReviewWorkflow::from_input(
         now,
         ReviewWorkflowInput {
@@ -220,13 +220,20 @@ fn base_wf(now: DateTime<Utc>, tiny_diff: bool) -> ReviewWorkflow {
             head_sha: "head1".to_string(),
             summary_md: "summary".to_string(),
             snapshot_key: "reviews/rev-test1/rev-1-a1.tar.zst".to_string(),
-            gate: AuditManifestGate {
-                tiny_diff,
-                ..Default::default()
-            },
+            gate,
             added_lines: 10,
             deleted_lines: 2,
             file_count: 1,
+        },
+    )
+}
+
+fn base_wf(now: DateTime<Utc>, tiny_diff: bool) -> ReviewWorkflow {
+    base_wf_with_gate(
+        now,
+        AuditManifestGate {
+            tiny_diff,
+            ..Default::default()
         },
     )
 }
@@ -335,25 +342,7 @@ async fn full_lifecycle_dedup_verify_auto_fixed_cumulative_memory_and_kb_sync() 
         languages: vec!["rust".to_string()],
         ..Default::default()
     };
-    let wf = ReviewWorkflow::from_input(
-        now,
-        ReviewWorkflowInput {
-            review_id: "rev-test1".to_string(),
-            project: "krakozhia".to_string(),
-            repo_full_name: "rustatian/krakozhia".to_string(),
-            title: "Test Review".to_string(),
-            branch: "feat/test".to_string(),
-            base_ref: "origin/main".to_string(),
-            base_sha: "base1".to_string(),
-            head_sha: "head1".to_string(),
-            summary_md: "summary".to_string(),
-            snapshot_key: "reviews/rev-test1/rev-1-a1.tar.zst".to_string(),
-            gate: rev1_gate.clone(),
-            added_lines: 10,
-            deleted_lines: 2,
-            file_count: 1,
-        },
-    );
+    let wf = base_wf_with_gate(now, rev1_gate.clone());
     assert_eq!(
         wf.detail.revision.snapshot_key,
         "reviews/rev-test1/rev-1-a1.tar.zst"
