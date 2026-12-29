@@ -11,17 +11,18 @@ use krakozhia_protocol::finding::{
 };
 use krakozhia_protocol::review::ReviewStatus;
 
-const BG_SURFACE: Color = Color::Rgb(20, 23, 29);
-pub(super) const BG_PANEL: Color = Color::Rgb(28, 32, 40);
-const BG_SELECTED: Color = Color::Rgb(42, 54, 72);
-pub(super) const FG_TEXT: Color = Color::Rgb(226, 232, 240);
-pub(super) const FG_MUTED: Color = Color::Rgb(140, 152, 170);
-pub(super) const FG_ACCENT: Color = Color::Rgb(96, 175, 255);
-pub(super) const FG_SUCCESS: Color = Color::Rgb(86, 211, 128);
-pub(super) const FG_WARNING: Color = Color::Rgb(245, 194, 78);
-pub(super) const FG_ERROR: Color = Color::Rgb(248, 113, 113);
-pub(super) const FG_PURPLE: Color = Color::Rgb(192, 132, 252);
-pub(super) const FG_BORDER: Color = Color::Rgb(68, 76, 92);
+// Tokyo Night (night) palette from folke/tokyonight.nvim.
+const BG_SURFACE: Color = Color::Rgb(26, 27, 38); // bg #1a1b26
+pub(super) const BG_PANEL: Color = Color::Rgb(22, 22, 30); // bg_dark #16161e
+const BG_SELECTED: Color = Color::Rgb(40, 52, 87); // bg_visual #283457
+pub(super) const FG_TEXT: Color = Color::Rgb(192, 202, 245); // fg #c0caf5
+pub(super) const FG_MUTED: Color = Color::Rgb(115, 122, 162); // dark5 #737aa2
+pub(super) const FG_ACCENT: Color = Color::Rgb(122, 162, 247); // blue #7aa2f7
+pub(super) const FG_SUCCESS: Color = Color::Rgb(158, 206, 106); // green #9ece6a
+pub(super) const FG_WARNING: Color = Color::Rgb(224, 175, 104); // yellow #e0af68
+pub(super) const FG_ERROR: Color = Color::Rgb(247, 118, 142); // red #f7768e
+pub(super) const FG_PURPLE: Color = Color::Rgb(187, 154, 247); // magenta #bb9af7
+pub(super) const FG_BORDER: Color = Color::Rgb(65, 72, 104); // terminal_black #414868
 
 #[derive(Clone, Copy)]
 pub(super) struct Badge {

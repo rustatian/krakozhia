@@ -1,13 +1,13 @@
 use std::borrow::Cow;
+use std::io::Cursor;
 use std::sync::OnceLock;
 
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use two_face::re_exports::syntect::easy::HighlightLines;
-use two_face::re_exports::syntect::highlighting::{FontStyle, Theme};
+use two_face::re_exports::syntect::highlighting::{FontStyle, Theme, ThemeSet};
 use two_face::re_exports::syntect::parsing::{SyntaxReference, SyntaxSet};
 use two_face::re_exports::syntect::util::LinesWithEndings;
-use two_face::theme::EmbeddedThemeName;
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::theme::{
@@ -43,12 +43,15 @@ pub fn warm_engine() {
     let _ = engine();
 }
 
+// Upstream extras/sublime/tokyonight_night.tmTheme from folke/tokyonight.nvim@5909510.
+const TOKYO_NIGHT_TM_THEME: &str = include_str!("../../assets/tokyonight_night.tmTheme");
+
 fn engine() -> &'static HighlightEngine {
     static ENGINE: OnceLock<HighlightEngine> = OnceLock::new();
     ENGINE.get_or_init(|| {
         let syntaxes = two_face::syntax::extra_newlines();
-        let themes = two_face::theme::extra();
-        let theme = themes.get(EmbeddedThemeName::CatppuccinMocha).clone();
+        let theme = ThemeSet::load_from_reader(&mut Cursor::new(TOKYO_NIGHT_TM_THEME.as_bytes()))
+            .expect("embedded Tokyo Night .tmTheme must parse");
         HighlightEngine { syntaxes, theme }
     })
 }
@@ -734,5 +737,31 @@ mod tests {
         let row1: String = rows[1].iter().map(|s| s.content.as_ref()).collect();
         assert_eq!(row0, "ab");
         assert_eq!(row1, "👩‍💻z");
+    }
+
+    #[test]
+    fn highlight_engine_uses_tokyo_night_theme() {
+        let theme = &engine().theme;
+        assert_eq!(theme.name.as_deref(), Some("TokyoNight"));
+        let bg = theme.settings.background.expect("theme background");
+        assert_eq!((bg.r, bg.g, bg.b, bg.a), (0x1a, 0x1b, 0x26, 0xff));
+        let fg = theme.settings.foreground.expect("theme foreground");
+        assert_eq!((fg.r, fg.g, fg.b, fg.a), (0xc0, 0xca, 0xf5, 0xff));
+
+        let lines = render_code_card(&CodeCardSpec {
+            header: "go",
+            code: "const s = \"hello\"",
+            lang_hint: Some("go"),
+            file_path: None,
+            start_line: None,
+            width: 40,
+        });
+        let str_span = lines
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .find(|span| span.content.contains("hello"))
+            .expect("string literal span");
+        assert_eq!(str_span.style.fg, Some(Color::Rgb(158, 206, 106)));
+        assert_eq!(str_span.style.bg, Some(BG_PANEL));
     }
 }
