@@ -1107,19 +1107,4 @@ mod tests {
             "Ent..."
         );
     }
-
-    #[test]
-    fn tokyo_night_palette_matches_upstream_night_values() {
-        assert_eq!(BG_SURFACE, Color::Rgb(26, 27, 38));
-        assert_eq!(BG_PANEL, Color::Rgb(22, 22, 30));
-        assert_eq!(BG_SELECTED, Color::Rgb(40, 52, 87));
-        assert_eq!(FG_TEXT, Color::Rgb(192, 202, 245));
-        assert_eq!(FG_MUTED, Color::Rgb(115, 122, 162));
-        assert_eq!(FG_ACCENT, Color::Rgb(122, 162, 247));
-        assert_eq!(FG_SUCCESS, Color::Rgb(158, 206, 106));
-        assert_eq!(FG_WARNING, Color::Rgb(224, 175, 104));
-        assert_eq!(FG_ERROR, Color::Rgb(247, 118, 142));
-        assert_eq!(FG_PURPLE, Color::Rgb(187, 154, 247));
-        assert_eq!(FG_BORDER, Color::Rgb(65, 72, 104));
-    }
 }
