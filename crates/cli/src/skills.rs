@@ -40,6 +40,7 @@ pub(crate) struct UploadArgs {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct BundleManifestFile {
     #[serde(default)]
     global_rules: Option<String>,
@@ -47,6 +48,7 @@ struct BundleManifestFile {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ManifestSkillEntry {
     name: String,
     #[serde(default)]
@@ -521,6 +523,53 @@ mod tests {
                     .unwrap_err()
                     .to_string()
                     .contains("nested symlink")
+            );
+        }
+    }
+
+    #[test]
+    fn build_bundle_rejects_unknown_manifest_fields() {
+        let tmp = TempDir::new().unwrap();
+        write_valid_skill(tmp.path(), "alpha", "Alpha skill");
+        let manifest = tmp.path().join("manifest.json");
+
+        let cases = [
+            (
+                "top_level_extra",
+                serde_json::json!({
+                    "extra": true,
+                    "skills": [{ "name": "alpha" }]
+                }),
+                "extra",
+            ),
+            (
+                "skill_upstream",
+                serde_json::json!({
+                    "skills": [{
+                        "name": "alpha",
+                        "upstream": { "repo": "o/r" }
+                    }]
+                }),
+                "upstream",
+            ),
+            (
+                "skill_typo_language",
+                serde_json::json!({
+                    "skills": [{
+                        "name": "alpha",
+                        "language": ["rust"]
+                    }]
+                }),
+                "language",
+            ),
+        ];
+
+        for (label, payload, field) in cases {
+            fs::write(&manifest, payload.to_string()).unwrap();
+            let err = format!("{:#}", build_bundle(&manifest, true).unwrap_err());
+            assert!(
+                err.contains("unknown field") && err.contains(field),
+                "case {label}: unexpected error: {err}"
             );
         }
     }
