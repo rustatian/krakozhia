@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 532" width="1120" height="532" role="img" aria-labelledby="arch-title arch-desc">
   <title id="arch-title">Krakozhia Temporal-Native Architecture</title>
-  <desc id="arch-desc">Architecture diagram of the 7-crate Rust 2024 workspace showing coding agents calling 11 KB MCP tools on krakozhia-kb (kb.lab.rustatian.me), standalone krakozhia-workflow hosting ReviewWorkflow with in-process 4-stage audit passes and trusted HTTP review history sync to krakozhia-kb, ktui and krakozhia CLI talking directly to Temporal Frontend gRPC (temporal-grpc.lab.rustatian.me), krakozhia CLI and isolated Fedora 45 review workers talking to RustFS S3 (s3.lab.rustatian.me) with 14-day review snapshot expiry and permanent skills/bundle.tar.zst, and PostgreSQL 19 storing 8 KB and review history tables.</desc>
+  <desc id="arch-desc">Architecture diagram of the 7-crate Rust 2024 workspace showing coding agents calling 11 KB MCP tools on krakozhia-kb (kb.lab.rustatian.me), standalone krakozhia-workflow hosting ReviewWorkflow with in-process 4-stage audit passes and trusted HTTP review history sync to krakozhia-kb, ktui and krakozhia CLI talking directly to Temporal Frontend gRPC (temporal-grpc.lab.rustatian.me), krakozhia CLI and isolated Fedora 45 review workers talking to RustFS S3 (s3.lab.rustatian.me) with 365-day review snapshot expiry and permanent skills/bundle.tar.zst, and PostgreSQL 19 storing 8 KB and review history tables.</desc>
   <defs>
     <style>
       .sans { font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", sans-serif; }
@@ -109,7 +109,7 @@
   <text x="704" y="402" text-anchor="end" class="mono" font-size="10" fill="#8f4f0e">:9000</text>
   <text x="446" y="429" class="mono code">reviews/{id}/rev-{n}-{attempt}.tar.zst</text>
   <text x="446" y="445" class="sans muted">meta.json, diff.patch, delta.patch, repo/, before/</text>
-  <text x="446" y="461" class="sans muted">Lifecycle rule: expire reviews/ after 14d</text>
+  <text x="446" y="461" class="sans muted">Lifecycle rule: expire reviews/ after 365d</text>
   <text x="446" y="481" class="mono code">skills/bundle.tar.zst (permanent)</text>
 
   <!-- Column 3A (Cluster): PostgreSQL 19 -->

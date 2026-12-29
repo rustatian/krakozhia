@@ -207,6 +207,11 @@ impl ReviewWorkflow {
             head_sha: input.head_sha,
             summary_md: input.summary_md,
             step_summary_md: String::new(),
+            snapshot_key: input.snapshot_key.clone(),
+            file_count: input.file_count,
+            added_lines: input.added_lines,
+            deleted_lines: input.deleted_lines,
+            gate: Some(input.gate.clone()),
             created_at: now,
         };
         let review = Review {

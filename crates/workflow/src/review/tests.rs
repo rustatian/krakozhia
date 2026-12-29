@@ -573,13 +573,15 @@ async fn full_lifecycle_dedup_verify_auto_fixed_cumulative_memory_and_kb_sync() 
             head_sha: "head2".to_string(),
             step_summary_md: "Applied cleanup".to_string(),
             snapshot_key: "reviews/rev-test1/rev-2-a2.tar.zst".to_string(),
+            file_count: 2,
+            added_lines: 5,
+            deleted_lines: 1,
             gate: AuditManifestGate {
                 has_delta: true,
                 delta_touched_paths: vec!["src/c.rs".to_string()],
                 delta_changed_lines: 5,
                 ..Default::default()
             },
-            ..Default::default()
         },
     );
     {
@@ -650,6 +652,9 @@ async fn full_lifecycle_dedup_verify_auto_fixed_cumulative_memory_and_kb_sync() 
             base_sha: "base1".to_string(),
             head_sha: "head3".to_string(),
             snapshot_key: "reviews/rev-test1/rev-3-a3.tar.zst".to_string(),
+            file_count: 4,
+            added_lines: 20,
+            deleted_lines: 9,
             gate: AuditManifestGate {
                 has_delta: false,
                 ..Default::default()
@@ -706,6 +711,65 @@ async fn full_lifecycle_dedup_verify_auto_fixed_cumulative_memory_and_kb_sync() 
     let sync = ops.wf.borrow().build_kb_sync_payload();
     assert_eq!(sync.review.status, ReviewStatus::Approved);
     assert_eq!(sync.revisions.len(), 3);
+    assert_eq!(
+        sync.revisions[0].snapshot_key,
+        "reviews/rev-test1/rev-1-a1.tar.zst"
+    );
+    assert_eq!(
+        (
+            sync.revisions[0].file_count,
+            sync.revisions[0].added_lines,
+            sync.revisions[0].deleted_lines
+        ),
+        (1, 10, 2)
+    );
+    assert_eq!(
+        sync.revisions[0].gate,
+        Some(AuditManifestGate {
+            tiny_diff: false,
+            ..Default::default()
+        })
+    );
+    assert_eq!(
+        sync.revisions[1].snapshot_key,
+        "reviews/rev-test1/rev-2-a2.tar.zst"
+    );
+    assert_eq!(
+        (
+            sync.revisions[1].file_count,
+            sync.revisions[1].added_lines,
+            sync.revisions[1].deleted_lines
+        ),
+        (2, 5, 1)
+    );
+    assert_eq!(
+        sync.revisions[1].gate,
+        Some(AuditManifestGate {
+            has_delta: true,
+            delta_touched_paths: vec!["src/c.rs".to_string()],
+            delta_changed_lines: 5,
+            ..Default::default()
+        })
+    );
+    assert_eq!(
+        sync.revisions[2].snapshot_key,
+        "reviews/rev-test1/rev-3-a3.tar.zst"
+    );
+    assert_eq!(
+        (
+            sync.revisions[2].file_count,
+            sync.revisions[2].added_lines,
+            sync.revisions[2].deleted_lines
+        ),
+        (4, 20, 9)
+    );
+    assert_eq!(
+        sync.revisions[2].gate,
+        Some(AuditManifestGate {
+            has_delta: false,
+            ..Default::default()
+        })
+    );
     assert_eq!(sync.audits.len(), 3);
     assert_eq!(sync.audits[0].findings[0].fixed_in_revision, 2);
     assert_eq!(sync.audits[1].findings[0].fixed_in_revision, 3);

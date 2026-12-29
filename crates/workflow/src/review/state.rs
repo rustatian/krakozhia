@@ -420,6 +420,11 @@ impl ReviewWorkflow {
             head_sha: input.head_sha.clone(),
             summary_md: String::new(),
             step_summary_md: input.step_summary_md.clone(),
+            snapshot_key: input.snapshot_key.clone(),
+            file_count: input.file_count,
+            added_lines: input.added_lines,
+            deleted_lines: input.deleted_lines,
+            gate: Some(input.gate.clone()),
             created_at: now,
         };
         self.detail.revisions.push(ReviewRevisionInfo {

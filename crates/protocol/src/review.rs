@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::audit::{ReviewAuditDetailResponse, ReviewAuditSummary};
 use crate::is_zero_i32;
+use crate::temporal::AuditManifestGate;
 
 /// Normalizes an `owner/repo` string (stripping trailing `.git`), returning empty on invalid input.
 pub fn normalize_repo_full_name(raw: &str) -> String {
@@ -119,6 +120,16 @@ pub struct ReviewRevision {
     pub summary_md: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub step_summary_md: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub snapshot_key: String,
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub file_count: i32,
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub added_lines: i32,
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub deleted_lines: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate: Option<AuditManifestGate>,
     pub created_at: DateTime<Utc>,
 }
 
@@ -214,5 +225,66 @@ mod tests {
         let round_tripped: ReviewSummary =
             serde_json::from_str(&encoded).expect("deserialize warned summary");
         assert!(round_tripped.has_warnings);
+    }
+
+    #[test]
+    fn review_revision_eval_fields_default_omit_and_round_trip() {
+        let now = Utc::now();
+        let legacy_json = serde_json::json!({
+            "review_id": "rev-1",
+            "revision": 1,
+            "base_sha": "aaa",
+            "head_sha": "bbb",
+            "summary_md": "initial",
+            "created_at": now,
+        });
+        let legacy: ReviewRevision =
+            serde_json::from_value(legacy_json).expect("deserialize legacy revision");
+        assert_eq!(legacy.snapshot_key, "");
+        assert_eq!(legacy.file_count, 0);
+        assert_eq!(legacy.added_lines, 0);
+        assert_eq!(legacy.deleted_lines, 0);
+        assert!(legacy.gate.is_none());
+
+        let encoded_legacy = serde_json::to_string(&legacy).expect("serialize default revision");
+        for omitted in [
+            "snapshot_key",
+            "file_count",
+            "added_lines",
+            "deleted_lines",
+            "gate",
+        ] {
+            assert!(
+                !encoded_legacy.contains(omitted),
+                "default field {omitted} must be omitted: {encoded_legacy}"
+            );
+        }
+
+        let populated = ReviewRevision {
+            review_id: "rev-1".to_string(),
+            revision: 2,
+            base_sha: "aaa".to_string(),
+            head_sha: "ccc".to_string(),
+            summary_md: String::new(),
+            step_summary_md: "Fixed bug".to_string(),
+            snapshot_key: "reviews/rev-1/rev-2-abcdef012345.tar.zst".to_string(),
+            file_count: 3,
+            added_lines: 42,
+            deleted_lines: 7,
+            gate: Some(AuditManifestGate {
+                non_doc_files: 2,
+                changed_lines: 49,
+                has_perf: true,
+                total_touched_paths: 3,
+                touched_paths: vec!["src/lib.rs".to_string()],
+                languages: vec!["rust".to_string()],
+                ..Default::default()
+            }),
+            created_at: now,
+        };
+        let encoded = serde_json::to_string(&populated).expect("serialize populated revision");
+        let decoded: ReviewRevision =
+            serde_json::from_str(&encoded).expect("deserialize populated revision");
+        assert_eq!(decoded, populated);
     }
 }
