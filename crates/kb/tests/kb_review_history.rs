@@ -24,6 +24,7 @@ use krakozhia_protocol::kb::{
     KbReviewSearchResponse, KbReviewStatsResponse, KbReviewSyncPayload, KbReviewSyncResponse,
 };
 use krakozhia_protocol::review::{Review, ReviewRevision, ReviewStatus};
+use krakozhia_protocol::temporal::AuditManifestGate;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
@@ -130,6 +131,19 @@ fn sample_payload(now: chrono::DateTime<Utc>) -> KbReviewSyncPayload {
             head_sha: "bbb222".to_string(),
             summary_md: "Initial sandbox hardening".to_string(),
             step_summary_md: String::new(),
+            snapshot_key: "reviews/rev-sync-test-1/rev-1-aabbccddeeff.tar.zst".to_string(),
+            file_count: 3,
+            added_lines: 120,
+            deleted_lines: 15,
+            gate: Some(AuditManifestGate {
+                non_doc_files: 3,
+                changed_lines: 135,
+                has_perf: true,
+                total_touched_paths: 3,
+                touched_paths: vec!["runner/server.py".to_string()],
+                languages: vec!["python".to_string()],
+                ..Default::default()
+            }),
             created_at: now,
         }],
         audits: vec![ReviewAuditDetailResponse {
@@ -352,6 +366,11 @@ async fn review_history_http_sync_reembed_skip_search_and_stats_mcp() {
         head_sha: "ccc333".to_string(),
         summary_md: String::new(),
         step_summary_md: "Fixed finding #1".to_string(),
+        snapshot_key: "reviews/rev-sync-test-1/rev-2-112233445566.tar.zst".to_string(),
+        file_count: 1,
+        added_lines: 8,
+        deleted_lines: 3,
+        gate: None,
         created_at: now + Duration::minutes(5),
     });
     let audit_id = payload.audits[0].audit.id.clone();
@@ -403,6 +422,79 @@ async fn review_history_http_sync_reembed_skip_search_and_stats_mcp() {
     let detail: KbReviewDetailResponse = serde_json::from_value(detail_json).unwrap();
     assert_eq!(detail.review.status, ReviewStatus::Approved);
     assert_eq!(detail.revisions.len(), 2);
+    assert_eq!(
+        detail.revisions[0].snapshot_key,
+        "reviews/rev-sync-test-1/rev-1-aabbccddeeff.tar.zst"
+    );
+    assert_eq!(detail.revisions[0].file_count, 3);
+    assert_eq!(detail.revisions[0].added_lines, 120);
+    assert_eq!(detail.revisions[0].deleted_lines, 15);
+    assert_eq!(
+        detail.revisions[0].gate,
+        Some(AuditManifestGate {
+            non_doc_files: 3,
+            changed_lines: 135,
+            has_perf: true,
+            total_touched_paths: 3,
+            touched_paths: vec!["runner/server.py".to_string()],
+            languages: vec!["python".to_string()],
+            ..Default::default()
+        })
+    );
+    assert_eq!(
+        detail.revisions[1].snapshot_key,
+        "reviews/rev-sync-test-1/rev-2-112233445566.tar.zst"
+    );
+    assert_eq!(detail.revisions[1].file_count, 1);
+    assert_eq!(detail.revisions[1].added_lines, 8);
+    assert_eq!(detail.revisions[1].deleted_lines, 3);
+    assert!(detail.revisions[1].gate.is_none());
+    // Mutate revision 1 on conflict (whitespace key, new counts, Some -> None gate)
+    // and transition revision 2's gate from None -> Some in a follow-up sync.
+    payload.revisions[0].snapshot_key =
+        "  reviews/rev-sync-test-1/rev-1-updated000001.tar.zst  ".to_string();
+    payload.revisions[0].file_count = 4;
+    payload.revisions[0].added_lines = 130;
+    payload.revisions[0].deleted_lines = 20;
+    payload.revisions[0].gate = None;
+    let rev2_gate = AuditManifestGate {
+        non_doc_files: 1,
+        changed_lines: 11,
+        has_delta: true,
+        total_touched_paths: 1,
+        touched_paths: vec!["runner/server.py".to_string()],
+        languages: vec!["python".to_string()],
+        ..Default::default()
+    };
+    payload.revisions[1].gate = Some(rev2_gate.clone());
+    let conflict_resp = server
+        .client
+        .post(format!("{}{}", server.base_url, KB_REVIEW_SYNC_PATH))
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(conflict_resp.status(), StatusCode::OK);
+
+    let updated_detail_json = server
+        .call_tool(
+            9,
+            "kb_get_review",
+            json!({ "review_id": "rev-sync-test-1" }),
+        )
+        .await;
+    let updated_detail: KbReviewDetailResponse =
+        serde_json::from_value(updated_detail_json).unwrap();
+    assert_eq!(
+        updated_detail.revisions[0].snapshot_key,
+        "reviews/rev-sync-test-1/rev-1-updated000001.tar.zst"
+    );
+    assert_eq!(updated_detail.revisions[0].file_count, 4);
+    assert_eq!(updated_detail.revisions[0].added_lines, 130);
+    assert_eq!(updated_detail.revisions[0].deleted_lines, 20);
+    assert!(updated_detail.revisions[0].gate.is_none());
+    assert_eq!(updated_detail.revisions[1].gate, Some(rev2_gate));
+
     assert_eq!(detail.audits.len(), 1);
     assert_eq!(detail.audits[0].findings.len(), 4);
     assert_eq!(

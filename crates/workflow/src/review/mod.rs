@@ -61,9 +61,6 @@ pub struct ReviewWorkflow {
     pub(crate) cancel_reason: String,
     pub(crate) next_finding_id: i64,
     pub(crate) audit_seq: u32,
-    pub(crate) file_count: i32,
-    pub(crate) added_lines: i32,
-    pub(crate) deleted_lines: i32,
 }
 
 #[workflow_methods]
@@ -207,6 +204,11 @@ impl ReviewWorkflow {
             head_sha: input.head_sha,
             summary_md: input.summary_md,
             step_summary_md: String::new(),
+            snapshot_key: input.snapshot_key.clone(),
+            file_count: input.file_count,
+            added_lines: input.added_lines,
+            deleted_lines: input.deleted_lines,
+            gate: Some(input.gate.clone()),
             created_at: now,
         };
         let review = Review {
@@ -242,9 +244,6 @@ impl ReviewWorkflow {
             cancel_reason: String::new(),
             next_finding_id: 1,
             audit_seq: 0,
-            file_count: input.file_count,
-            added_lines: input.added_lines,
-            deleted_lines: input.deleted_lines,
         };
 
         wf.enqueue_audit(

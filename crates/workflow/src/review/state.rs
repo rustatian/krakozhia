@@ -304,9 +304,9 @@ impl ReviewWorkflow {
 
         ReviewSummary {
             review: self.detail.review.clone(),
-            file_count: self.file_count,
-            added_lines: self.added_lines,
-            deleted_lines: self.deleted_lines,
+            file_count: self.detail.revision.file_count,
+            added_lines: self.detail.revision.added_lines,
+            deleted_lines: self.detail.revision.deleted_lines,
             audit_summary,
             has_warnings: self.has_warnings(),
         }
@@ -319,9 +319,9 @@ impl ReviewWorkflow {
         }
         KbReviewSyncPayload {
             review: self.detail.review.clone(),
-            file_count: self.file_count,
-            added_lines: self.added_lines,
-            deleted_lines: self.deleted_lines,
+            file_count: self.detail.revision.file_count,
+            added_lines: self.detail.revision.added_lines,
+            deleted_lines: self.detail.revision.deleted_lines,
             revisions: self.revision_history.clone(),
             audits,
         }
@@ -409,9 +409,6 @@ impl ReviewWorkflow {
         self.detail.review.current_revision = next_rev;
         self.detail.review.status = ReviewStatus::Open;
         self.detail.review.updated_at = now;
-        self.file_count = input.file_count;
-        self.added_lines = input.added_lines;
-        self.deleted_lines = input.deleted_lines;
 
         let revision = ReviewRevision {
             review_id: self.detail.review.id.clone(),
@@ -420,6 +417,11 @@ impl ReviewWorkflow {
             head_sha: input.head_sha.clone(),
             summary_md: String::new(),
             step_summary_md: input.step_summary_md.clone(),
+            snapshot_key: input.snapshot_key.clone(),
+            file_count: input.file_count,
+            added_lines: input.added_lines,
+            deleted_lines: input.deleted_lines,
+            gate: Some(input.gate.clone()),
             created_at: now,
         };
         self.detail.revisions.push(ReviewRevisionInfo {

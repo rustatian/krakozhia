@@ -206,7 +206,7 @@ fn sample_finding(
     }
 }
 
-fn base_wf(now: DateTime<Utc>, tiny_diff: bool) -> ReviewWorkflow {
+fn base_wf_with_gate(now: DateTime<Utc>, gate: AuditManifestGate) -> ReviewWorkflow {
     ReviewWorkflow::from_input(
         now,
         ReviewWorkflowInput {
@@ -220,13 +220,20 @@ fn base_wf(now: DateTime<Utc>, tiny_diff: bool) -> ReviewWorkflow {
             head_sha: "head1".to_string(),
             summary_md: "summary".to_string(),
             snapshot_key: "reviews/rev-test1/rev-1-a1.tar.zst".to_string(),
-            gate: AuditManifestGate {
-                tiny_diff,
-                ..Default::default()
-            },
+            gate,
             added_lines: 10,
             deleted_lines: 2,
             file_count: 1,
+        },
+    )
+}
+
+fn base_wf(now: DateTime<Utc>, tiny_diff: bool) -> ReviewWorkflow {
+    base_wf_with_gate(
+        now,
+        AuditManifestGate {
+            tiny_diff,
+            ..Default::default()
         },
     )
 }
@@ -327,7 +334,29 @@ async fn verifier_waves_verify_more_than_six_batches_end_to_end() {
 #[tokio::test]
 async fn full_lifecycle_dedup_verify_auto_fixed_cumulative_memory_and_kb_sync() {
     let now = Utc::now();
-    let ops = FakeAuditOps::new(base_wf(now, false), now);
+    let rev1_gate = AuditManifestGate {
+        non_doc_files: 1,
+        changed_lines: 12,
+        total_touched_paths: 1,
+        touched_paths: vec!["src/a.rs".to_string()],
+        languages: vec!["rust".to_string()],
+        ..Default::default()
+    };
+    let wf = base_wf_with_gate(now, rev1_gate.clone());
+    assert_eq!(
+        wf.detail.revision.snapshot_key,
+        "reviews/rev-test1/rev-1-a1.tar.zst"
+    );
+    assert_eq!(
+        (
+            wf.detail.revision.file_count,
+            wf.detail.revision.added_lines,
+            wf.detail.revision.deleted_lines
+        ),
+        (1, 10, 2)
+    );
+    assert_eq!(wf.detail.revision.gate.as_ref(), Some(&rev1_gate));
+    let ops = FakeAuditOps::new(wf, now);
 
     *ops.plan.borrow_mut() = Ok(PlanOutcome {
         summary: "2 lenses".to_string(),
@@ -573,13 +602,15 @@ async fn full_lifecycle_dedup_verify_auto_fixed_cumulative_memory_and_kb_sync() 
             head_sha: "head2".to_string(),
             step_summary_md: "Applied cleanup".to_string(),
             snapshot_key: "reviews/rev-test1/rev-2-a2.tar.zst".to_string(),
+            file_count: 2,
+            added_lines: 5,
+            deleted_lines: 1,
             gate: AuditManifestGate {
                 has_delta: true,
                 delta_touched_paths: vec!["src/c.rs".to_string()],
                 delta_changed_lines: 5,
                 ..Default::default()
             },
-            ..Default::default()
         },
     );
     {
@@ -650,6 +681,9 @@ async fn full_lifecycle_dedup_verify_auto_fixed_cumulative_memory_and_kb_sync() 
             base_sha: "base1".to_string(),
             head_sha: "head3".to_string(),
             snapshot_key: "reviews/rev-test1/rev-3-a3.tar.zst".to_string(),
+            file_count: 4,
+            added_lines: 20,
+            deleted_lines: 9,
             gate: AuditManifestGate {
                 has_delta: false,
                 ..Default::default()
@@ -706,6 +740,86 @@ async fn full_lifecycle_dedup_verify_auto_fixed_cumulative_memory_and_kb_sync() 
     let sync = ops.wf.borrow().build_kb_sync_payload();
     assert_eq!(sync.review.status, ReviewStatus::Approved);
     assert_eq!(sync.revisions.len(), 3);
+    assert_eq!(
+        sync.revisions[0].snapshot_key,
+        "reviews/rev-test1/rev-1-a1.tar.zst"
+    );
+    assert_eq!(
+        (
+            sync.revisions[0].file_count,
+            sync.revisions[0].added_lines,
+            sync.revisions[0].deleted_lines
+        ),
+        (1, 10, 2)
+    );
+    assert_eq!(sync.revisions[0].gate, Some(rev1_gate));
+    assert_eq!(
+        sync.revisions[1].snapshot_key,
+        "reviews/rev-test1/rev-2-a2.tar.zst"
+    );
+    assert_eq!(
+        (
+            sync.revisions[1].file_count,
+            sync.revisions[1].added_lines,
+            sync.revisions[1].deleted_lines
+        ),
+        (2, 5, 1)
+    );
+    assert_eq!(
+        sync.revisions[1].gate,
+        Some(AuditManifestGate {
+            has_delta: true,
+            delta_touched_paths: vec!["src/c.rs".to_string()],
+            delta_changed_lines: 5,
+            ..Default::default()
+        })
+    );
+    assert_eq!(
+        sync.revisions[2].snapshot_key,
+        "reviews/rev-test1/rev-3-a3.tar.zst"
+    );
+    assert_eq!(
+        (
+            sync.revisions[2].file_count,
+            sync.revisions[2].added_lines,
+            sync.revisions[2].deleted_lines
+        ),
+        (4, 20, 9)
+    );
+    assert_eq!(
+        sync.revisions[2].gate,
+        Some(AuditManifestGate {
+            has_delta: false,
+            ..Default::default()
+        })
+    );
+    let summary = ops.wf.borrow().build_summary();
+    assert_eq!(
+        (
+            summary.file_count,
+            summary.added_lines,
+            summary.deleted_lines
+        ),
+        (4, 20, 9)
+    );
+    assert_eq!(
+        (sync.file_count, sync.added_lines, sync.deleted_lines),
+        (4, 20, 9)
+    );
+    let wf_guard = ops.wf.borrow();
+    let latest_rev = &wf_guard.detail.revision;
+    assert_eq!(
+        latest_rev.snapshot_key,
+        "reviews/rev-test1/rev-3-a3.tar.zst"
+    );
+    assert_eq!(
+        (
+            latest_rev.file_count,
+            latest_rev.added_lines,
+            latest_rev.deleted_lines
+        ),
+        (4, 20, 9)
+    );
     assert_eq!(sync.audits.len(), 3);
     assert_eq!(sync.audits[0].findings[0].fixed_in_revision, 2);
     assert_eq!(sync.audits[1].findings[0].fixed_in_revision, 3);

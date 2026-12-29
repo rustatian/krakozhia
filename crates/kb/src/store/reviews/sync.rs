@@ -9,6 +9,7 @@ use krakozhia_protocol::kb::{
     sanitize_kb_project_slug,
 };
 use krakozhia_protocol::review::{Review, ReviewRevision, normalize_repo_full_name};
+use krakozhia_protocol::temporal::AuditManifestGate;
 use pgvector::Vector;
 use sha2::{Digest, Sha256};
 use sqlx::{Postgres, Row, Transaction};
@@ -254,13 +255,19 @@ impl Store {
             sqlx::query(
                 "INSERT INTO kb_review_revisions (
                     review_id, revision, base_sha, head_sha, summary_md, step_summary_md,
+                    snapshot_key, file_count, added_lines, deleted_lines, gate_json,
                     created_at
-                ) VALUES ($1, $2, $3, $4, $5, $6, $7)
+                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
                 ON CONFLICT (review_id, revision) DO UPDATE SET
                     base_sha = EXCLUDED.base_sha,
                     head_sha = EXCLUDED.head_sha,
                     summary_md = EXCLUDED.summary_md,
-                    step_summary_md = EXCLUDED.step_summary_md",
+                    step_summary_md = EXCLUDED.step_summary_md,
+                    snapshot_key = EXCLUDED.snapshot_key,
+                    file_count = EXCLUDED.file_count,
+                    added_lines = EXCLUDED.added_lines,
+                    deleted_lines = EXCLUDED.deleted_lines,
+                    gate_json = EXCLUDED.gate_json",
             )
             .bind(review_id)
             .bind(rev.revision)
@@ -268,6 +275,11 @@ impl Store {
             .bind(rev.head_sha.trim())
             .bind(&rev.summary_md)
             .bind(&rev.step_summary_md)
+            .bind(rev.snapshot_key.trim())
+            .bind(rev.file_count)
+            .bind(rev.added_lines)
+            .bind(rev.deleted_lines)
+            .bind(rev.gate.as_ref().map(sqlx::types::Json))
             .bind(rev.created_at)
             .execute(&mut *tx)
             .await?;
@@ -460,6 +472,7 @@ impl Store {
 
         let rev_rows = sqlx::query(
             "SELECT review_id, revision, base_sha, head_sha, summary_md, step_summary_md,
+                    snapshot_key, file_count, added_lines, deleted_lines, gate_json,
                     created_at
              FROM kb_review_revisions
              WHERE review_id = $1
@@ -470,6 +483,7 @@ impl Store {
         .await?;
         let mut revisions = Vec::with_capacity(rev_rows.len());
         for row in rev_rows {
+            let gate: Option<sqlx::types::Json<AuditManifestGate>> = row.get("gate_json");
             revisions.push(ReviewRevision {
                 review_id: row.get("review_id"),
                 revision: row.get("revision"),
@@ -477,6 +491,11 @@ impl Store {
                 head_sha: row.get("head_sha"),
                 summary_md: row.get("summary_md"),
                 step_summary_md: row.get("step_summary_md"),
+                snapshot_key: row.get("snapshot_key"),
+                file_count: row.get("file_count"),
+                added_lines: row.get("added_lines"),
+                deleted_lines: row.get("deleted_lines"),
+                gate: gate.map(|j| j.0),
                 created_at: row.get("created_at"),
             });
         }

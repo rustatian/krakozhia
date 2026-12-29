@@ -29,6 +29,10 @@ const MIGRATIONS: &[Migration] = &[
         version: "047_simplify_review_schema.sql",
         sql: include_str!("migrations/047_simplify_review_schema.sql"),
     },
+    Migration {
+        version: "048_revision_eval_metadata.sql",
+        sql: include_str!("migrations/048_revision_eval_metadata.sql"),
+    },
 ];
 
 impl Store {
@@ -532,6 +536,62 @@ mod tests {
                 .unwrap_or_default()
                 .as_ref(),
             "23514"
+        );
+
+        db.drop_schema().await;
+    }
+
+    #[tokio::test]
+    async fn migrate_048_adds_revision_eval_metadata_columns() {
+        let db = TestDb::new_unmigrated().await;
+        let mut conn = db.store.pool().acquire().await.expect("acquire conn");
+        apply_migrations(&mut conn, &MIGRATIONS[..4])
+            .await
+            .expect("apply 044 through 047");
+        drop(conn);
+
+        sqlx::query(
+            "INSERT INTO kb_projects (slug, name, repo_full_name) VALUES ('demo', 'Demo', 'org/demo')",
+        )
+        .execute(db.store.pool())
+        .await
+        .expect("seed project");
+        sqlx::query(
+            "INSERT INTO kb_reviews (id, project_slug, repo_full_name, title, status, created_at, updated_at)
+             VALUES ('rev-mig-48', 'demo', 'org/demo', 'Test', 'open', '2026-12-28T00:00:00Z', '2026-12-28T00:00:00Z')",
+        )
+        .execute(db.store.pool())
+        .await
+        .expect("seed review");
+        sqlx::query(
+            "INSERT INTO kb_review_revisions (review_id, revision, created_at)
+             VALUES ('rev-mig-48', 1, '2026-12-28T00:00:00Z')",
+        )
+        .execute(db.store.pool())
+        .await
+        .expect("seed pre-existing revision");
+
+        db.store.migrate().await.expect("apply migration 048");
+        db.store
+            .migrate()
+            .await
+            .expect("re-running migrate must be idempotent");
+
+        let row = sqlx::query(
+            "SELECT snapshot_key, file_count, added_lines, deleted_lines, gate_json
+             FROM kb_review_revisions
+             WHERE review_id = 'rev-mig-48' AND revision = 1",
+        )
+        .fetch_one(db.store.pool())
+        .await
+        .expect("read migrated revision");
+        assert_eq!(row.get::<String, _>("snapshot_key"), "");
+        assert_eq!(row.get::<i32, _>("file_count"), 0);
+        assert_eq!(row.get::<i32, _>("added_lines"), 0);
+        assert_eq!(row.get::<i32, _>("deleted_lines"), 0);
+        assert!(
+            row.get::<Option<serde_json::Value>, _>("gate_json")
+                .is_none()
         );
 
         db.drop_schema().await;
