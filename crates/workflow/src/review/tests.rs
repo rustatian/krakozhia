@@ -327,7 +327,47 @@ async fn verifier_waves_verify_more_than_six_batches_end_to_end() {
 #[tokio::test]
 async fn full_lifecycle_dedup_verify_auto_fixed_cumulative_memory_and_kb_sync() {
     let now = Utc::now();
-    let ops = FakeAuditOps::new(base_wf(now, false), now);
+    let rev1_gate = AuditManifestGate {
+        non_doc_files: 1,
+        changed_lines: 12,
+        total_touched_paths: 1,
+        touched_paths: vec!["src/a.rs".to_string()],
+        languages: vec!["rust".to_string()],
+        ..Default::default()
+    };
+    let wf = ReviewWorkflow::from_input(
+        now,
+        ReviewWorkflowInput {
+            review_id: "rev-test1".to_string(),
+            project: "krakozhia".to_string(),
+            repo_full_name: "rustatian/krakozhia".to_string(),
+            title: "Test Review".to_string(),
+            branch: "feat/test".to_string(),
+            base_ref: "origin/main".to_string(),
+            base_sha: "base1".to_string(),
+            head_sha: "head1".to_string(),
+            summary_md: "summary".to_string(),
+            snapshot_key: "reviews/rev-test1/rev-1-a1.tar.zst".to_string(),
+            gate: rev1_gate.clone(),
+            added_lines: 10,
+            deleted_lines: 2,
+            file_count: 1,
+        },
+    );
+    assert_eq!(
+        wf.detail.revision.snapshot_key,
+        "reviews/rev-test1/rev-1-a1.tar.zst"
+    );
+    assert_eq!(
+        (
+            wf.detail.revision.file_count,
+            wf.detail.revision.added_lines,
+            wf.detail.revision.deleted_lines
+        ),
+        (1, 10, 2)
+    );
+    assert_eq!(wf.detail.revision.gate.as_ref(), Some(&rev1_gate));
+    let ops = FakeAuditOps::new(wf, now);
 
     *ops.plan.borrow_mut() = Ok(PlanOutcome {
         summary: "2 lenses".to_string(),
@@ -723,13 +763,7 @@ async fn full_lifecycle_dedup_verify_auto_fixed_cumulative_memory_and_kb_sync() 
         ),
         (1, 10, 2)
     );
-    assert_eq!(
-        sync.revisions[0].gate,
-        Some(AuditManifestGate {
-            tiny_diff: false,
-            ..Default::default()
-        })
-    );
+    assert_eq!(sync.revisions[0].gate, Some(rev1_gate));
     assert_eq!(
         sync.revisions[1].snapshot_key,
         "reviews/rev-test1/rev-2-a2.tar.zst"
@@ -769,6 +803,33 @@ async fn full_lifecycle_dedup_verify_auto_fixed_cumulative_memory_and_kb_sync() 
             has_delta: false,
             ..Default::default()
         })
+    );
+    let summary = ops.wf.borrow().build_summary();
+    assert_eq!(
+        (
+            summary.file_count,
+            summary.added_lines,
+            summary.deleted_lines
+        ),
+        (4, 20, 9)
+    );
+    assert_eq!(
+        (sync.file_count, sync.added_lines, sync.deleted_lines),
+        (4, 20, 9)
+    );
+    let wf_guard = ops.wf.borrow();
+    let latest_rev = &wf_guard.detail.revision;
+    assert_eq!(
+        latest_rev.snapshot_key,
+        "reviews/rev-test1/rev-3-a3.tar.zst"
+    );
+    assert_eq!(
+        (
+            latest_rev.file_count,
+            latest_rev.added_lines,
+            latest_rev.deleted_lines
+        ),
+        (4, 20, 9)
     );
     assert_eq!(sync.audits.len(), 3);
     assert_eq!(sync.audits[0].findings[0].fixed_in_revision, 2);

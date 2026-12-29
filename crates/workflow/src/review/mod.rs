@@ -61,9 +61,6 @@ pub struct ReviewWorkflow {
     pub(crate) cancel_reason: String,
     pub(crate) next_finding_id: i64,
     pub(crate) audit_seq: u32,
-    pub(crate) file_count: i32,
-    pub(crate) added_lines: i32,
-    pub(crate) deleted_lines: i32,
 }
 
 #[workflow_methods]
@@ -247,9 +244,6 @@ impl ReviewWorkflow {
             cancel_reason: String::new(),
             next_finding_id: 1,
             audit_seq: 0,
-            file_count: input.file_count,
-            added_lines: input.added_lines,
-            deleted_lines: input.deleted_lines,
         };
 
         wf.enqueue_audit(
