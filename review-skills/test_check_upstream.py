@@ -131,27 +131,28 @@ class CheckUpstreamTest(unittest.TestCase):
             _, errors = check_upstream.verify_manifest(Path(missing_tmp))
             self.assertTrue(any("missing" in err for err in errors))
 
-        def make_base(tmp_path: Path) -> None:
+        def make_base(
+            tmp_path: Path,
+            upstream: dict[str, str] | None = None,
+        ) -> dict[str, object]:
             write_skill(tmp_path, "alpha")
             (tmp_path / "GLOBAL_RULES.md").write_text("# Rules\n", encoding="utf-8")
-            (tmp_path / "manifest.json").write_text(
-                json.dumps(
+            default_upstream = {
+                "kind": "local-dir",
+                "source_dir": "$AGENTS_SKILLS/alpha",
+                "source_sha256": "abc",
+            }
+            manifest: dict[str, object] = {
+                "global_rules": "GLOBAL_RULES.md",
+                "skills": [
                     {
-                        "global_rules": "GLOBAL_RULES.md",
-                        "skills": [
-                            {
-                                "name": "alpha",
-                                "upstream": {
-                                    "kind": "local-dir",
-                                    "source_dir": "$AGENTS_SKILLS/alpha",
-                                    "source_sha256": "abc",
-                                },
-                            }
-                        ],
+                        "name": "alpha",
+                        "upstream": default_upstream if upstream is None else upstream,
                     }
-                ),
-                encoding="utf-8",
-            )
+                ],
+            }
+            (tmp_path / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+            return manifest
 
         with tempfile.TemporaryDirectory() as base_tmp:
             base_root = Path(base_tmp)
@@ -159,29 +160,70 @@ class CheckUpstreamTest(unittest.TestCase):
             _, base_errors = check_upstream.verify_manifest(base_root)
             self.assertEqual(base_errors, [])
 
-        error_cases = [
-            ("symlink_rules", "GLOBAL_RULES.md", "global rules must be a regular file"),
+        upstream_cases = [
+            ("invalid_upstream_kind", {"kind": "unknown"}, "missing or invalid upstream metadata"),
+            (
+                "missing_local_source_dir",
+                {"kind": "local-dir", "source_dir": "", "source_sha256": "abc"},
+                "missing source_dir",
+            ),
+            (
+                "missing_local_source_sha",
+                {"kind": "local-dir", "source_dir": "$AGENTS_SKILLS/alpha", "source_sha256": "   "},
+                "missing source_sha256",
+            ),
+            (
+                "missing_github_repo",
+                {"kind": "github", "repo": "", "commit": "abc"},
+                "github entry alpha missing repo",
+            ),
+            (
+                "missing_github_commit",
+                {"kind": "github", "repo": "o/r", "commit": " "},
+                "github entry alpha missing commit",
+            ),
+            (
+                "missing_cli_repo",
+                {"kind": "go-module-cli", "repo": "", "commit": "abc", "version": "v1.0.0"},
+                "go-module-cli entry alpha missing repo",
+            ),
+            (
+                "missing_cli_commit",
+                {"kind": "go-module-cli", "repo": "o/r", "commit": "", "version": "v1.0.0"},
+                "go-module-cli entry alpha missing commit",
+            ),
+            (
+                "missing_cli_version",
+                {"kind": "go-module-cli", "repo": "o/r", "commit": "abc", "version": " "},
+                "go-module-cli entry alpha missing version",
+            ),
+        ]
+        for label, bad_upstream, expected_substr in upstream_cases:
+            with self.subTest(label=label):
+                with tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    make_base(root, upstream=bad_upstream)
+                    _, errors = check_upstream.verify_manifest(root)
+                    self.assertTrue(
+                        any(expected_substr in err for err in errors),
+                        f"expected {expected_substr!r} in {errors!r} for {label}",
+                    )
+
+        fs_cases = [
+            ("symlink_rules", "symlink", "global rules must be a regular file"),
             ("oversized_rules", "oversized", "exceeds"),
             ("bad_utf8_rules", "bad_utf8", "not valid UTF-8"),
             ("duplicate_skill", "dup", "duplicate skill entry"),
             ("missing_skill_md", "no_skill_md", "missing SKILL.md"),
             ("bad_frontmatter", "bad_fm", "invalid frontmatter"),
-            ("invalid_upstream_kind", "bad_kind", "missing or invalid upstream metadata"),
-            ("missing_local_source_dir", "no_src_dir", "missing source_dir"),
-            ("missing_local_source_sha", "no_src_sha", "missing source_sha256"),
-            ("missing_github_repo", "gh_no_repo", "github entry alpha missing repo"),
-            ("missing_github_commit", "gh_no_commit", "github entry alpha missing commit"),
-            ("missing_cli_repo", "cli_no_repo", "go-module-cli entry alpha missing repo"),
-            ("missing_cli_commit", "cli_no_commit", "go-module-cli entry alpha missing commit"),
-            ("missing_cli_version", "cli_no_version", "go-module-cli entry alpha missing version"),
             ("unlisted_dir", "unlisted", "unlisted skill directory"),
         ]
-        for label, mode, expected_substr in error_cases:
+        for label, mode, expected_substr in fs_cases:
             with self.subTest(label=label):
                 with tempfile.TemporaryDirectory() as tmp:
                     root = Path(tmp)
-                    make_base(root)
-                    if mode == "GLOBAL_RULES.md":
+                    manifest = make_base(root)
+                    if mode == "symlink":
                         target = root / "real.md"
                         target.write_text("# Real\n", encoding="utf-8")
                         (root / "GLOBAL_RULES.md").unlink()
@@ -193,9 +235,10 @@ class CheckUpstreamTest(unittest.TestCase):
                     elif mode == "bad_utf8":
                         (root / "GLOBAL_RULES.md").write_bytes(b"\xff\xfe")
                     elif mode == "dup":
-                        data = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
-                        data["skills"].append(data["skills"][0])
-                        (root / "manifest.json").write_text(json.dumps(data), encoding="utf-8")
+                        skills = manifest["skills"]
+                        assert isinstance(skills, list)
+                        skills.append(skills[0])
+                        (root / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
                     elif mode == "no_skill_md":
                         (root / "alpha" / "SKILL.md").unlink()
                     elif mode == "bad_fm":
@@ -203,53 +246,6 @@ class CheckUpstreamTest(unittest.TestCase):
                             "---\nname: alpha\ndescription: 'bad\n---\n",
                             encoding="utf-8",
                         )
-                    elif mode == "bad_kind":
-                        data = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
-                        data["skills"][0]["upstream"]["kind"] = "unknown"
-                        (root / "manifest.json").write_text(json.dumps(data), encoding="utf-8")
-                    elif mode == "no_src_dir":
-                        data = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
-                        data["skills"][0]["upstream"]["source_dir"] = ""
-                        (root / "manifest.json").write_text(json.dumps(data), encoding="utf-8")
-                    elif mode == "no_src_sha":
-                        data = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
-                        data["skills"][0]["upstream"]["source_sha256"] = "   "
-                        (root / "manifest.json").write_text(json.dumps(data), encoding="utf-8")
-                    elif mode == "gh_no_repo":
-                        data = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
-                        data["skills"][0]["upstream"] = {"kind": "github", "repo": "", "commit": "abc"}
-                        (root / "manifest.json").write_text(json.dumps(data), encoding="utf-8")
-                    elif mode == "gh_no_commit":
-                        data = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
-                        data["skills"][0]["upstream"] = {"kind": "github", "repo": "o/r", "commit": " "}
-                        (root / "manifest.json").write_text(json.dumps(data), encoding="utf-8")
-                    elif mode == "cli_no_repo":
-                        data = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
-                        data["skills"][0]["upstream"] = {
-                            "kind": "go-module-cli",
-                            "repo": "",
-                            "commit": "abc",
-                            "version": "v1.0.0",
-                        }
-                        (root / "manifest.json").write_text(json.dumps(data), encoding="utf-8")
-                    elif mode == "cli_no_commit":
-                        data = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
-                        data["skills"][0]["upstream"] = {
-                            "kind": "go-module-cli",
-                            "repo": "o/r",
-                            "commit": "",
-                            "version": "v1.0.0",
-                        }
-                        (root / "manifest.json").write_text(json.dumps(data), encoding="utf-8")
-                    elif mode == "cli_no_version":
-                        data = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
-                        data["skills"][0]["upstream"] = {
-                            "kind": "go-module-cli",
-                            "repo": "o/r",
-                            "commit": "abc",
-                            "version": " ",
-                        }
-                        (root / "manifest.json").write_text(json.dumps(data), encoding="utf-8")
                     elif mode == "unlisted":
                         write_skill(root, "extra")
                     _, errors = check_upstream.verify_manifest(root)
