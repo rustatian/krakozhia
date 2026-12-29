@@ -15,25 +15,11 @@ pub fn normalize_path_patterns(raw: &[String]) -> Result<Vec<String>, ApiError> 
 
 /// Validates, lowercases, and deduplicates `owner/repo` repository glob patterns.
 pub fn normalize_repo_patterns(raw: &[String]) -> Result<Vec<String>, ApiError> {
-    let lowered: Vec<String> = raw
-        .iter()
-        .map(|entry| entry.trim().to_ascii_lowercase())
-        .collect();
-    let normalized = normalize_path_patterns(&lowered)?;
-    for pattern in &normalized {
-        let mut parts = pattern.split('/');
-        let (Some(owner), Some(repo), None) = (parts.next(), parts.next(), parts.next()) else {
-            return Err(ApiError::invalid_argument(format!(
-                "repo pattern \"{pattern}\" must have exactly one '/' (owner/repo)"
-            )));
-        };
-        if owner == "**" || repo == "**" {
-            return Err(ApiError::invalid_argument(format!(
-                "repo pattern \"{pattern}\" cannot use '**'"
-            )));
-        }
+    let mut set = BTreeSet::new();
+    for entry in raw {
+        set.insert(parse_repo_pattern(entry)?.normalized);
     }
-    Ok(normalized)
+    Ok(set.into_iter().collect())
 }
 
 /// Reports whether any valid `owner/repo` pattern matches `repo_full_name`.
@@ -42,15 +28,11 @@ pub fn skill_matches_repo(patterns: &[String], repo_full_name: &str) -> bool {
     if normalized_repo.is_empty() {
         return false;
     }
-    let valid_patterns: Vec<String> = patterns
+    let compiled_patterns: Vec<Vec<CompiledSegment>> = patterns
         .iter()
-        .filter_map(|raw| normalize_repo_patterns(std::slice::from_ref(raw)).ok())
-        .flatten()
+        .filter_map(|raw| parse_repo_pattern(raw).ok().map(|p| p.segments))
         .collect();
-    if valid_patterns.is_empty() {
-        return false;
-    }
-    skill_matches_any_path(&valid_patterns, &[normalized_repo])
+    matches_compiled_patterns(&compiled_patterns, std::slice::from_ref(&normalized_repo))
 }
 
 /// Reports whether any valid pattern matches any path in `file_paths`.
@@ -59,6 +41,32 @@ pub fn skill_matches_any_path(patterns: &[String], file_paths: &[String]) -> boo
         .iter()
         .filter_map(|raw| parse_skill_pattern(raw).ok().map(|p| p.segments))
         .collect();
+    matches_compiled_patterns(&compiled_patterns, file_paths)
+}
+
+fn parse_repo_pattern(raw: &str) -> Result<ParsedPattern, ApiError> {
+    let lowered = raw.trim().to_ascii_lowercase();
+    let parsed = parse_skill_pattern(&lowered)?;
+    let mut parts = parsed.normalized.split('/');
+    let (Some(owner), Some(repo), None) = (parts.next(), parts.next(), parts.next()) else {
+        return Err(ApiError::invalid_argument(format!(
+            "repo pattern \"{}\" must have exactly one '/' (owner/repo)",
+            parsed.normalized
+        )));
+    };
+    if owner == "**" || repo == "**" {
+        return Err(ApiError::invalid_argument(format!(
+            "repo pattern \"{}\" cannot use '**'",
+            parsed.normalized
+        )));
+    }
+    Ok(parsed)
+}
+
+fn matches_compiled_patterns(
+    compiled_patterns: &[Vec<CompiledSegment>],
+    file_paths: &[String],
+) -> bool {
     if compiled_patterns.is_empty() {
         return false;
     }

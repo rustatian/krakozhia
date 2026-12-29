@@ -59,7 +59,7 @@ class CheckUpstreamTest(unittest.TestCase):
             ),
             (
                 "dangling_escape",
-                '---\nname: demo\ndescription: "oops\\\n---\n',
+                '---\nname: demo\ndescription: "oops\\"\n---\n',
                 None,
             ),
             (
@@ -153,19 +153,30 @@ class CheckUpstreamTest(unittest.TestCase):
                 encoding="utf-8",
             )
 
+        with tempfile.TemporaryDirectory() as base_tmp:
+            base_root = Path(base_tmp)
+            make_base(base_root)
+            _, base_errors = check_upstream.verify_manifest(base_root)
+            self.assertEqual(base_errors, [])
+
         error_cases = [
-            ("symlink_rules", "GLOBAL_RULES.md"),
-            ("oversized_rules", "oversized"),
-            ("bad_utf8_rules", "bad_utf8"),
-            ("duplicate_skill", "dup"),
-            ("missing_skill_md", "no_skill_md"),
-            ("bad_frontmatter", "bad_fm"),
-            ("invalid_upstream_kind", "bad_kind"),
-            ("missing_local_source_dir", "no_src_dir"),
-            ("missing_local_source_sha", "no_src_sha"),
-            ("unlisted_dir", "unlisted"),
+            ("symlink_rules", "GLOBAL_RULES.md", "global rules must be a regular file"),
+            ("oversized_rules", "oversized", "exceeds"),
+            ("bad_utf8_rules", "bad_utf8", "not valid UTF-8"),
+            ("duplicate_skill", "dup", "duplicate skill entry"),
+            ("missing_skill_md", "no_skill_md", "missing SKILL.md"),
+            ("bad_frontmatter", "bad_fm", "invalid frontmatter"),
+            ("invalid_upstream_kind", "bad_kind", "missing or invalid upstream metadata"),
+            ("missing_local_source_dir", "no_src_dir", "missing source_dir"),
+            ("missing_local_source_sha", "no_src_sha", "missing source_sha256"),
+            ("missing_github_repo", "gh_no_repo", "github entry alpha missing repo"),
+            ("missing_github_commit", "gh_no_commit", "github entry alpha missing commit"),
+            ("missing_cli_repo", "cli_no_repo", "go-module-cli entry alpha missing repo"),
+            ("missing_cli_commit", "cli_no_commit", "go-module-cli entry alpha missing commit"),
+            ("missing_cli_version", "cli_no_version", "go-module-cli entry alpha missing version"),
+            ("unlisted_dir", "unlisted", "unlisted skill directory"),
         ]
-        for label, mode in error_cases:
+        for label, mode, expected_substr in error_cases:
             with self.subTest(label=label):
                 with tempfile.TemporaryDirectory() as tmp:
                     root = Path(tmp)
@@ -204,10 +215,48 @@ class CheckUpstreamTest(unittest.TestCase):
                         data = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
                         data["skills"][0]["upstream"]["source_sha256"] = "   "
                         (root / "manifest.json").write_text(json.dumps(data), encoding="utf-8")
+                    elif mode == "gh_no_repo":
+                        data = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+                        data["skills"][0]["upstream"] = {"kind": "github", "repo": "", "commit": "abc"}
+                        (root / "manifest.json").write_text(json.dumps(data), encoding="utf-8")
+                    elif mode == "gh_no_commit":
+                        data = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+                        data["skills"][0]["upstream"] = {"kind": "github", "repo": "o/r", "commit": " "}
+                        (root / "manifest.json").write_text(json.dumps(data), encoding="utf-8")
+                    elif mode == "cli_no_repo":
+                        data = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+                        data["skills"][0]["upstream"] = {
+                            "kind": "go-module-cli",
+                            "repo": "",
+                            "commit": "abc",
+                            "version": "v1.0.0",
+                        }
+                        (root / "manifest.json").write_text(json.dumps(data), encoding="utf-8")
+                    elif mode == "cli_no_commit":
+                        data = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+                        data["skills"][0]["upstream"] = {
+                            "kind": "go-module-cli",
+                            "repo": "o/r",
+                            "commit": "",
+                            "version": "v1.0.0",
+                        }
+                        (root / "manifest.json").write_text(json.dumps(data), encoding="utf-8")
+                    elif mode == "cli_no_version":
+                        data = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+                        data["skills"][0]["upstream"] = {
+                            "kind": "go-module-cli",
+                            "repo": "o/r",
+                            "commit": "abc",
+                            "version": " ",
+                        }
+                        (root / "manifest.json").write_text(json.dumps(data), encoding="utf-8")
                     elif mode == "unlisted":
                         write_skill(root, "extra")
                     _, errors = check_upstream.verify_manifest(root)
-                    self.assertTrue(errors, f"expected error for {label}")
+                    self.assertTrue(
+                        any(expected_substr in err for err in errors),
+                        f"expected {expected_substr!r} in {errors!r} for {label}",
+                    )
 
     def test_check_provenance_local_and_remote_modes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

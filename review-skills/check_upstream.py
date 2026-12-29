@@ -18,14 +18,7 @@ SKIP_ROOT_DIRS = {".github"}
 SKIP_FILES_ANY_DEPTH = {".DS_Store", "Thumbs.db"}
 SKIP_ROOT_FILES = {"CHANGELOG.md"}
 SKIP_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico"}
-IGNORED_ROOT_ENTRIES = {
-    "manifest.json",
-    "GLOBAL_RULES.md",
-    "sync.sh",
-    "check_upstream.py",
-    "test_check_upstream.py",
-    "__pycache__",
-}
+IGNORED_ROOT_DIRS = {"__pycache__"}
 
 
 @dataclass(frozen=True)
@@ -316,9 +309,13 @@ def verify_manifest(skills_dir: Path) -> tuple[dict[str, object], list[str]]:
             errors.append(f"missing or invalid upstream metadata for {name}")
 
     for child in sorted(skills_dir.iterdir()):
-        if child.name in IGNORED_ROOT_ENTRIES or child.name.startswith("."):
+        if (
+            not child.is_dir()
+            or child.name in IGNORED_ROOT_DIRS
+            or child.name.startswith(".")
+        ):
             continue
-        if child.is_dir() and child.name not in listed_names:
+        if child.name not in listed_names:
             errors.append(f"unlisted skill directory in review-skills/: {child.name}")
     return manifest, errors
 
