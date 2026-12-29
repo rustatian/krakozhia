@@ -344,6 +344,7 @@ fn prune_stale_bundle_entries(
 
 #[cfg(test)]
 mod tests {
+    use krakozhia_protocol::skill::MAX_GLOBAL_RULES_BYTES;
     use tempfile::TempDir;
 
     use super::*;
@@ -406,6 +407,28 @@ mod tests {
         fs::write(bundle_v1.join(GLOBAL_RULES_FILE), "# Rules v1 updated\n").unwrap();
         sync_global_agents_md(Some(&bundle_v1), &target).unwrap();
         assert_eq!(fs::read_to_string(&target).unwrap(), "# Rules v1 updated\n");
+
+        // Oversized and invalid UTF-8 rules fail without modifying the existing target.
+        fs::write(
+            bundle_v1.join(GLOBAL_RULES_FILE),
+            vec![b'r'; MAX_GLOBAL_RULES_BYTES + 1],
+        )
+        .unwrap();
+        assert!(matches!(
+            sync_global_agents_md(Some(&bundle_v1), &target),
+            Err(WorkspaceError::Artifact(ArtifactError::InvalidPath(_)))
+        ));
+        assert_eq!(fs::read_to_string(&target).unwrap(), "# Rules v1 updated\n");
+
+        fs::write(bundle_v1.join(GLOBAL_RULES_FILE), [0xff, 0xfe]).unwrap();
+        assert!(matches!(
+            sync_global_agents_md(Some(&bundle_v1), &target),
+            Err(WorkspaceError::Artifact(ArtifactError::InvalidPath(_)))
+        ));
+        assert_eq!(fs::read_to_string(&target).unwrap(), "# Rules v1 updated\n");
+
+        // Restore valid rules before symlink checks below.
+        fs::write(bundle_v1.join(GLOBAL_RULES_FILE), "# Rules v1 updated\n").unwrap();
 
         // Bundle without GLOBAL_RULES.md removes regular target file.
         sync_global_agents_md(Some(&bundle_v2), &target).unwrap();

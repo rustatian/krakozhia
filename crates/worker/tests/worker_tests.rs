@@ -181,10 +181,20 @@ async fn skills_cache_handles_missing_etag_cold_start_corrupt_and_delta_workspac
     let b2 = cache.refresh(&artifacts).await.unwrap();
     assert_eq!(b1.dir, b2.dir);
 
-    let cold_cache = SkillsBundleCache::new(tmp.path());
+    let cold_agents_path = tmp.path().join("cold-home/.gemini/AGENTS.md");
+    let cold_cache =
+        SkillsBundleCache::with_global_agents_path(tmp.path(), cold_agents_path.clone());
     let b_cold = cold_cache.refresh(&artifacts).await.unwrap();
     assert_eq!(b1.dir, b_cold.dir);
     assert_eq!(b_cold.manifest.skills[0].name, "sample");
+    assert_eq!(
+        fs::read_to_string(&cold_agents_path).unwrap(),
+        "# Global Rules\n"
+    );
+
+    let cleared = cache.refresh(&empty_artifacts).await.unwrap();
+    assert!(cleared.manifest.skills.is_empty());
+    assert!(!global_agents_path.exists());
 
     artifacts
         .put_bytes(&ArtifactKey::skills_bundle(), b"not-zstd".as_slice().into())

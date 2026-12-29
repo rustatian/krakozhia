@@ -50,7 +50,7 @@ Run `krakozhia help` or `ktui --help` for all options:
 
 ## Development
 
-- `make test`: run `cargo fmt --check`, `cargo clippy`, `cargo test --workspace`, and `review-skills/check_upstream.py --verify-only`.
+- `make test`: run `cargo fmt --check`, `cargo clippy`, `cargo test --workspace`, `review-skills/check_upstream.py --verify-only`, and `review-skills` Python unit tests.
 - `make sync-skills`: upload `skills/bundle.tar.zst` to RustFS.
 - `make check-skills`: check `review-skills/manifest.json` provenance against upstream GitHub repos and local source directories.
 - `make build-push`: build and push `kb`, `workflow`, and `worker` `linux/amd64` images to Zot (`TAG` defaults to the exact Git tag on `HEAD`; per-image targets are `build-push-kb`, `build-push-workflow`, and `build-push-worker`).

@@ -46,15 +46,9 @@ struct BundleManifestFile {
     skills: Vec<ManifestSkillEntry>,
 }
 
-fn default_skill_source() -> String {
-    ".".to_string()
-}
-
 #[derive(Debug, Deserialize)]
 struct ManifestSkillEntry {
     name: String,
-    #[serde(default = "default_skill_source")]
-    source: String,
     #[serde(default)]
     repo_patterns: Vec<String>,
     #[serde(default)]
@@ -127,8 +121,7 @@ fn build_bundle(manifest_path: &Path, dry_run: bool) -> Result<BuiltSkillsBundle
         if !seen_names.insert(name.clone()) {
             bail!("duplicate skill {name:?} in manifest");
         }
-        let source_root = expand_manifest_path(&entry.source, manifest_dir)?;
-        let resolved_dir = resolve_skill_dir(&source_root.join(&name), &name)?;
+        let resolved_dir = resolve_skill_dir(&manifest_dir.join(&name), &name)?;
 
         let mut walk = SkillWalkState {
             files: Vec::new(),
@@ -202,7 +195,12 @@ fn read_global_rules(raw_path: Option<&str>, manifest_dir: &Path) -> Result<Opti
     if trimmed.is_empty() {
         return Ok(None);
     }
-    let path = expand_manifest_path(trimmed, manifest_dir)?;
+    let rel_or_abs = Path::new(trimmed);
+    let path = if rel_or_abs.is_absolute() {
+        rel_or_abs.to_path_buf()
+    } else {
+        manifest_dir.join(rel_or_abs)
+    };
     let meta = fs::symlink_metadata(&path)
         .with_context(|| format!("global rules file not found at {}", path.display()))?;
     if meta.file_type().is_symlink() {
@@ -220,19 +218,6 @@ fn read_global_rules(raw_path: Option<&str>, manifest_dir: &Path) -> Result<Opti
     let bytes = fs::read(&path).with_context(|| format!("read global rules {}", path.display()))?;
     validate_global_rules(&bytes)?;
     Ok(Some(bytes))
-}
-
-fn expand_manifest_path(raw: &str, manifest_dir: &Path) -> Result<PathBuf> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        bail!("manifest path entry must not be empty");
-    }
-    let path = Path::new(trimmed);
-    if path.is_absolute() {
-        Ok(path.to_path_buf())
-    } else {
-        Ok(manifest_dir.join(path))
-    }
 }
 
 fn resolve_skill_dir(skill_dir: &Path, name: &str) -> Result<PathBuf> {
@@ -388,8 +373,7 @@ mod tests {
     #[test]
     fn build_bundle_packs_valid_and_rejects_invalid_skills() {
         let tmp = TempDir::new().unwrap();
-        let skills_root = tmp.path().join("skills");
-        write_valid_skill(&skills_root, "alpha", "Alpha skill");
+        write_valid_skill(tmp.path(), "alpha", "Alpha skill");
         fs::write(tmp.path().join("GLOBAL_RULES.md"), "# Global Rules\n").unwrap();
 
         let manifest = tmp.path().join("manifest.json");
@@ -399,7 +383,6 @@ mod tests {
                 "global_rules": "GLOBAL_RULES.md",
                 "skills": [{
                     "name": "alpha",
-                    "source": skills_root.to_str().unwrap(),
                     "repo_patterns": ["Rapira-RS/*"]
                 }]
             })
@@ -447,7 +430,7 @@ mod tests {
                 &manifest,
                 serde_json::json!({
                     "global_rules": "rules-link.md",
-                    "skills": [{ "name": "alpha", "source": skills_root.to_str().unwrap() }]
+                    "skills": [{ "name": "alpha" }]
                 })
                 .to_string(),
             )
@@ -464,8 +447,8 @@ mod tests {
             &manifest,
             serde_json::json!({
                 "skills": [
-                    { "name": "alpha", "source": skills_root.to_str().unwrap() },
-                    { "name": "alpha", "source": skills_root.to_str().unwrap() }
+                    { "name": "alpha" },
+                    { "name": "alpha" }
                 ]
             })
             .to_string(),
@@ -478,7 +461,7 @@ mod tests {
                 .contains("duplicate skill")
         );
 
-        let mismatch_dir = skills_root.join("mismatch");
+        let mismatch_dir = tmp.path().join("mismatch");
         fs::create_dir_all(&mismatch_dir).unwrap();
         fs::write(
             mismatch_dir.join(SKILL_MAIN_FILE),
@@ -488,7 +471,7 @@ mod tests {
         fs::write(
             &manifest,
             serde_json::json!({
-                "skills": [{ "name": "mismatch", "source": skills_root.to_str().unwrap() }]
+                "skills": [{ "name": "mismatch" }]
             })
             .to_string(),
         )
@@ -500,7 +483,7 @@ mod tests {
                 .contains("does not match")
         );
 
-        let huge_dir = write_valid_skill(&skills_root, "huge", "Too large");
+        let huge_dir = write_valid_skill(tmp.path(), "huge", "Too large");
         fs::write(
             huge_dir.join("big.txt"),
             vec![b'x'; MAX_SKILL_FILE_BYTES + 1],
@@ -509,7 +492,7 @@ mod tests {
         fs::write(
             &manifest,
             serde_json::json!({
-                "skills": [{ "name": "huge", "source": skills_root.to_str().unwrap() }]
+                "skills": [{ "name": "huge" }]
             })
             .to_string(),
         )
@@ -523,12 +506,12 @@ mod tests {
 
         #[cfg(unix)]
         {
-            let link_dir = write_valid_skill(&skills_root, "linked", "Has symlink");
+            let link_dir = write_valid_skill(tmp.path(), "linked", "Has symlink");
             std::os::unix::fs::symlink("/etc/hosts", link_dir.join("escape.txt")).unwrap();
             fs::write(
                 &manifest,
                 serde_json::json!({
-                    "skills": [{ "name": "linked", "source": skills_root.to_str().unwrap() }]
+                    "skills": [{ "name": "linked" }]
                 })
                 .to_string(),
             )

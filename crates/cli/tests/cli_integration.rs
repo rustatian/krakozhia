@@ -258,6 +258,14 @@ async fn skills_upload_dry_run_packs_manifest() {
 
     let repo_manifest =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../review-skills/manifest.json");
+    let repo_manifest_json: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&repo_manifest).expect("read repo manifest"))
+            .expect("parse repo manifest");
+    let expected_skills = repo_manifest_json["skills"]
+        .as_array()
+        .expect("skills array")
+        .len();
+    assert!(expected_skills > 0, "repo manifest must list skills");
     let repo_out = run_cli(&[
         "skills",
         "upload",
@@ -271,10 +279,11 @@ async fn skills_upload_dry_run_packs_manifest() {
         "repository review-skills manifest failed: {:?}",
         repo_out.result
     );
+    let expected_prefix = format!(
+        "[dry-run] skills bundle ready: key=skills/bundle.tar.zst skills={expected_skills} bytes="
+    );
     assert!(
-        repo_out
-            .stdout
-            .contains("[dry-run] skills bundle ready: key=skills/bundle.tar.zst skills=20 bytes="),
+        repo_out.stdout.contains(&expected_prefix),
         "unexpected repo stdout: {}",
         repo_out.stdout
     );

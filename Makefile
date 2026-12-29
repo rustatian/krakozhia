@@ -37,3 +37,4 @@ test:
 	cargo clippy --workspace --all-targets -- -D warnings
 	cargo test --workspace
 	python3 -B review-skills/check_upstream.py --verify-only
+	python3 -B -W error -m unittest discover -s review-skills -p 'test_*.py' -v

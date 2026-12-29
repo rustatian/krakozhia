@@ -328,29 +328,33 @@ pub fn extract_skills_bundle(
                 entry.rel_path
             )));
         }
-        if entry.rel_path == "manifest.json" {
-            let parsed: SkillsBundleManifest = serde_json::from_slice(&entry.bytes)?;
-            for skill in &parsed.skills {
-                validate_skill_name(&skill.name)
-                    .map_err(|err| ArtifactError::InvalidPath(err.to_string()))?;
+        let mode = match entry.rel_path.as_str() {
+            "manifest.json" => {
+                let parsed: SkillsBundleManifest = serde_json::from_slice(&entry.bytes)?;
+                for skill in &parsed.skills {
+                    validate_skill_name(&skill.name)
+                        .map_err(|err| ArtifactError::InvalidPath(err.to_string()))?;
+                }
+                manifest = Some(parsed);
+                0o400
             }
-            manifest = Some(parsed);
-            extractor.write_new_validated(&entry.rel_path, &entry.bytes, 0o400)?;
-        } else if entry.rel_path == GLOBAL_RULES_FILE {
-            validate_global_rules_entry(&entry.bytes)?;
-            extractor.write_new_validated(&entry.rel_path, &entry.bytes, 0o400)?;
-        } else {
-            let Some((skill_dir, _rest)) = entry.rel_path.split_once('/') else {
-                return Err(ArtifactError::InvalidPath(format!(
-                    "unexpected root file {:?} in skills bundle",
-                    entry.rel_path
-                )));
-            };
-            validate_skill_name(skill_dir)
-                .map_err(|err| ArtifactError::InvalidPath(err.to_string()))?;
-            let mode = if entry.executable { 0o500 } else { 0o400 };
-            extractor.write_new_validated(&entry.rel_path, &entry.bytes, mode)?;
-        }
+            GLOBAL_RULES_FILE => {
+                validate_global_rules_entry(&entry.bytes)?;
+                0o400
+            }
+            rel_path => {
+                let Some((skill_dir, _rest)) = rel_path.split_once('/') else {
+                    return Err(ArtifactError::InvalidPath(format!(
+                        "unexpected root file {:?} in skills bundle",
+                        rel_path
+                    )));
+                };
+                validate_skill_name(skill_dir)
+                    .map_err(|err| ArtifactError::InvalidPath(err.to_string()))?;
+                if entry.executable { 0o500 } else { 0o400 }
+            }
+        };
+        extractor.write_new_validated(&entry.rel_path, &entry.bytes, mode)?;
         seen.insert(entry.rel_path);
         Ok(())
     })?;

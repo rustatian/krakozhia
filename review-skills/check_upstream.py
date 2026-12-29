@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import dataclass
 import hashlib
 import json
 import os
@@ -12,10 +13,33 @@ import sys
 from pathlib import Path
 
 MAX_GLOBAL_RULES_BYTES = 24_000
-SKIP_DIRS = {".git", ".github"}
-SKIP_FILES = {".DS_Store", "Thumbs.db", "CHANGELOG.md"}
+SKIP_DIRS_ANY_DEPTH = {".git"}
+SKIP_ROOT_DIRS = {".github"}
+SKIP_FILES_ANY_DEPTH = {".DS_Store", "Thumbs.db"}
+SKIP_ROOT_FILES = {"CHANGELOG.md"}
 SKIP_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico"}
-IGNORED_ROOT_ENTRIES = {"manifest.json", "GLOBAL_RULES.md", "sync.sh", "check_upstream.py"}
+IGNORED_ROOT_ENTRIES = {
+    "manifest.json",
+    "GLOBAL_RULES.md",
+    "sync.sh",
+    "check_upstream.py",
+    "test_check_upstream.py",
+    "__pycache__",
+}
+
+
+@dataclass(frozen=True)
+class GhQueryResult:
+    data: dict[str, object] | list[object] | None = None
+    error: str | None = None
+
+
+@dataclass
+class ProvenanceSummary:
+    ok: int = 0
+    stale: int = 0
+    skipped: int = 0
+    errors: int = 0
 
 
 def compute_dir_hash(root: Path) -> str:
@@ -23,10 +47,18 @@ def compute_dir_hash(root: Path) -> str:
     resolved = root.resolve()
     records: list[tuple[str, bool, str]] = []
     for cur_root, dirnames, filenames in os.walk(resolved):
-        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
         cur_path = Path(cur_root)
+        is_skill_root = cur_path == resolved
+        dirnames[:] = sorted(
+            d
+            for d in dirnames
+            if d not in SKIP_DIRS_ANY_DEPTH
+            and not (is_skill_root and d in SKIP_ROOT_DIRS)
+        )
         for fname in sorted(filenames):
-            if fname in SKIP_FILES:
+            if fname in SKIP_FILES_ANY_DEPTH or (
+                is_skill_root and fname in SKIP_ROOT_FILES
+            ):
                 continue
             fpath = cur_path / fname
             if fpath.is_symlink() or not fpath.is_file():
@@ -48,6 +80,43 @@ def compute_dir_hash(root: Path) -> str:
         hasher.update(sha.encode("ascii"))
         hasher.update(b"\n")
     return hasher.hexdigest()
+
+
+def unquote_yaml_scalar(raw: str) -> str | None:
+    """Unquote a single- or double-quoted YAML scalar matching Rust validation."""
+    if raw.startswith("'"):
+        if len(raw) < 2 or not raw.endswith("'"):
+            return None
+        return raw[1:-1].replace("''", "'")
+    if raw.startswith('"'):
+        if len(raw) < 2 or not raw.endswith('"'):
+            return None
+        inner = raw[1:-1]
+        out: list[str] = []
+        idx = 0
+        while idx < len(inner):
+            ch = inner[idx]
+            idx += 1
+            if ch == "\\":
+                if idx >= len(inner):
+                    return None
+                esc = inner[idx]
+                idx += 1
+                if esc == '"':
+                    out.append('"')
+                elif esc == "\\":
+                    out.append("\\")
+                elif esc == "n":
+                    out.append("\n")
+                elif esc == "t":
+                    out.append("\t")
+                else:
+                    out.append("\\")
+                    out.append(esc)
+            else:
+                out.append(ch)
+        return "".join(out)
+    return raw
 
 
 def parse_frontmatter(text: str) -> tuple[str, str] | None:
@@ -90,11 +159,11 @@ def parse_frontmatter(text: str) -> tuple[str, str] | None:
                     idx += 1
                 else:
                     break
-            parsed = " ".join(block)
+            parsed: str | None = " ".join(block)
         else:
-            parsed = val
-            if len(parsed) >= 2 and parsed[0] == parsed[-1] and parsed[0] in ("'", '"'):
-                parsed = parsed[1:-1]
+            parsed = unquote_yaml_scalar(val)
+            if parsed is None:
+                return None
         if key == "name":
             name = parsed.strip()
         else:
@@ -113,12 +182,23 @@ def resolve_agents_skills_dir() -> Path | None:
 
 
 def expand_source_dir(raw: str, agents_dir: Path | None) -> Path | None:
-    if raw.startswith("$AGENTS_SKILLS"):
+    trimmed = raw.strip()
+    if not trimmed:
+        return None
+    if trimmed == "$AGENTS_SKILLS":
+        return agents_dir
+    if trimmed.startswith("$AGENTS_SKILLS/"):
         if agents_dir is None:
             return None
-        suffix = raw[len("$AGENTS_SKILLS") :].lstrip("/")
-        return agents_dir / suffix if suffix else agents_dir
-    return Path(raw)
+        suffix = trimmed[len("$AGENTS_SKILLS/") :]
+        parts = suffix.replace("\\", "/").split("/")
+        if any(part == ".." for part in parts):
+            return None
+        clean_parts = [part for part in parts if part and part != "."]
+        return agents_dir.joinpath(*clean_parts) if clean_parts else agents_dir
+    if trimmed.startswith("$"):
+        return None
+    return Path(trimmed)
 
 
 def load_skill_lock(agents_dir: Path | None) -> dict[str, dict[str, str]]:
@@ -132,17 +212,30 @@ def load_skill_lock(agents_dir: Path | None) -> dict[str, dict[str, str]]:
     return skills if isinstance(skills, dict) else {}
 
 
-def query_gh_json(endpoint: str) -> dict[str, object] | list[object] | None:
-    proc = subprocess.run(
-        ["gh", "api", endpoint],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+def query_gh_json(endpoint: str) -> GhQueryResult:
+    try:
+        proc = subprocess.run(
+            ["gh", "api", endpoint],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError as err:
+        return GhQueryResult(error=str(err))
     if proc.returncode != 0:
-        return None
-    parsed = json.loads(proc.stdout)
-    return parsed if isinstance(parsed, (dict, list)) else None
+        detail = proc.stderr.strip() or f"gh api exited with code {proc.returncode}"
+        return GhQueryResult(error=detail)
+    try:
+        parsed = json.loads(proc.stdout)
+    except json.JSONDecodeError as err:
+        return GhQueryResult(error=f"invalid JSON from gh api: {err}")
+    if not isinstance(parsed, (dict, list)):
+        return GhQueryResult(error="unexpected JSON payload type from gh api")
+    return GhQueryResult(data=parsed)
+
+
+def is_non_empty_str(value: object) -> bool:
+    return isinstance(value, str) and bool(value.strip())
 
 
 def verify_manifest(skills_dir: Path) -> tuple[dict[str, object], list[str]]:
@@ -178,7 +271,7 @@ def verify_manifest(skills_dir: Path) -> tuple[dict[str, object], list[str]]:
             errors.append("manifest skill entry must be an object")
             continue
         name = entry.get("name", "")
-        if not isinstance(name, str) or not name:
+        if not is_non_empty_str(name):
             errors.append("manifest skill entry missing name")
             continue
         if name in listed_names:
@@ -198,11 +291,28 @@ def verify_manifest(skills_dir: Path) -> tuple[dict[str, object], list[str]]:
             elif not fm[1]:
                 errors.append(f"empty frontmatter description for {name}")
         upstream = entry.get("upstream")
-        if not isinstance(upstream, dict) or upstream.get("kind") not in (
-            "go-module-cli",
-            "github",
-            "local-dir",
-        ):
+        if not isinstance(upstream, dict):
+            errors.append(f"missing or invalid upstream metadata for {name}")
+            continue
+        kind = upstream.get("kind")
+        if kind == "local-dir":
+            if not is_non_empty_str(upstream.get("source_dir")):
+                errors.append(f"local-dir entry {name} missing source_dir")
+            if not is_non_empty_str(upstream.get("source_sha256")):
+                errors.append(f"local-dir entry {name} missing source_sha256")
+        elif kind == "github":
+            if not is_non_empty_str(upstream.get("repo")):
+                errors.append(f"github entry {name} missing repo")
+            if not is_non_empty_str(upstream.get("commit")):
+                errors.append(f"github entry {name} missing commit")
+        elif kind == "go-module-cli":
+            if not is_non_empty_str(upstream.get("repo")):
+                errors.append(f"go-module-cli entry {name} missing repo")
+            if not is_non_empty_str(upstream.get("commit")):
+                errors.append(f"go-module-cli entry {name} missing commit")
+            if not is_non_empty_str(upstream.get("version")):
+                errors.append(f"go-module-cli entry {name} missing version")
+        else:
             errors.append(f"missing or invalid upstream metadata for {name}")
 
     for child in sorted(skills_dir.iterdir()):
@@ -216,81 +326,117 @@ def verify_manifest(skills_dir: Path) -> tuple[dict[str, object], list[str]]:
 def check_provenance(
     manifest: dict[str, object],
     remote: bool,
-) -> tuple[int, int, int]:
+) -> ProvenanceSummary:
     agents_dir = resolve_agents_skills_dir()
     lock_entries = load_skill_lock(agents_dir)
-    ok_count = 0
-    stale_count = 0
-    skipped_count = 0
+    summary = ProvenanceSummary()
     skills = manifest.get("skills", [])
     if not isinstance(skills, list):
-        return 0, 0, 0
+        return summary
 
     for entry in skills:
         name = entry["name"]
         upstream = entry["upstream"]
         kind = upstream["kind"]
         if kind == "local-dir":
-            src_raw = str(upstream.get("source_dir", ""))
-            expected = str(upstream.get("source_sha256", ""))
+            src_raw = str(upstream.get("source_dir", "")).strip()
+            expected = str(upstream.get("source_sha256", "")).strip()
             src_path = expand_source_dir(src_raw, agents_dir)
-            if src_path is None or not src_path.is_dir():
+            if not src_raw or src_path is None or not src_path.is_dir():
                 print(f"SKIPPED    {name}: source not present ({src_raw})")
-                skipped_count += 1
+                summary.skipped += 1
                 continue
             actual = compute_dir_hash(src_path)
             if actual == expected:
                 print(f"UP-TO-DATE {name}: local sha256 matches ({actual[:12]})")
-                ok_count += 1
+                summary.ok += 1
             else:
                 print(
                     f"STALE      {name}: local sha256 changed "
                     f"(manifest={expected[:12]} local={actual[:12]})"
                 )
-                stale_count += 1
-        else:
-            repo = str(upstream.get("repo", ""))
-            pinned = str(upstream.get("commit", ""))
-            lock_info = lock_entries.get(name)
-            lock_commit = (
-                str(lock_info.get("commit", ""))
-                if isinstance(lock_info, dict)
-                else ""
-            )
-            if kind == "go-module-cli" and remote:
-                latest_rel = query_gh_json(f"repos/{repo}/releases/latest")
-                want_ver = str(upstream.get("version", ""))
-                if isinstance(latest_rel, dict) and latest_rel.get("tag_name"):
-                    got_ver = str(latest_rel["tag_name"])
-                    if got_ver == want_ver:
-                        print(f"UP-TO-DATE {name}: release {got_ver}")
-                        ok_count += 1
-                    else:
-                        print(
-                            f"STALE      {name}: release changed "
-                            f"(manifest={want_ver} upstream={got_ver})"
-                        )
-                        stale_count += 1
-                    continue
-            if remote and repo:
-                commits = query_gh_json(f"repos/{repo}/commits?per_page=1")
-                if isinstance(commits, list) and commits and isinstance(commits[0], dict):
-                    head_sha = str(commits[0].get("sha", ""))
-                    if head_sha == pinned:
-                        print(f"UP-TO-DATE {name}: {repo}@{pinned[:12]}")
-                        ok_count += 1
-                    else:
-                        print(
-                            f"STALE      {name}: {repo} moved "
-                            f"(manifest={pinned[:12]} upstream={head_sha[:12]})"
-                        )
-                        stale_count += 1
-                    continue
-            note = f" (lock={lock_commit[:12]})" if lock_commit else ""
-            print(f"PINNED     {name}: {repo}@{pinned[:12]}{note}")
-            ok_count += 1
+                summary.stale += 1
+            continue
 
-    return ok_count, stale_count, skipped_count
+        repo = str(upstream.get("repo", "")).strip()
+        pinned = str(upstream.get("commit", "")).strip()
+        if remote:
+            if not repo:
+                print(f"ERROR      {name}: missing repo for remote check", file=sys.stderr)
+                summary.errors += 1
+                continue
+            if kind == "go-module-cli":
+                want_ver = str(upstream.get("version", "")).strip()
+                res = query_gh_json(f"repos/{repo}/releases/latest")
+                if res.error is not None:
+                    print(
+                        f"ERROR      {name}: release lookup failed ({res.error})",
+                        file=sys.stderr,
+                    )
+                    summary.errors += 1
+                    continue
+                if not isinstance(res.data, dict) or not is_non_empty_str(
+                    res.data.get("tag_name")
+                ):
+                    print(
+                        f"ERROR      {name}: release response missing tag_name",
+                        file=sys.stderr,
+                    )
+                    summary.errors += 1
+                    continue
+                got_ver = str(res.data["tag_name"])
+                if got_ver == want_ver:
+                    print(f"UP-TO-DATE {name}: release {got_ver}")
+                    summary.ok += 1
+                else:
+                    print(
+                        f"STALE      {name}: release changed "
+                        f"(manifest={want_ver} upstream={got_ver})"
+                    )
+                    summary.stale += 1
+                continue
+
+            res = query_gh_json(f"repos/{repo}/commits?per_page=1")
+            if res.error is not None:
+                print(
+                    f"ERROR      {name}: commit lookup failed ({res.error})",
+                    file=sys.stderr,
+                )
+                summary.errors += 1
+                continue
+            if (
+                not isinstance(res.data, list)
+                or not res.data
+                or not isinstance(res.data[0], dict)
+                or not is_non_empty_str(res.data[0].get("sha"))
+            ):
+                print(
+                    f"ERROR      {name}: commit response missing sha",
+                    file=sys.stderr,
+                )
+                summary.errors += 1
+                continue
+            head_sha = str(res.data[0]["sha"])
+            if head_sha == pinned:
+                print(f"UP-TO-DATE {name}: {repo}@{pinned[:12]}")
+                summary.ok += 1
+            else:
+                print(
+                    f"STALE      {name}: {repo} moved "
+                    f"(manifest={pinned[:12]} upstream={head_sha[:12]})"
+                )
+                summary.stale += 1
+            continue
+
+        lock_info = lock_entries.get(name)
+        lock_commit = (
+            str(lock_info.get("commit", "")) if isinstance(lock_info, dict) else ""
+        )
+        note = f" (lock={lock_commit[:12]})" if lock_commit else ""
+        print(f"PINNED     {name}: {repo}@{pinned[:12]}{note}")
+        summary.ok += 1
+
+    return summary
 
 
 def main() -> int:
@@ -316,9 +462,12 @@ def main() -> int:
         count = len(manifest.get("skills", []))
         print(f"OK: verified review-skills manifest ({count} skills)")
         return 0
-    ok_count, stale_count, skipped_count = check_provenance(manifest, args.remote)
-    print(f"Summary: ok={ok_count} stale={stale_count} skipped={skipped_count}")
-    return 1 if stale_count else 0
+    summary = check_provenance(manifest, args.remote)
+    print(
+        f"Summary: ok={summary.ok} stale={summary.stale} "
+        f"skipped={summary.skipped} errors={summary.errors}"
+    )
+    return 1 if (summary.stale or summary.errors) else 0
 
 
 if __name__ == "__main__":

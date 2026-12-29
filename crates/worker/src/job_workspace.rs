@@ -79,9 +79,9 @@ impl Drop for JobDirGuard {
     }
 }
 
-struct TouchedFile {
-    path: String,
-    lang: Option<String>,
+struct TouchedFile<'a> {
+    path: &'a String,
+    lang: Option<&'static str>,
 }
 
 fn filter_bundle_skills(
@@ -104,11 +104,14 @@ fn filter_bundle_skills(
             .collect();
     }
 
-    let touched_files: Vec<TouchedFile> = touched_paths
+    let touched_files: Vec<TouchedFile<'_>> = touched_paths
         .iter()
-        .map(|path| TouchedFile {
-            path: path.clone(),
-            lang: normalize_language(infer_review_language(path)).ok(),
+        .map(|path| {
+            let inferred = infer_review_language(path);
+            TouchedFile {
+                path,
+                lang: (!inferred.is_empty()).then_some(inferred),
+            }
         })
         .collect();
     let gate_langs: Vec<String> = ctx
@@ -138,17 +141,15 @@ fn filter_bundle_skills(
                 match (has_langs, has_paths) {
                     (true, true) => touched_files.iter().any(|file| {
                         file.lang
-                            .as_ref()
-                            .is_some_and(|lang| skill_langs.contains(lang))
+                            .is_some_and(|lang| skill_langs.iter().any(|s| s == lang))
                             && skill_matches_any_path(
                                 &sk.path_patterns,
-                                std::slice::from_ref(&file.path),
+                                std::slice::from_ref(file.path),
                             )
                     }),
                     (true, false) => touched_files.iter().any(|file| {
                         file.lang
-                            .as_ref()
-                            .is_some_and(|lang| skill_langs.contains(lang))
+                            .is_some_and(|lang| skill_langs.iter().any(|s| s == lang))
                     }),
                     (false, true) => skill_matches_any_path(&sk.path_patterns, touched_paths),
                     (false, false) => true,
@@ -507,6 +508,12 @@ mod tests {
             ".github/workflows/ci.yml".to_string(),
         ];
         assert!(filter_bundle_skills(&cross_manifest, &ctx, &cross_paths, None, None).is_empty());
+        let cross_hit: Vec<String> =
+            filter_bundle_skills(&cross_manifest, &ctx, &paths, None, None)
+                .into_iter()
+                .map(|s| s.name)
+                .collect();
+        assert_eq!(cross_hit, vec!["rust-workflow"]);
 
         // Delta paths override full-branch ctx.gate.languages (rust-core must not match README.md).
         let delta_paths = vec!["README.md".to_string()];

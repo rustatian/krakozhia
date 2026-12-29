@@ -42,7 +42,15 @@ pub fn skill_matches_repo(patterns: &[String], repo_full_name: &str) -> bool {
     if normalized_repo.is_empty() {
         return false;
     }
-    skill_matches_any_path(patterns, &[normalized_repo])
+    let valid_patterns: Vec<String> = patterns
+        .iter()
+        .filter_map(|raw| normalize_repo_patterns(std::slice::from_ref(raw)).ok())
+        .flatten()
+        .collect();
+    if valid_patterns.is_empty() {
+        return false;
+    }
+    skill_matches_any_path(&valid_patterns, &[normalized_repo])
 }
 
 /// Reports whether any valid pattern matches any path in `file_paths`.
@@ -295,6 +303,15 @@ mod tests {
                 "repo match {repo:?}"
             );
         }
+        assert!(skill_matches_repo(
+            &["Rapira-RS/*".to_string()],
+            "Rapira-RS/rapira"
+        ));
+        assert!(skill_matches_repo(
+            &["Rapira-RS/*".to_string()],
+            "rapira-rs/rapira"
+        ));
+        assert!(!skill_matches_repo(&["owner/**".to_string()], "owner/repo"));
         let invalid_repo_patterns = [
             "noslash",
             "a/b/c",

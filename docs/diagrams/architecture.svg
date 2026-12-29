@@ -110,7 +110,7 @@
   <text x="446" y="429" class="mono code">reviews/{id}/rev-{n}-{attempt}.tar.zst</text>
   <text x="446" y="445" class="sans muted">meta.json, diff.patch, delta.patch, repo/, before/</text>
   <text x="446" y="461" class="sans muted">Lifecycle rule: expire reviews/ after 365d</text>
-  <text x="446" y="481" class="mono code">skills/bundle.tar.zst + GLOBAL_RULES.md</text>
+  <text x="446" y="481" class="mono code">skills/bundle.tar.zst (GLOBAL_RULES.md)</text>
 
   <!-- Column 3A (Cluster): PostgreSQL 19 -->
   <rect x="772" y="112" width="304" height="108" rx="10" fill="#ffffff" stroke="#b69cd9" stroke-width="1.5"/>

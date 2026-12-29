@@ -332,5 +332,11 @@ mod tests {
             compute_skill_content_hash(&a),
             compute_skill_content_hash(&b)
         );
+
+        let exact_rules = vec![b'r'; MAX_GLOBAL_RULES_BYTES];
+        assert!(validate_global_rules(&exact_rules).is_ok());
+        let oversized_rules = vec![b'r'; MAX_GLOBAL_RULES_BYTES + 1];
+        assert!(validate_global_rules(&oversized_rules).is_err());
+        assert!(validate_global_rules(&[0xff, 0xfe]).is_err());
     }
 }
