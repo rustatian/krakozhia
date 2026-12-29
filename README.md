@@ -31,7 +31,7 @@ Self-hosted Temporal code review system and hybrid knowledge base written in Rus
 
 `krakozhia-kb` serves 11 stateless MCP tools at `/mcp` for projects, documents, hybrid search, benchmarks, and review history (`kb_get_review`, `kb_search_reviews`, `kb_review_stats`), plus `/internal/reviews/sync`, `/healthz`, and `/metrics`. Hybrid search combines `pgvector` embeddings (`gemini-embedding-2`), PostgreSQL full-text search, and `pg_trgm`. When `GEMINI_API_KEY` is unset, search uses lexical matching only.
 
-The `kb/` directory stores Git-tracked rules (`kb/AGENTS.md`, `kb/rules/`), hooks (`kb/hooks/`), and domain skills (`kb/skills/`). Run `make sync-skills` to upload the packaged review skills bundle (`kb/review-skills.json`) to RustFS.
+The `review-skills/` directory stores the self-contained remote review skills bundle (`review-skills/manifest.json`, `review-skills/GLOBAL_RULES.md`, and 20 static review skills). Run `make sync-skills` to upload `skills/bundle.tar.zst` to RustFS, and run `make check-skills` to compare `manifest.json` provenance against upstream commits and local source directories. Workers extract `GLOBAL_RULES.md` to `$HOME/.gemini/AGENTS.md` on refresh so `agy` loads it as global rules. Personal workstation `AGENTS.md`, rules, hooks, and host skills live in `rustatian/dotfiles` under `ai/`.
 
 ## Usage
 
@@ -50,8 +50,9 @@ Run `krakozhia help` or `ktui --help` for all options:
 
 ## Development
 
-- `make test`: run `cargo fmt --check`, `cargo clippy`, `cargo test --workspace`, and `kb/hooks` Python tests.
+- `make test`: run `cargo fmt --check`, `cargo clippy`, `cargo test --workspace`, `review-skills/check_upstream.py --verify-only`, and `review-skills` Python unit tests.
 - `make sync-skills`: upload `skills/bundle.tar.zst` to RustFS.
+- `make check-skills`: check `review-skills/manifest.json` provenance against upstream GitHub repos and local source directories.
 - `make build-push`: build and push `kb`, `workflow`, and `worker` `linux/amd64` images to Zot (`TAG` defaults to the exact Git tag on `HEAD`; per-image targets are `build-push-kb`, `build-push-workflow`, and `build-push-worker`).
 - `make install`: install `krakozhia` and `ktui` locally (per-binary targets are `install-cli` and `install-ktui`).
 

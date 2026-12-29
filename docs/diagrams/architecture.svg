@@ -58,7 +58,7 @@
   <text x="328" y="130" text-anchor="end" class="mono" font-size="10" fill="#185c56">/mcp (no auth)</text>
   <text x="42" y="154" class="sans body">Claude Code, Antigravity, Codex, OpenCode</text>
   <text x="42" y="171" class="mono code">11 KB tools: docs, search, bench, reviews</text>
-  <text x="42" y="188" class="sans muted">Local symlinks: kb/AGENTS.md &amp; kb/skills/*</text>
+  <text x="42" y="188" class="sans muted">Personal rules: dotfiles/ai/ (local symlinks)</text>
   <text x="42" y="205" class="sans muted">URL: https://kb.lab.rustatian.me/mcp</text>
 
   <!-- Column 1B: ktui (Rex) -->
@@ -78,7 +78,7 @@
   <text x="328" y="392" text-anchor="end" class="mono" font-size="10" fill="#1b6e42">gRPC + S3</text>
   <text x="42" y="418" class="mono code">krakozhia push [id] | watch &lt;id&gt;</text>
   <text x="42" y="434" class="mono code">flags: --base &lt;ref&gt;, --summary &lt;text&gt;</text>
-  <text x="42" y="450" class="mono code">krakozhia skills upload --manifest ...</text>
+  <text x="42" y="450" class="mono code">krakozhia skills upload (review-skills/)</text>
   <text x="42" y="467" class="sans muted">Full repo snapshot + delta.patch + Stage 0 gate</text>
   <text x="42" y="483" class="sans muted">Rebase fallback + transient RPC retry backoff</text>
 
@@ -110,7 +110,7 @@
   <text x="446" y="429" class="mono code">reviews/{id}/rev-{n}-{attempt}.tar.zst</text>
   <text x="446" y="445" class="sans muted">meta.json, diff.patch, delta.patch, repo/, before/</text>
   <text x="446" y="461" class="sans muted">Lifecycle rule: expire reviews/ after 365d</text>
-  <text x="446" y="481" class="mono code">skills/bundle.tar.zst (permanent)</text>
+  <text x="446" y="481" class="mono code">skills/bundle.tar.zst (GLOBAL_RULES.md)</text>
 
   <!-- Column 3A (Cluster): PostgreSQL 19 -->
   <rect x="772" y="112" width="304" height="108" rx="10" fill="#ffffff" stroke="#b69cd9" stroke-width="1.5"/>

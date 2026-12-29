@@ -183,9 +183,13 @@ pub async fn run_workers(
     let task_queue = config.task_queue.clone();
     let cli_bin = config.cli_bin.clone();
     let concurrency = config.concurrency;
+    let skills_cache = match SkillsBundleCache::default_global_agents_path() {
+        Some(path) => SkillsBundleCache::with_global_agents_path(&config.work_root, path),
+        None => SkillsBundleCache::new(&config.work_root),
+    };
     let state = WorkerState {
         artifacts,
-        skills_cache: SkillsBundleCache::new(&config.work_root),
+        skills_cache,
         config,
         resolved_bin,
     };

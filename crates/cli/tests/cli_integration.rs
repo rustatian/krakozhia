@@ -212,22 +212,22 @@ async fn gitdiff_collects_full_repo_before_diff_and_skips_ignored_and_oversized(
 #[tokio::test]
 async fn skills_upload_dry_run_packs_manifest() {
     let tmp = TempDir::new().expect("create tempdir");
-    let skills_root = tmp.path().join("skills");
-    write_skill(&skills_root, "rust-rules", "Rust rules");
-    write_skill(&skills_root, "swift-testing-pro", "Swift testing");
+    write_skill(tmp.path(), "rust-rules", "Rust rules");
+    write_skill(tmp.path(), "swift-testing-pro", "Swift testing");
+    fs::write(tmp.path().join("GLOBAL_RULES.md"), "# Global Rules\n").expect("write global rules");
 
-    let manifest_path = tmp.path().join("review-skills.json");
+    let manifest_path = tmp.path().join("manifest.json");
     let manifest_json = serde_json::json!({
+        "global_rules": "GLOBAL_RULES.md",
         "skills": [
             {
                 "name": "rust-rules",
-                "source": skills_root.to_str().unwrap(),
+                "repo_patterns": ["rapira-rs/*"],
                 "languages": ["rust"],
                 "lenses": ["correctness-security"]
             },
             {
                 "name": "swift-testing-pro",
-                "source": skills_root.to_str().unwrap(),
                 "languages": ["swift"],
                 "path_patterns": ["**/*Tests.swift"],
                 "lenses": ["tests-verification"]
@@ -254,5 +254,37 @@ async fn skills_upload_dry_run_packs_manifest() {
             .contains("[dry-run] skills bundle ready: key=skills/bundle.tar.zst skills=2 bytes="),
         "unexpected stdout: {}",
         out.stdout
+    );
+
+    let repo_manifest =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../review-skills/manifest.json");
+    let repo_manifest_json: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&repo_manifest).expect("read repo manifest"))
+            .expect("parse repo manifest");
+    let expected_skills = repo_manifest_json["skills"]
+        .as_array()
+        .expect("skills array")
+        .len();
+    assert!(expected_skills > 0, "repo manifest must list skills");
+    let repo_out = run_cli(&[
+        "skills",
+        "upload",
+        "--manifest",
+        repo_manifest.to_str().unwrap(),
+        "--dry-run",
+    ])
+    .await;
+    assert!(
+        repo_out.result.is_ok(),
+        "repository review-skills manifest failed: {:?}",
+        repo_out.result
+    );
+    let expected_prefix = format!(
+        "[dry-run] skills bundle ready: key=skills/bundle.tar.zst skills={expected_skills} bytes="
+    );
+    assert!(
+        repo_out.stdout.contains(&expected_prefix),
+        "unexpected repo stdout: {}",
+        repo_out.stdout
     );
 }

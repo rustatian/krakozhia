@@ -6,7 +6,9 @@ use sha2::{Digest, Sha256};
 use crate::error::ApiError;
 
 mod glob;
-pub use self::glob::{normalize_path_patterns, skill_matches_any_path};
+pub use self::glob::{
+    normalize_path_patterns, normalize_repo_patterns, skill_matches_any_path, skill_matches_repo,
+};
 
 /// Maximum number of files stored in one review skill bundle.
 pub const MAX_SKILL_FILES: usize = 512;
@@ -16,6 +18,10 @@ pub const MAX_SKILL_FILE_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_SKILL_TOTAL_BYTES: usize = 16 * 1024 * 1024;
 /// Canonical entrypoint file inside every review skill bundle.
 pub const SKILL_MAIN_FILE: &str = "SKILL.md";
+/// Optional global review rules file stored at the root of `skills/bundle.tar.zst`.
+pub const GLOBAL_RULES_FILE: &str = "GLOBAL_RULES.md";
+/// Maximum byte size for `GLOBAL_RULES.md`, matching the Antigravity per-file rule cap.
+pub const MAX_GLOBAL_RULES_BYTES: usize = 24_000;
 
 const MAX_SKILL_NAME_LEN: usize = 128;
 const MAX_SKILL_LENS_LEN: usize = 64;
@@ -65,9 +71,9 @@ pub struct SkillsBundleEntry {
     pub name: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub description: String,
-    /// Optional project scope slug (empty means general).
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub project: String,
+    /// Optional `owner/repo` glob patterns (empty means all repositories).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repo_patterns: Vec<String>,
     /// Normalized language filters (empty means language-agnostic).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub languages: Vec<String>,
@@ -91,6 +97,17 @@ pub fn is_review_lockfile(path: &str) -> bool {
     let trimmed = path.trim().trim_end_matches(['/', '\\']);
     let base = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
     REVIEW_LOCKFILES.contains(&base)
+}
+
+/// Validates that `GLOBAL_RULES.md` is valid UTF-8 and within `MAX_GLOBAL_RULES_BYTES`.
+pub fn validate_global_rules(raw: &[u8]) -> Result<&str, ApiError> {
+    if raw.len() > MAX_GLOBAL_RULES_BYTES {
+        return Err(ApiError::invalid_argument(format!(
+            "{GLOBAL_RULES_FILE} exceeds {MAX_GLOBAL_RULES_BYTES} bytes"
+        )));
+    }
+    std::str::from_utf8(raw)
+        .map_err(|_| ApiError::invalid_argument(format!("{GLOBAL_RULES_FILE} must be valid UTF-8")))
 }
 
 /// Validates and lowercases a review skill name.
@@ -315,5 +332,11 @@ mod tests {
             compute_skill_content_hash(&a),
             compute_skill_content_hash(&b)
         );
+
+        let exact_rules = vec![b'r'; MAX_GLOBAL_RULES_BYTES];
+        assert!(validate_global_rules(&exact_rules).is_ok());
+        let oversized_rules = vec![b'r'; MAX_GLOBAL_RULES_BYTES + 1];
+        assert!(validate_global_rules(&oversized_rules).is_err());
+        assert!(validate_global_rules(&[0xff, 0xfe]).is_err());
     }
 }

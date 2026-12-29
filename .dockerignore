@@ -2,7 +2,7 @@
 .github
 target
 docs
-kb
+review-skills
 .env
 .env.*
 .claude

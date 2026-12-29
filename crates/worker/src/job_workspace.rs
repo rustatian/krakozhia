@@ -8,9 +8,11 @@ use krakozhia_artifacts::{
     ArtifactError, ArtifactKey, ArtifactStore, extract_repo_snapshot_async, remove_read_only_tree,
     write_under_root,
 };
-use krakozhia_protocol::lang::normalize_language;
+use krakozhia_protocol::lang::{infer_review_language, normalize_language};
 use krakozhia_protocol::sanitize_inline;
-use krakozhia_protocol::skill::{SkillsBundleEntry, SkillsBundleManifest, skill_matches_any_path};
+use krakozhia_protocol::skill::{
+    SkillsBundleEntry, SkillsBundleManifest, skill_matches_any_path, skill_matches_repo,
+};
 use krakozhia_protocol::temporal::ReviewActivityContext;
 use serde_json::json;
 use uuid::Uuid;
@@ -77,6 +79,11 @@ impl Drop for JobDirGuard {
     }
 }
 
+struct TouchedFile<'a> {
+    path: &'a String,
+    lang: Option<&'static str>,
+}
+
 fn filter_bundle_skills(
     manifest: &SkillsBundleManifest,
     ctx: &ReviewActivityContext,
@@ -84,9 +91,7 @@ fn filter_bundle_skills(
     explicit_assigned: Option<&[String]>,
     lens: Option<&str>,
 ) -> Vec<SkillsBundleEntry> {
-    if let Some(assigned) = explicit_assigned
-        && !assigned.is_empty()
-    {
+    if let Some(assigned) = explicit_assigned {
         return manifest
             .skills
             .iter()
@@ -99,8 +104,17 @@ fn filter_bundle_skills(
             .collect();
     }
 
-    let project = ctx.project.trim();
-    let langs: Vec<String> = ctx
+    let touched_files: Vec<TouchedFile<'_>> = touched_paths
+        .iter()
+        .map(|path| {
+            let inferred = infer_review_language(path);
+            TouchedFile {
+                path,
+                lang: (!inferred.is_empty()).then_some(inferred),
+            }
+        })
+        .collect();
+    let gate_langs: Vec<String> = ctx
         .gate
         .languages
         .iter()
@@ -111,22 +125,41 @@ fn filter_bundle_skills(
         .skills
         .iter()
         .filter(|sk| {
-            let sk_project = sk.project.trim();
-            if !sk_project.is_empty() && !sk_project.eq_ignore_ascii_case(project) {
-                return false;
-            }
-            if !sk.languages.is_empty()
-                && !sk.languages.iter().any(|l| {
-                    normalize_language(l)
-                        .ok()
-                        .is_some_and(|n| langs.contains(&n))
-                })
+            if !sk.repo_patterns.is_empty()
+                && !skill_matches_repo(&sk.repo_patterns, &ctx.repo_full_name)
             {
                 return false;
             }
-            if !sk.path_patterns.is_empty()
-                && !skill_matches_any_path(&sk.path_patterns, touched_paths)
-            {
+            let skill_langs: Vec<String> = sk
+                .languages
+                .iter()
+                .filter_map(|l| normalize_language(l).ok())
+                .collect();
+            let has_langs = !skill_langs.is_empty();
+            let has_paths = !sk.path_patterns.is_empty();
+            let content_match = if !touched_files.is_empty() {
+                match (has_langs, has_paths) {
+                    (true, true) => touched_files.iter().any(|file| {
+                        file.lang
+                            .is_some_and(|lang| skill_langs.iter().any(|s| s == lang))
+                            && skill_matches_any_path(
+                                &sk.path_patterns,
+                                std::slice::from_ref(file.path),
+                            )
+                    }),
+                    (true, false) => touched_files.iter().any(|file| {
+                        file.lang
+                            .is_some_and(|lang| skill_langs.iter().any(|s| s == lang))
+                    }),
+                    (false, true) => skill_matches_any_path(&sk.path_patterns, touched_paths),
+                    (false, false) => true,
+                }
+            } else {
+                let lang_ok =
+                    !has_langs || skill_langs.iter().any(|lang| gate_langs.contains(lang));
+                lang_ok && !has_paths
+            };
+            if !content_match {
                 return false;
             }
             if let Some(target_lens) = lens
@@ -393,7 +426,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn filter_bundle_skills_respects_explicit_project_language_path_and_lens() {
+    fn filter_bundle_skills_respects_explicit_repo_language_path_and_lens() {
         let manifest = SkillsBundleManifest {
             skills: vec![
                 SkillsBundleEntry {
@@ -403,8 +436,8 @@ mod tests {
                     ..Default::default()
                 },
                 SkillsBundleEntry {
-                    name: "other-project".to_string(),
-                    project: "other".to_string(),
+                    name: "roadrunner-only".to_string(),
+                    repo_patterns: vec!["roadrunner-server/*".to_string()],
                     ..Default::default()
                 },
                 SkillsBundleEntry {
@@ -415,7 +448,8 @@ mod tests {
             ],
         };
         let ctx = ReviewActivityContext {
-            project: "krakozhia".to_string(),
+            project: "aws-lambda".to_string(),
+            repo_full_name: "roadrunner-server/aws-lambda".to_string(),
             gate: AuditManifestGate {
                 languages: vec!["Rust".to_string()],
                 touched_paths: vec!["crates/workflow/src/workflows/review.rs".to_string()],
@@ -430,9 +464,17 @@ mod tests {
                 .into_iter()
                 .map(|s| s.name)
                 .collect();
-        assert_eq!(matched, vec!["rust-core", "workflow-only"]);
+        assert_eq!(
+            matched,
+            vec!["rust-core", "roadrunner-only", "workflow-only"]
+        );
 
-        let wrong_lens = filter_bundle_skills(&manifest, &ctx, &paths, None, Some("infra-ops"));
+        let wrong_repo = ReviewActivityContext {
+            repo_full_name: "other/aws-lambda".to_string(),
+            ..ctx.clone()
+        };
+        let wrong_lens =
+            filter_bundle_skills(&manifest, &wrong_repo, &paths, None, Some("infra-ops"));
         assert_eq!(
             wrong_lens.into_iter().map(|s| s.name).collect::<Vec<_>>(),
             vec!["workflow-only"]
@@ -442,10 +484,49 @@ mod tests {
             &manifest,
             &ctx,
             &paths,
-            Some(&["OTHER-PROJECT".to_string()]),
+            Some(&["ROADRUNNER-ONLY".to_string()]),
             None,
         );
         assert_eq!(explicit.len(), 1);
-        assert_eq!(explicit[0].name, "other-project");
+        assert_eq!(explicit[0].name, "roadrunner-only");
+
+        // Explicit empty assignment stays empty and never falls through to auto-matching.
+        let empty_explicit = filter_bundle_skills(&manifest, &ctx, &paths, Some(&[]), None);
+        assert!(empty_explicit.is_empty());
+
+        // Language and path_patterns must match the same touched file (no cross-file false hit).
+        let cross_manifest = SkillsBundleManifest {
+            skills: vec![SkillsBundleEntry {
+                name: "rust-workflow".to_string(),
+                languages: vec!["rust".to_string()],
+                path_patterns: vec!["**/workflows/**".to_string()],
+                ..Default::default()
+            }],
+        };
+        let cross_paths = vec![
+            "src/main.rs".to_string(),
+            ".github/workflows/ci.yml".to_string(),
+        ];
+        assert!(filter_bundle_skills(&cross_manifest, &ctx, &cross_paths, None, None).is_empty());
+        let cross_hit: Vec<String> =
+            filter_bundle_skills(&cross_manifest, &ctx, &paths, None, None)
+                .into_iter()
+                .map(|s| s.name)
+                .collect();
+        assert_eq!(cross_hit, vec!["rust-workflow"]);
+
+        // Delta paths override full-branch ctx.gate.languages (rust-core must not match README.md).
+        let delta_paths = vec!["README.md".to_string()];
+        let delta_matched: Vec<String> = filter_bundle_skills(
+            &manifest,
+            &ctx,
+            &delta_paths,
+            None,
+            Some("correctness-security"),
+        )
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
+        assert_eq!(delta_matched, vec!["roadrunner-only"]);
     }
 }

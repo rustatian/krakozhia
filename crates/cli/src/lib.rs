@@ -190,7 +190,7 @@ mod tests {
                 "skills",
                 "upload",
                 "--manifest",
-                "kb/review-skills.json",
+                "review-skills/manifest.json",
                 "--dry-run",
             ])
             .is_ok()

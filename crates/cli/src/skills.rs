@@ -14,10 +14,11 @@ use krakozhia_artifacts::{
 };
 use krakozhia_protocol::lang::normalize_languages;
 use krakozhia_protocol::skill::{
-    MAX_SKILL_FILE_BYTES, MAX_SKILL_FILES, MAX_SKILL_TOTAL_BYTES, ReviewSkillFileDigest,
-    ReviewSkillFilePayload, SKILL_MAIN_FILE, SkillFrontmatter, SkillsBundleEntry,
-    compute_skill_content_hash, normalize_path_patterns, parse_skill_frontmatter,
-    validate_skill_lens, validate_skill_name,
+    MAX_GLOBAL_RULES_BYTES, MAX_SKILL_FILE_BYTES, MAX_SKILL_FILES, MAX_SKILL_TOTAL_BYTES,
+    ReviewSkillFileDigest, ReviewSkillFilePayload, SKILL_MAIN_FILE, SkillFrontmatter,
+    SkillsBundleEntry, compute_skill_content_hash, normalize_path_patterns,
+    normalize_repo_patterns, parse_skill_frontmatter, validate_global_rules, validate_skill_lens,
+    validate_skill_name,
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -31,7 +32,7 @@ pub(crate) enum SkillsCommand {
 #[derive(Debug, Args)]
 pub(crate) struct UploadArgs {
     /// Path to the review skills manifest JSON file.
-    #[arg(long, default_value = "kb/review-skills.json")]
+    #[arg(long, default_value = "review-skills/manifest.json")]
     manifest: PathBuf,
     /// Validate and pack the bundle locally without uploading to RustFS.
     #[arg(long = "dry-run")]
@@ -40,15 +41,16 @@ pub(crate) struct UploadArgs {
 
 #[derive(Debug, Deserialize)]
 struct BundleManifestFile {
+    #[serde(default)]
+    global_rules: Option<String>,
     skills: Vec<ManifestSkillEntry>,
 }
 
 #[derive(Debug, Deserialize)]
 struct ManifestSkillEntry {
     name: String,
-    source: String,
     #[serde(default)]
-    project: String,
+    repo_patterns: Vec<String>,
     #[serde(default)]
     languages: Vec<String>,
     #[serde(default)]
@@ -108,8 +110,8 @@ fn build_bundle(manifest_path: &Path, dry_run: bool) -> Result<BuiltSkillsBundle
 
     let manifest_abs = fs::canonicalize(manifest_path)
         .with_context(|| format!("resolve manifest path {}", manifest_path.display()))?;
-    let repo_root = infer_repo_root(&manifest_abs);
-    let agents_skills = resolve_agents_skills_dir()?;
+    let manifest_dir = manifest_abs.parent().unwrap_or(&manifest_abs);
+    let global_rules = read_global_rules(manifest.global_rules.as_deref(), manifest_dir)?;
 
     let mut inputs = Vec::with_capacity(manifest.skills.len());
     let mut seen_names = BTreeSet::new();
@@ -119,8 +121,7 @@ fn build_bundle(manifest_path: &Path, dry_run: bool) -> Result<BuiltSkillsBundle
         if !seen_names.insert(name.clone()) {
             bail!("duplicate skill {name:?} in manifest");
         }
-        let source_root = expand_manifest_path(&entry.source, &repo_root, &agents_skills)?;
-        let resolved_dir = resolve_skill_dir(&source_root.join(&name), &name)?;
+        let resolved_dir = resolve_skill_dir(&manifest_dir.join(&name), &name)?;
 
         let mut walk = SkillWalkState {
             files: Vec::new(),
@@ -134,7 +135,7 @@ fn build_bundle(manifest_path: &Path, dry_run: bool) -> Result<BuiltSkillsBundle
         let fm = validate_skill_frontmatter(&name, &walk.files[skill_md_idx].content)?;
         walk.files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
 
-        let project = normalize_project(&entry.project)?;
+        let repo_patterns = normalize_repo_patterns(&entry.repo_patterns)?;
         let languages = normalize_languages(&entry.languages)?;
         let path_patterns = normalize_path_patterns(&entry.path_patterns)?;
         let lenses = normalize_lenses(&entry.lenses)?;
@@ -154,7 +155,7 @@ fn build_bundle(manifest_path: &Path, dry_run: bool) -> Result<BuiltSkillsBundle
             meta: SkillsBundleEntry {
                 name,
                 description: fm.description,
-                project,
+                repo_patterns,
                 languages,
                 path_patterns,
                 lenses,
@@ -165,7 +166,8 @@ fn build_bundle(manifest_path: &Path, dry_run: bool) -> Result<BuiltSkillsBundle
     }
 
     inputs.sort_by(|a, b| a.meta.name.cmp(&b.meta.name));
-    let bytes = pack_skills_bundle_tar_zst(&inputs).context("pack skills bundle")?;
+    let bytes = pack_skills_bundle_tar_zst(&inputs, global_rules.as_deref())
+        .context("pack skills bundle")?;
     let summary = UploadSummary {
         key: ArtifactKey::skills_bundle().to_string(),
         skill_count: inputs.len(),
@@ -185,47 +187,37 @@ fn write_summary(stdout: &mut (dyn Write + Send), summary: &UploadSummary) -> Re
     Ok(())
 }
 
-fn infer_repo_root(manifest_abs: &Path) -> PathBuf {
-    let parent = manifest_abs.parent().unwrap_or(manifest_abs);
-    if parent.file_name().and_then(|s| s.to_str()) == Some("kb")
-        && let Some(grand) = parent.parent()
-    {
-        return grand.to_path_buf();
-    }
-    parent.to_path_buf()
-}
-
-fn resolve_agents_skills_dir() -> Result<PathBuf> {
-    if let Ok(explicit) = std::env::var("AGENTS_SKILLS")
-        && !explicit.trim().is_empty()
-    {
-        return Ok(PathBuf::from(explicit.trim()));
-    }
-    let home = std::env::var_os("HOME")
-        .filter(|v| !v.is_empty())
-        .ok_or_else(|| anyhow::anyhow!("cannot resolve HOME or AGENTS_SKILLS"))?;
-    Ok(PathBuf::from(home).join(".agents").join("skills"))
-}
-
-fn expand_manifest_path(raw: &str, repo_root: &Path, agents_skills: &Path) -> Result<PathBuf> {
+fn read_global_rules(raw_path: Option<&str>, manifest_dir: &Path) -> Result<Option<Vec<u8>>> {
+    let Some(raw) = raw_path else {
+        return Ok(None);
+    };
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        bail!("manifest path entry must not be empty");
+        return Ok(None);
     }
-    if let Some(rest) = trimmed.strip_prefix("$AGENTS_SKILLS") {
-        let suffix = rest.trim_start_matches('/');
-        return Ok(if suffix.is_empty() {
-            agents_skills.to_path_buf()
-        } else {
-            agents_skills.join(suffix)
-        });
-    }
-    let path = Path::new(trimmed);
-    if path.is_absolute() {
-        Ok(path.to_path_buf())
+    let rel_or_abs = Path::new(trimmed);
+    let path = if rel_or_abs.is_absolute() {
+        rel_or_abs.to_path_buf()
     } else {
-        Ok(repo_root.join(path))
+        manifest_dir.join(rel_or_abs)
+    };
+    let meta = fs::symlink_metadata(&path)
+        .with_context(|| format!("global rules file not found at {}", path.display()))?;
+    if meta.file_type().is_symlink() {
+        bail!("global rules file {} must not be a symlink", path.display());
     }
+    if !meta.file_type().is_file() {
+        bail!(
+            "global rules file {} must be a regular file",
+            path.display()
+        );
+    }
+    if meta.len() > MAX_GLOBAL_RULES_BYTES as u64 {
+        bail!("global rules file exceeds {MAX_GLOBAL_RULES_BYTES} bytes");
+    }
+    let bytes = fs::read(&path).with_context(|| format!("read global rules {}", path.display()))?;
+    validate_global_rules(&bytes)?;
+    Ok(Some(bytes))
 }
 
 fn resolve_skill_dir(skill_dir: &Path, name: &str) -> Result<PathBuf> {
@@ -352,17 +344,6 @@ fn validate_skill_frontmatter(expected_name: &str, raw: &[u8]) -> Result<SkillFr
     Ok(fm)
 }
 
-fn normalize_project(raw: &str) -> Result<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("general") {
-        return Ok(String::new());
-    }
-    if trimmed.contains(['/', '#', ' ', '\t', '\r', '\n']) {
-        bail!("project name {trimmed:?} cannot contain '/', '#', or whitespace");
-    }
-    Ok(trimmed.to_string())
-}
-
 fn normalize_lenses(raw: &[String]) -> Result<Vec<String>> {
     let set = raw
         .iter()
@@ -392,16 +373,17 @@ mod tests {
     #[test]
     fn build_bundle_packs_valid_and_rejects_invalid_skills() {
         let tmp = TempDir::new().unwrap();
-        let skills_root = tmp.path().join("skills");
-        write_valid_skill(&skills_root, "alpha", "Alpha skill");
+        write_valid_skill(tmp.path(), "alpha", "Alpha skill");
+        fs::write(tmp.path().join("GLOBAL_RULES.md"), "# Global Rules\n").unwrap();
 
         let manifest = tmp.path().join("manifest.json");
         fs::write(
             &manifest,
             serde_json::json!({
+                "global_rules": "GLOBAL_RULES.md",
                 "skills": [{
                     "name": "alpha",
-                    "source": skills_root.to_str().unwrap()
+                    "repo_patterns": ["Rapira-RS/*"]
                 }]
             })
             .to_string(),
@@ -412,15 +394,61 @@ mod tests {
         let extract_dir = tmp.path().join("out");
         let extracted = extract_skills_bundle(&built.bytes, &extract_dir).unwrap();
         assert_eq!(extracted.skills[0].name, "alpha");
+        assert_eq!(extracted.skills[0].repo_patterns, vec!["rapira-rs/*"]);
         let skill_md = fs::read_to_string(extract_dir.join("alpha/SKILL.md")).unwrap();
         assert!(skill_md.contains("Body"));
+        assert_eq!(
+            fs::read_to_string(extract_dir.join("GLOBAL_RULES.md")).unwrap(),
+            "# Global Rules\n"
+        );
+
+        fs::write(
+            tmp.path().join("GLOBAL_RULES.md"),
+            vec![b'g'; MAX_GLOBAL_RULES_BYTES + 1],
+        )
+        .unwrap();
+        assert!(
+            build_bundle(&manifest, true)
+                .unwrap_err()
+                .to_string()
+                .contains("exceeds")
+        );
+
+        fs::write(tmp.path().join("GLOBAL_RULES.md"), [0xff, 0xfe]).unwrap();
+        assert!(
+            build_bundle(&manifest, true)
+                .unwrap_err()
+                .to_string()
+                .contains("UTF-8")
+        );
+
+        #[cfg(unix)]
+        {
+            let link_rules = tmp.path().join("rules-link.md");
+            std::os::unix::fs::symlink(tmp.path().join("GLOBAL_RULES.md"), &link_rules).unwrap();
+            fs::write(
+                &manifest,
+                serde_json::json!({
+                    "global_rules": "rules-link.md",
+                    "skills": [{ "name": "alpha" }]
+                })
+                .to_string(),
+            )
+            .unwrap();
+            assert!(
+                build_bundle(&manifest, true)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("symlink")
+            );
+        }
 
         fs::write(
             &manifest,
             serde_json::json!({
                 "skills": [
-                    { "name": "alpha", "source": skills_root.to_str().unwrap() },
-                    { "name": "alpha", "source": skills_root.to_str().unwrap() }
+                    { "name": "alpha" },
+                    { "name": "alpha" }
                 ]
             })
             .to_string(),
@@ -433,7 +461,7 @@ mod tests {
                 .contains("duplicate skill")
         );
 
-        let mismatch_dir = skills_root.join("mismatch");
+        let mismatch_dir = tmp.path().join("mismatch");
         fs::create_dir_all(&mismatch_dir).unwrap();
         fs::write(
             mismatch_dir.join(SKILL_MAIN_FILE),
@@ -443,7 +471,7 @@ mod tests {
         fs::write(
             &manifest,
             serde_json::json!({
-                "skills": [{ "name": "mismatch", "source": skills_root.to_str().unwrap() }]
+                "skills": [{ "name": "mismatch" }]
             })
             .to_string(),
         )
@@ -455,7 +483,7 @@ mod tests {
                 .contains("does not match")
         );
 
-        let huge_dir = write_valid_skill(&skills_root, "huge", "Too large");
+        let huge_dir = write_valid_skill(tmp.path(), "huge", "Too large");
         fs::write(
             huge_dir.join("big.txt"),
             vec![b'x'; MAX_SKILL_FILE_BYTES + 1],
@@ -464,7 +492,7 @@ mod tests {
         fs::write(
             &manifest,
             serde_json::json!({
-                "skills": [{ "name": "huge", "source": skills_root.to_str().unwrap() }]
+                "skills": [{ "name": "huge" }]
             })
             .to_string(),
         )
@@ -478,12 +506,12 @@ mod tests {
 
         #[cfg(unix)]
         {
-            let link_dir = write_valid_skill(&skills_root, "linked", "Has symlink");
+            let link_dir = write_valid_skill(tmp.path(), "linked", "Has symlink");
             std::os::unix::fs::symlink("/etc/hosts", link_dir.join("escape.txt")).unwrap();
             fs::write(
                 &manifest,
                 serde_json::json!({
-                    "skills": [{ "name": "linked", "source": skills_root.to_str().unwrap() }]
+                    "skills": [{ "name": "linked" }]
                 })
                 .to_string(),
             )

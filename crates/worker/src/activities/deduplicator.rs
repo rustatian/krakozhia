@@ -48,7 +48,7 @@ pub async fn run_deduplicate_findings<R: ActivityRuntime>(
                 bytes: raw_json,
             }),
             default_max_attempts: DEFAULT_DEDUP_MAX_ATTEMPTS,
-            skill_filter: None,
+            skill_filter: Some(&[]),
             use_delta_skill_scope: false,
         },
     )
