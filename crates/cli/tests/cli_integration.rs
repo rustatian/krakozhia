@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -261,11 +261,30 @@ async fn skills_upload_dry_run_packs_manifest() {
     let repo_manifest_json: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&repo_manifest).expect("read repo manifest"))
             .expect("parse repo manifest");
-    let expected_skills = repo_manifest_json["skills"]
+    let skills = repo_manifest_json["skills"]
         .as_array()
-        .expect("skills array")
-        .len();
+        .expect("skills array");
+    let expected_skills = skills.len();
     assert!(expected_skills > 0, "repo manifest must list skills");
+    let repo_skills_dir = repo_manifest.parent().expect("review-skills parent dir");
+    let listed_names: BTreeSet<&str> = skills
+        .iter()
+        .map(|entry| entry["name"].as_str().expect("skill name string"))
+        .collect();
+    let mut unlisted_dirs = Vec::new();
+    for entry in fs::read_dir(repo_skills_dir).expect("read review-skills dir") {
+        let entry = entry.expect("read review-skills entry");
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if entry.path().is_dir() && !name.starts_with('.') && !listed_names.contains(name.as_ref())
+        {
+            unlisted_dirs.push(name.into_owned());
+        }
+    }
+    assert!(
+        unlisted_dirs.is_empty(),
+        "unlisted skill directories in review-skills/: {unlisted_dirs:?}"
+    );
     let repo_out = run_cli(&[
         "skills",
         "upload",
