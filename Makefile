@@ -33,4 +33,4 @@ test:
 	cargo fmt --check
 	cargo clippy --workspace --all-targets -- -D warnings
 	cargo test --workspace
-	python3 -m unittest discover -s kb/hooks -p 'test_*.py' -v
+	python3 -B -m unittest discover -s kb/hooks -p 'test_*.py' -v
