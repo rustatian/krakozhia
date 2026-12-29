@@ -97,8 +97,8 @@ pub fn infer_review_language(repo_path: &str) -> &'static str {
         "html" | "htm" => "html",
         "css" => "css",
         "swift" | "xcconfig" | "pbxproj" => "swift",
-        "py" => "python",
-        "tf" | "hcl" => "terraform",
+        "py" | "pyi" => "python",
+        "tf" | "tfvars" | "hcl" => "terraform",
         "rb" => "ruby",
         "kt" => "kotlin",
         "cs" => "csharp",
@@ -142,6 +142,8 @@ mod tests {
             "swift"
         );
         assert_eq!(infer_review_language("web/App.tsx"), "typescript");
+        assert_eq!(infer_review_language("types/api.pyi"), "python");
+        assert_eq!(infer_review_language("infra/prod.tfvars"), "terraform");
         assert_eq!(infer_review_language("Makefile"), "");
     }
 }

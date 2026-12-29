@@ -110,21 +110,24 @@ async fn seed_context_and_bundle(artifacts: &ArtifactStore) -> ReviewActivityCon
     .unwrap();
     artifacts.put_bytes(&snap_key, snap_bytes).await.unwrap();
 
-    let bundle_bytes = pack_skills_bundle_tar_zst(&[SkillBundleInput {
-        meta: SkillsBundleEntry {
-            name: "sample".to_string(),
-            description: "sample skill".to_string(),
-            languages: vec!["rust".to_string()],
-            content_hash: "a".repeat(64),
-            ..Default::default()
-        },
-        files: vec![ReviewSkillFilePayload {
-            rel_path: "SKILL.md".to_string(),
-            content: b"---\nname: sample\ndescription: sample skill\n---\nBody\n".to_vec(),
-            executable: false,
-            sha256: String::new(),
+    let bundle_bytes = pack_skills_bundle_tar_zst(
+        &[SkillBundleInput {
+            meta: SkillsBundleEntry {
+                name: "sample".to_string(),
+                description: "sample skill".to_string(),
+                languages: vec!["rust".to_string()],
+                content_hash: "a".repeat(64),
+                ..Default::default()
+            },
+            files: vec![ReviewSkillFilePayload {
+                rel_path: "SKILL.md".to_string(),
+                content: b"---\nname: sample\ndescription: sample skill\n---\nBody\n".to_vec(),
+                executable: false,
+                sha256: String::new(),
+            }],
         }],
-    }])
+        Some(b"# Global Rules\n"),
+    )
     .unwrap();
     artifacts
         .put_bytes(&ArtifactKey::skills_bundle(), bundle_bytes)
@@ -163,12 +166,17 @@ async fn skills_cache_handles_missing_etag_cold_start_corrupt_and_delta_workspac
 
     let artifacts = ArtifactStore::in_memory();
     let ctx = seed_context_and_bundle(&artifacts).await;
-    let cache = SkillsBundleCache::new(tmp.path());
+    let global_agents_path = tmp.path().join("home/.gemini/AGENTS.md");
+    let cache = SkillsBundleCache::with_global_agents_path(tmp.path(), global_agents_path.clone());
 
     let b1 = cache.refresh(&artifacts).await.unwrap();
     assert_eq!(b1.manifest.skills.len(), 1);
     let skill_md = fs::read_to_string(b1.dir.join("sample/SKILL.md")).unwrap();
     assert!(skill_md.contains("Body"));
+    assert_eq!(
+        fs::read_to_string(&global_agents_path).unwrap(),
+        "# Global Rules\n"
+    );
 
     let b2 = cache.refresh(&artifacts).await.unwrap();
     assert_eq!(b1.dir, b2.dir);

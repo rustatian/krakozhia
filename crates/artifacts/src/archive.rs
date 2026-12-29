@@ -7,8 +7,9 @@ use std::path::Path;
 use bytes::Bytes;
 use krakozhia_protocol::review::RevisionSnapshotMeta;
 use krakozhia_protocol::skill::{
-    MAX_SKILL_FILE_BYTES, MAX_SKILL_FILES, ReviewSkillFilePayload, SKILL_MAIN_FILE,
-    SkillsBundleEntry, SkillsBundleManifest, validate_skill_name,
+    GLOBAL_RULES_FILE, MAX_GLOBAL_RULES_BYTES, MAX_SKILL_FILE_BYTES, MAX_SKILL_FILES,
+    ReviewSkillFilePayload, SKILL_MAIN_FILE, SkillsBundleEntry, SkillsBundleManifest,
+    validate_global_rules, validate_skill_name,
 };
 use tar::{Archive, Builder, EntryType, Header};
 
@@ -218,8 +219,11 @@ pub async fn extract_repo_snapshot_async(
     tokio::task::spawn_blocking(move || extract_repo_snapshot(&archive, &dest_dir)).await?
 }
 
-/// Packs all review skills and `manifest.json` into a `.tar.zst` bundle.
-pub fn pack_skills_bundle_tar_zst(skills: &[SkillBundleInput]) -> Result<Bytes, ArtifactError> {
+/// Packs all review skills, `manifest.json`, and optional `GLOBAL_RULES.md` into a `.tar.zst` bundle.
+pub fn pack_skills_bundle_tar_zst(
+    skills: &[SkillBundleInput],
+    global_rules: Option<&[u8]>,
+) -> Result<Bytes, ArtifactError> {
     let mut manifest = SkillsBundleManifest {
         skills: skills.iter().map(|s| s.meta.clone()).collect(),
     };
@@ -241,6 +245,13 @@ pub fn pack_skills_bundle_tar_zst(skills: &[SkillBundleInput]) -> Result<Bytes, 
     total_bytes = add_bounded(total_bytes, manifest_bytes.len(), MAX_BUNDLE_TOTAL_BYTES)?;
     entry_count += 1;
     append_tar_bytes(&mut builder, "manifest.json", &manifest_bytes, 0o400)?;
+
+    if let Some(rules_bytes) = global_rules {
+        validate_global_rules_entry(rules_bytes)?;
+        total_bytes = add_bounded(total_bytes, rules_bytes.len(), MAX_BUNDLE_TOTAL_BYTES)?;
+        entry_count += 1;
+        append_tar_bytes(&mut builder, GLOBAL_RULES_FILE, rules_bytes, 0o400)?;
+    }
 
     for skill in skills {
         let name = validate_skill_name(&skill.meta.name)
@@ -325,6 +336,9 @@ pub fn extract_skills_bundle(
             }
             manifest = Some(parsed);
             extractor.write_new_validated(&entry.rel_path, &entry.bytes, 0o400)?;
+        } else if entry.rel_path == GLOBAL_RULES_FILE {
+            validate_global_rules_entry(&entry.bytes)?;
+            extractor.write_new_validated(&entry.rel_path, &entry.bytes, 0o400)?;
         } else {
             let Some((skill_dir, _rest)) = entry.rel_path.split_once('/') else {
                 return Err(ArtifactError::InvalidPath(format!(
@@ -343,6 +357,16 @@ pub fn extract_skills_bundle(
     manifest.ok_or_else(|| {
         ArtifactError::InvalidPath("skills bundle is missing manifest.json".to_string())
     })
+}
+
+fn validate_global_rules_entry(raw: &[u8]) -> Result<(), ArtifactError> {
+    if raw.len() > MAX_GLOBAL_RULES_BYTES {
+        return Err(ArtifactError::ArchiveLimit(format!(
+            "{GLOBAL_RULES_FILE} exceeds {MAX_GLOBAL_RULES_BYTES} bytes"
+        )));
+    }
+    validate_global_rules(raw).map_err(|err| ArtifactError::InvalidPath(err.to_string()))?;
+    Ok(())
 }
 
 fn add_bounded(current: usize, add: usize, max_total: usize) -> Result<usize, ArtifactError> {
@@ -530,12 +554,26 @@ mod tests {
                 sha256: String::new(),
             }],
         }];
-        let packed = pack_skills_bundle_tar_zst(&input).unwrap();
+        let packed = pack_skills_bundle_tar_zst(&input, Some(b"# Global Rules\n")).unwrap();
         let tmp = TempDir::new().unwrap();
         let manifest = extract_skills_bundle(&packed, tmp.path()).unwrap();
         assert_eq!(manifest.skills.len(), 1);
         let skill_md = fs::read_to_string(tmp.path().join("rust-rules/SKILL.md")).unwrap();
         assert!(skill_md.contains("# Base"));
+        assert_eq!(
+            fs::read_to_string(tmp.path().join(GLOBAL_RULES_FILE)).unwrap(),
+            "# Global Rules\n"
+        );
+
+        let oversized_rules = vec![b'r'; MAX_GLOBAL_RULES_BYTES + 1];
+        assert!(matches!(
+            pack_skills_bundle_tar_zst(&input, Some(&oversized_rules)),
+            Err(ArtifactError::ArchiveLimit(_))
+        ));
+        assert!(matches!(
+            pack_skills_bundle_tar_zst(&input, Some(&[0xff, 0xfe])),
+            Err(ArtifactError::InvalidPath(_))
+        ));
 
         let oversized_skill = vec![SkillBundleInput {
             meta: SkillsBundleEntry {
@@ -551,7 +589,7 @@ mod tests {
             }],
         }];
         assert!(matches!(
-            pack_skills_bundle_tar_zst(&oversized_skill),
+            pack_skills_bundle_tar_zst(&oversized_skill, None),
             Err(ArtifactError::ArchiveLimit(_))
         ));
     }
@@ -737,6 +775,61 @@ mod tests {
         let tmp_bad_skill = TempDir::new().unwrap();
         assert!(matches!(
             extract_skills_bundle(&bad_manifest_skill, tmp_bad_skill.path()),
+            Err(ArtifactError::InvalidPath(_))
+        ));
+
+        let other_root = build_raw_tar_zst(&[
+            RawTarEntry {
+                path: "manifest.json",
+                kind: EntryType::Regular,
+                data: &valid_manifest,
+            },
+            RawTarEntry {
+                path: "OTHER.md",
+                kind: EntryType::Regular,
+                data: b"# nope",
+            },
+        ]);
+        let tmp_other = TempDir::new().unwrap();
+        assert!(matches!(
+            extract_skills_bundle(&other_root, tmp_other.path()),
+            Err(ArtifactError::InvalidPath(_))
+        ));
+
+        let oversized_extracted_rules = vec![b'x'; MAX_GLOBAL_RULES_BYTES + 1];
+        let big_rules_bundle = build_raw_tar_zst(&[
+            RawTarEntry {
+                path: "manifest.json",
+                kind: EntryType::Regular,
+                data: &valid_manifest,
+            },
+            RawTarEntry {
+                path: GLOBAL_RULES_FILE,
+                kind: EntryType::Regular,
+                data: &oversized_extracted_rules,
+            },
+        ]);
+        let tmp_big_rules = TempDir::new().unwrap();
+        assert!(matches!(
+            extract_skills_bundle(&big_rules_bundle, tmp_big_rules.path()),
+            Err(ArtifactError::ArchiveLimit(_))
+        ));
+
+        let bad_utf8_rules_bundle = build_raw_tar_zst(&[
+            RawTarEntry {
+                path: "manifest.json",
+                kind: EntryType::Regular,
+                data: &valid_manifest,
+            },
+            RawTarEntry {
+                path: GLOBAL_RULES_FILE,
+                kind: EntryType::Regular,
+                data: &[0xff, 0xfe],
+            },
+        ]);
+        let tmp_utf8_rules = TempDir::new().unwrap();
+        assert!(matches!(
+            extract_skills_bundle(&bad_utf8_rules_bundle, tmp_utf8_rules.path()),
             Err(ArtifactError::InvalidPath(_))
         ));
 

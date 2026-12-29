@@ -22,6 +22,11 @@ pub struct ValidatedPlan {
     pub skipped: Vec<SkippedSpecialist>,
 }
 
+struct SkillLensEntry<'a> {
+    canonical_name: &'a str,
+    lenses: &'a [String],
+}
+
 /// Validates raw LLM planner output against fixed lenses, cap, and eligible skills.
 pub fn validate_plan_to_steps(
     raw: &AuditPlan,
@@ -29,9 +34,17 @@ pub fn validate_plan_to_steps(
     candidate_skills: &[SkillsBundleEntry],
 ) -> Result<ValidatedPlan, String> {
     let max_lenses = MAX_SPECIALIST_LENSES;
-    let skill_lenses: BTreeMap<&str, &[String]> = candidate_skills
+    let skill_lenses: BTreeMap<String, SkillLensEntry<'_>> = candidate_skills
         .iter()
-        .map(|sk| (sk.name.as_str(), sk.lenses.as_slice()))
+        .map(|sk| {
+            (
+                sk.name.trim().to_ascii_lowercase(),
+                SkillLensEntry {
+                    canonical_name: sk.name.as_str(),
+                    lenses: sk.lenses.as_slice(),
+                },
+            )
+        })
         .collect();
 
     let mut skip_reasons: BTreeMap<SpecialistLens, String> = BTreeMap::new();
@@ -245,19 +258,24 @@ fn clean_focus_bullets(input: &[String]) -> Vec<String> {
 fn filter_valid_lens_skills(
     requested: &[String],
     lens: &str,
-    skill_lenses: &BTreeMap<&str, &[String]>,
+    skill_lenses: &BTreeMap<String, SkillLensEntry<'_>>,
 ) -> Vec<String> {
     if requested.is_empty() || skill_lenses.is_empty() {
         return Vec::new();
     }
     let mut seen = BTreeSet::new();
     for raw in requested {
-        let name = raw.trim();
-        let Some(allowed) = skill_lenses.get(name) else {
+        let key = raw.trim().to_ascii_lowercase();
+        let Some(entry) = skill_lenses.get(&key) else {
             continue;
         };
-        if allowed.is_empty() || allowed.iter().any(|item| item == lens) {
-            seen.insert(name.to_string());
+        if entry.lenses.is_empty()
+            || entry
+                .lenses
+                .iter()
+                .any(|item| item.trim().eq_ignore_ascii_case(lens))
+        {
+            seen.insert(entry.canonical_name.to_string());
         }
     }
     seen.into_iter().collect()
@@ -266,7 +284,12 @@ fn filter_valid_lens_skills(
 fn default_skills_for_lens(candidates: &[SkillsBundleEntry], lens: &str) -> Vec<String> {
     let mut seen = BTreeSet::new();
     for candidate in candidates {
-        if candidate.lenses.is_empty() || candidate.lenses.iter().any(|item| item == lens) {
+        if candidate.lenses.is_empty()
+            || candidate
+                .lenses
+                .iter()
+                .any(|item| item.trim().eq_ignore_ascii_case(lens))
+        {
             seen.insert(candidate.name.clone());
         }
     }
@@ -367,5 +390,22 @@ mod tests {
             build_deterministic_fallback_steps(&tiny, ReviewAuditMode::Full, &[], "");
         assert!(!tiny_fallback.used_fallback);
         assert!(tiny_fallback.steps.is_empty());
+
+        let candidates = vec![SkillsBundleEntry {
+            name: "rust-c-rules".to_string(),
+            lenses: vec!["correctness-security".to_string()],
+            ..Default::default()
+        }];
+        let mixed_case_plan = AuditPlan {
+            selected: vec![PlannedSpecialist {
+                lens: SpecialistLens::CorrectnessSecurity,
+                focus_bullets: vec![],
+                assigned_skills: vec!["Rust-C-Rules".to_string()],
+            }],
+            ..Default::default()
+        };
+        let mixed_clean =
+            validate_plan_to_steps(&mixed_case_plan, &code_gate, &candidates).unwrap();
+        assert_eq!(mixed_clean.steps[0].assigned_skills, vec!["rust-c-rules"]);
     }
 }

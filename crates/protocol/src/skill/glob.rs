@@ -13,6 +13,38 @@ pub fn normalize_path_patterns(raw: &[String]) -> Result<Vec<String>, ApiError> 
     Ok(set.into_iter().collect())
 }
 
+/// Validates, lowercases, and deduplicates `owner/repo` repository glob patterns.
+pub fn normalize_repo_patterns(raw: &[String]) -> Result<Vec<String>, ApiError> {
+    let lowered: Vec<String> = raw
+        .iter()
+        .map(|entry| entry.trim().to_ascii_lowercase())
+        .collect();
+    let normalized = normalize_path_patterns(&lowered)?;
+    for pattern in &normalized {
+        let mut parts = pattern.split('/');
+        let (Some(owner), Some(repo), None) = (parts.next(), parts.next(), parts.next()) else {
+            return Err(ApiError::invalid_argument(format!(
+                "repo pattern \"{pattern}\" must have exactly one '/' (owner/repo)"
+            )));
+        };
+        if owner == "**" || repo == "**" {
+            return Err(ApiError::invalid_argument(format!(
+                "repo pattern \"{pattern}\" cannot use '**'"
+            )));
+        }
+    }
+    Ok(normalized)
+}
+
+/// Reports whether any valid `owner/repo` pattern matches `repo_full_name`.
+pub fn skill_matches_repo(patterns: &[String], repo_full_name: &str) -> bool {
+    let normalized_repo = repo_full_name.trim().to_ascii_lowercase();
+    if normalized_repo.is_empty() {
+        return false;
+    }
+    skill_matches_any_path(patterns, &[normalized_repo])
+}
+
 /// Reports whether any valid pattern matches any path in `file_paths`.
 pub fn skill_matches_any_path(patterns: &[String], file_paths: &[String]) -> bool {
     let compiled_patterns: Vec<Vec<CompiledSegment>> = patterns
@@ -236,5 +268,46 @@ mod tests {
         assert!(!skill_matches_any_path(&pats, &["web/app.ts".to_string()]));
         assert!(normalize_path_patterns(&["../escape.rs".to_string()]).is_err());
         assert!(normalize_path_patterns(&["/abs.rs".to_string()]).is_err());
+
+        let repo_pats = normalize_repo_patterns(&[
+            "Rapira-RS/*".to_string(),
+            "temporalio/roadrunner-temporal".to_string(),
+        ])
+        .expect("valid repo patterns");
+        assert_eq!(
+            repo_pats,
+            vec![
+                "rapira-rs/*".to_string(),
+                "temporalio/roadrunner-temporal".to_string()
+            ]
+        );
+        let match_cases = [
+            ("rapira-rs/rapira", true),
+            ("rapira-rs/rapira-windows", true),
+            ("TEMPORALIO/RoadRunner-Temporal", true),
+            ("roadrunner-server/roadrunner", false),
+            ("", false),
+        ];
+        for (repo, want) in match_cases {
+            assert_eq!(
+                skill_matches_repo(&repo_pats, repo),
+                want,
+                "repo match {repo:?}"
+            );
+        }
+        let invalid_repo_patterns = [
+            "noslash",
+            "a/b/c",
+            "../evil",
+            "/owner/repo",
+            "owner/**",
+            "**/repo",
+        ];
+        for bad in invalid_repo_patterns {
+            assert!(
+                normalize_repo_patterns(&[bad.to_string()]).is_err(),
+                "expected rejection for {bad:?}"
+            );
+        }
     }
 }

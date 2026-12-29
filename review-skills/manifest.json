@@ -1,0 +1,500 @@
+{
+  "global_rules": "GLOBAL_RULES.md",
+  "skills": [
+    {
+      "name": "go-rules",
+      "languages": [
+        "go"
+      ],
+      "lenses": [
+        "correctness-security",
+        "standards-simplification",
+        "tests-verification"
+      ],
+      "upstream": {
+        "kind": "local-dir",
+        "source_dir": "$AGENTS_SKILLS/go-rules",
+        "source_sha256": "af8a824ab89e7948eb3c313238f51860d8913d8a376b1806b18ee57b8cdfa82e",
+        "synced_at": "2026-12-29",
+        "mode": "distilled",
+        "notes": "Removed local gofmt/golangci-lint/GOBIN commands and ~/.agents paths."
+      }
+    },
+    {
+      "name": "rust-c-rules",
+      "languages": [
+        "c",
+        "cpp",
+        "rust"
+      ],
+      "lenses": [
+        "correctness-security",
+        "standards-simplification",
+        "tests-verification",
+        "performance-systems"
+      ],
+      "upstream": {
+        "kind": "local-dir",
+        "source_dir": "$AGENTS_SKILLS/rust-c-rules",
+        "source_sha256": "c9b360336ddfe11cda7de72614c0cf2e93c16a1317a12da07bf83f3b32e6366c",
+        "synced_at": "2026-12-29",
+        "mode": "distilled",
+        "notes": "Removed local profiler/formatter commands and ~/.agents paths."
+      }
+    },
+    {
+      "name": "swift-rules",
+      "languages": [
+        "swift"
+      ],
+      "path_patterns": [
+        "**/*.swift",
+        "**/*.xcconfig",
+        "**/*.pbxproj"
+      ],
+      "lenses": [
+        "correctness-security",
+        "standards-simplification",
+        "tests-verification"
+      ],
+      "upstream": {
+        "kind": "local-dir",
+        "source_dir": "$AGENTS_SKILLS/swift-rules",
+        "source_sha256": "736cd5f2c39f1b81d09994101867eaa13edb8a6706cc30e355f1740bc41327d2",
+        "synced_at": "2026-12-29",
+        "mode": "distilled",
+        "notes": "Kept sheet overlap and #line traps; removed ~/.agents routing table."
+      }
+    },
+    {
+      "name": "python-rules",
+      "languages": [
+        "python"
+      ],
+      "lenses": [
+        "correctness-security",
+        "standards-simplification",
+        "tests-verification"
+      ],
+      "upstream": {
+        "kind": "local-dir",
+        "source_dir": "$AGENTS_SKILLS/python-rules",
+        "source_sha256": "6a9d5a457c1d70bb9902e482128c0277a74a7729c8374dfc68b22e19525d6053",
+        "synced_at": "2026-12-29",
+        "mode": "distilled",
+        "notes": "Removed local pytest/python -W error command."
+      }
+    },
+    {
+      "name": "docs-and-pr-rules",
+      "path_patterns": [
+        "**/*.md",
+        "**/*.mdx",
+        "**/*.svg",
+        ".github/**",
+        "**/*.sh",
+        "**/Makefile",
+        "**/GNUmakefile",
+        "**/Makefile.*"
+      ],
+      "lenses": [
+        "standards-simplification",
+        "tests-verification",
+        "infra-ops"
+      ],
+      "upstream": {
+        "kind": "local-dir",
+        "source_dir": "$AGENTS_SKILLS/docs-and-pr-rules",
+        "source_sha256": "2fc9046dd4ca41e0f53f89c9b8e78f1765eef1d3755dc821cbd7d0745be32011",
+        "synced_at": "2026-12-29",
+        "mode": "distilled",
+        "notes": "Kept static docs/SVG/CI/shell rules; removed gh, release-please, and Dependabot ops."
+      }
+    },
+    {
+      "name": "rapira-rules",
+      "repo_patterns": [
+        "rapira-rs/*"
+      ],
+      "lenses": [
+        "correctness-security",
+        "standards-simplification",
+        "tests-verification",
+        "performance-systems",
+        "infra-ops"
+      ],
+      "upstream": {
+        "kind": "local-dir",
+        "source_dir": "$AGENTS_SKILLS/rapira-rules",
+        "source_sha256": "54688daac2e1a36497d51c38a3288b01d475c9cb8caa2dfa2020d1538ac3bfe6",
+        "synced_at": "2026-12-29",
+        "mode": "distilled",
+        "notes": "Kept architectural/naming/packaging/docs rules; removed rsync/miri/valgrind commands."
+      }
+    },
+    {
+      "name": "roadrunner-rules",
+      "repo_patterns": [
+        "roadrunner-server/*",
+        "temporalio/roadrunner-temporal"
+      ],
+      "lenses": [
+        "correctness-security",
+        "standards-simplification",
+        "tests-verification",
+        "infra-ops"
+      ],
+      "upstream": {
+        "kind": "local-dir",
+        "source_dir": "$AGENTS_SKILLS/roadrunner-rules",
+        "source_sha256": "e249a55eede65816bce0e57db1eba0df47a39c9988a0532360f7f7941981a5e1",
+        "synced_at": "2026-12-29",
+        "mode": "distilled",
+        "notes": "Kept tests/go.mod and aws-lambda isolation rules; removed Project #4 IDs and gh commands."
+      }
+    },
+    {
+      "name": "use-modern-go",
+      "languages": [
+        "go"
+      ],
+      "path_patterns": [
+        "**/*.go",
+        "**/go.mod",
+        "**/go.work"
+      ],
+      "lenses": [
+        "correctness-security",
+        "standards-simplification",
+        "tests-verification"
+      ],
+      "upstream": {
+        "kind": "go-module-cli",
+        "repo": "JetBrains/go-modern-guidelines",
+        "commit": "155dc7ca10da5e1f6c841503086957b1b37f5815",
+        "version": "v0.1.1",
+        "go_version_max": "1.27",
+        "rule_count": 54,
+        "synced_at": "2026-12-29",
+        "mode": "extracted",
+        "notes": "Extracted all 54 rules from cached go-modern-guidelines v0.1.1 binary."
+      }
+    },
+    {
+      "name": "postgres-best-practices",
+      "languages": [
+        "go",
+        "rust",
+        "sql"
+      ],
+      "path_patterns": [
+        "**/*.sql",
+        "**/migrations/**",
+        "**/*postgres*",
+        "**/*pg_*",
+        "**/pg/**"
+      ],
+      "lenses": [
+        "correctness-security",
+        "performance-systems",
+        "standards-simplification"
+      ],
+      "upstream": {
+        "kind": "github",
+        "repo": "neondatabase/postgres-skills",
+        "commit": "ee947cd12621396d9d77f3d85746ab3196113164",
+        "path": "skills/postgres-best-practices/SKILL.md",
+        "synced_at": "2026-12-29",
+        "mode": "distilled",
+        "notes": "Kept PG15-18 facts, lock-safe migrations, query, isolation, and RLS rules; dropped live DBA ops."
+      }
+    },
+    {
+      "name": "temporal-developer",
+      "languages": [
+        "go",
+        "rust"
+      ],
+      "path_patterns": [
+        "**/*temporal*",
+        "**/*temporal*/**",
+        "**/workflow/**",
+        "**/workflows/**",
+        "**/*workflow*"
+      ],
+      "lenses": [
+        "correctness-security",
+        "standards-simplification"
+      ],
+      "upstream": {
+        "kind": "github",
+        "repo": "temporalio/skill-temporal-developer",
+        "commit": "db4cbca5e5d278b99631d522ad7f93c14f20ec8f",
+        "path": "SKILL.md",
+        "synced_at": "2026-12-29",
+        "mode": "distilled",
+        "notes": "Kept core determinism/limits, Go traps, and Rust v1.x rules; dropped PHP/Python/TS, Docker, and CLI tutorials."
+      }
+    },
+    {
+      "name": "temporal-observability",
+      "languages": [
+        "go",
+        "rust",
+        "yaml"
+      ],
+      "path_patterns": [
+        "**/*temporal*",
+        "**/*temporal*/**"
+      ],
+      "lenses": [
+        "infra-ops",
+        "standards-simplification"
+      ],
+      "upstream": {
+        "kind": "github",
+        "repo": "temporalio/skill-temporal-observability",
+        "commit": "33db884b2c45e3e1b84e959352e232b3e8fd039d",
+        "path": "SKILL.md",
+        "synced_at": "2026-12-29",
+        "mode": "distilled",
+        "notes": "Kept OpenMetrics v1 cutoff/rate rules and SDK/service metric traps; dropped curl/tcld/helm ops."
+      }
+    },
+    {
+      "name": "swift-concurrency-pro",
+      "languages": [
+        "swift"
+      ],
+      "path_patterns": [
+        "**/*.swift"
+      ],
+      "lenses": [
+        "correctness-security",
+        "standards-simplification"
+      ],
+      "upstream": {
+        "kind": "github",
+        "repo": "twostraws/Swift-Concurrency-Agent-Skill",
+        "commit": "bee3f69ba17142da148d3c5406f148ed62592b69",
+        "path": "swift-concurrency-pro/SKILL.md",
+        "synced_at": "2026-12-29",
+        "mode": "verbatim",
+        "notes": "Static Swift 6.2 concurrency review rules.",
+        "version": "1.0"
+      }
+    },
+    {
+      "name": "swiftdata-pro",
+      "languages": [
+        "swift"
+      ],
+      "path_patterns": [
+        "**/*Data*.swift",
+        "**/*Migration*.swift",
+        "**/*Model*.swift",
+        "**/*Schema*.swift",
+        "**/*Store*.swift",
+        "**/Models/**/*.swift",
+        "**/Persistence/**/*.swift"
+      ],
+      "lenses": [
+        "correctness-security",
+        "standards-simplification"
+      ],
+      "upstream": {
+        "kind": "github",
+        "repo": "twostraws/SwiftData-Agent-Skill",
+        "commit": "8051f177a0076e7fd45bdf4ee687b070ba58fdc6",
+        "path": "swiftdata-pro/SKILL.md",
+        "synced_at": "2026-12-29",
+        "mode": "verbatim",
+        "notes": "Static SwiftData predicate and iOS 18/26 review rules.",
+        "version": "1.0"
+      }
+    },
+    {
+      "name": "github-actions-hardening",
+      "languages": [
+        "yaml"
+      ],
+      "path_patterns": [
+        ".github/workflows/**",
+        ".github/actions/**"
+      ],
+      "lenses": [
+        "correctness-security",
+        "infra-ops"
+      ],
+      "upstream": {
+        "kind": "github",
+        "repo": "github/awesome-copilot",
+        "commit": "43a11657b19afaa96568f4736a14f80583b8f583",
+        "path": "skills/github-actions-hardening/SKILL.md",
+        "synced_at": "2026-12-29",
+        "mode": "adapted",
+        "notes": "Added .github/actions/** coverage."
+      }
+    },
+    {
+      "name": "kubernetes-skill",
+      "languages": [
+        "yaml"
+      ],
+      "path_patterns": [
+        "**/deployment*.yaml",
+        "**/deployment*.yml",
+        "**/service*.yaml",
+        "**/service*.yml",
+        "**/statefulset*.yaml",
+        "**/statefulset*.yml",
+        "**/deploy/k8s/**",
+        "**/k8s/**",
+        "**/argocd/**",
+        "**/manifests/**"
+      ],
+      "lenses": [
+        "correctness-security",
+        "infra-ops"
+      ],
+      "upstream": {
+        "kind": "github",
+        "repo": "lukasniessen/kubernetes-skill",
+        "commit": "34f93c1e409156958cc7c410ab1aa88ab512f10f",
+        "path": "SKILL.md",
+        "synced_at": "2026-12-29",
+        "mode": "distilled",
+        "notes": "Kept PSS restricted, apiVersion, sizing, probes, PDB, NetworkPolicy, and GitOps traps; removed CLI validation."
+      }
+    },
+    {
+      "name": "promql",
+      "languages": [
+        "yaml",
+        "json"
+      ],
+      "path_patterns": [
+        "**/*alert*",
+        "**/*alert*/**",
+        "**/*grafana*",
+        "**/*grafana*/**",
+        "**/*metrics*",
+        "**/*metrics*/**",
+        "**/*prometheus*",
+        "**/*prometheus*/**",
+        "**/*rule*.yaml",
+        "**/*rule*.yml"
+      ],
+      "lenses": [
+        "infra-ops"
+      ],
+      "upstream": {
+        "kind": "github",
+        "repo": "grafana/skills",
+        "commit": "8fb72a527961f05e708f53d2a0500709e12d7970",
+        "path": "skills/grafana-core/promql/SKILL.md",
+        "synced_at": "2026-12-29",
+        "mode": "distilled",
+        "notes": "Kept static PromQL, alerting, recording rule, and cardinality traps; dropped curl/jq live queries."
+      }
+    },
+    {
+      "name": "swiftui-specialist",
+      "languages": [
+        "swift"
+      ],
+      "path_patterns": [
+        "**/*View*.swift",
+        "**/*Screen*.swift",
+        "**/*Sheet*.swift",
+        "**/*App.swift",
+        "**/Views/**/*.swift",
+        "**/UI/**/*.swift"
+      ],
+      "lenses": [
+        "standards-simplification",
+        "performance-systems"
+      ],
+      "upstream": {
+        "kind": "local-dir",
+        "source_dir": "$AGENTS_SKILLS/xcode-skills/swiftui-specialist",
+        "source_sha256": "110aad12cacee14fc377d064719edea30eae683254f77dcdf69056a58e3f3124",
+        "synced_at": "2026-12-29",
+        "mode": "adapted",
+        "notes": "Adapted references/soft-deprecation.md for read-only diff review without local SDK header lookup.",
+        "sdk_version": "27.0"
+      }
+    },
+    {
+      "name": "swiftui-whats-new-27",
+      "languages": [
+        "swift"
+      ],
+      "path_patterns": [
+        "**/*View*.swift",
+        "**/*Screen*.swift",
+        "**/*Toolbar*.swift",
+        "**/Views/**/*.swift"
+      ],
+      "lenses": [
+        "standards-simplification"
+      ],
+      "upstream": {
+        "kind": "local-dir",
+        "source_dir": "$AGENTS_SKILLS/xcode-skills/swiftui-whats-new-27",
+        "source_sha256": "54b3fb1334f717aaaa5fbc1a9a2fd9969e15fbbedf8eed2997de5ea47f19a244",
+        "synced_at": "2026-12-29",
+        "mode": "verbatim",
+        "notes": "SDK 27.0 SwiftUI review reference.",
+        "sdk_version": "27.0"
+      }
+    },
+    {
+      "name": "app-resizability",
+      "languages": [
+        "swift"
+      ],
+      "path_patterns": [
+        "**/*ViewController*.swift",
+        "**/*AppDelegate*.swift",
+        "**/*SceneDelegate*.swift",
+        "**/*Scene*.swift",
+        "**/*Window*.swift",
+        "**/*Layout*.swift"
+      ],
+      "lenses": [
+        "standards-simplification"
+      ],
+      "upstream": {
+        "kind": "local-dir",
+        "source_dir": "$AGENTS_SKILLS/app-resizability",
+        "source_sha256": "258ff2e8ca97347f3d76c7ab18a456fd85c04338222c667309dff88471688d22",
+        "synced_at": "2026-12-29",
+        "mode": "distilled",
+        "notes": "Tightened AppDelegate/SceneDelegate globs and reframed wording for static review."
+      }
+    },
+    {
+      "name": "modernize-tests",
+      "languages": [
+        "swift"
+      ],
+      "path_patterns": [
+        "**/*Tests.swift",
+        "**/Tests/**/*.swift"
+      ],
+      "lenses": [
+        "tests-verification"
+      ],
+      "upstream": {
+        "kind": "local-dir",
+        "source_dir": "$AGENTS_SKILLS/xcode-skills/modernize-tests",
+        "source_sha256": "cfb7440d3ba7cbf7aa81d030c59123f9e03d2179acf039eb25401c2291711d5d",
+        "synced_at": "2026-12-29",
+        "mode": "adapted",
+        "notes": "Removed editing workflow and subagent fan-out instructions for read-only review.",
+        "sdk_version": "27.0"
+      }
+    }
+  ]
+}

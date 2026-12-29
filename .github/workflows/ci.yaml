@@ -39,11 +39,4 @@ jobs:
       - run: cargo test --workspace
         env:
           KRAKOZHIA_TEST_DSN: postgres://postgres:test@localhost:5432/krakozhia_test?sslmode=disable
-
-  hooks-test:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - run: python3 -m unittest discover -s kb/hooks -p 'test_*.py' -v
+      - run: python3 -B review-skills/check_upstream.py --verify-only

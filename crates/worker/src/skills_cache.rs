@@ -8,9 +8,9 @@ use std::time::{Duration, SystemTime};
 
 use krakozhia_artifacts::{
     ArtifactError, ArtifactKey, ArtifactStore, create_dir_all_private, extract_skills_bundle,
-    remove_read_only_tree,
+    remove_read_only_tree, write_file_atomic,
 };
-use krakozhia_protocol::skill::SkillsBundleManifest;
+use krakozhia_protocol::skill::{GLOBAL_RULES_FILE, SkillsBundleManifest, validate_global_rules};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -67,6 +67,7 @@ pub struct CachedSkillsBundle {
 #[derive(Clone)]
 pub struct SkillsBundleCache {
     root: PathBuf,
+    global_agents_path: Option<PathBuf>,
     state: Arc<Mutex<Option<CachedBundleState>>>,
     active_leases: Arc<Mutex<HashMap<String, usize>>>,
 }
@@ -76,9 +77,27 @@ impl SkillsBundleCache {
     pub fn new(work_root: &Path) -> Self {
         Self {
             root: work_root.join("_skills_bundle"),
+            global_agents_path: None,
             state: Arc::new(Mutex::new(None)),
             active_leases: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Creates a cache that also syncs root `GLOBAL_RULES.md` to `global_agents_path`.
+    pub fn with_global_agents_path(work_root: &Path, global_agents_path: PathBuf) -> Self {
+        Self {
+            root: work_root.join("_skills_bundle"),
+            global_agents_path: Some(global_agents_path),
+            state: Arc::new(Mutex::new(None)),
+            active_leases: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// Returns `<HOME>/.gemini/AGENTS.md` when `HOME` is set and non-empty.
+    pub fn default_global_agents_path() -> Option<PathBuf> {
+        std::env::var_os("HOME")
+            .filter(|home| !home.is_empty())
+            .map(|home| PathBuf::from(home).join(".gemini").join("AGENTS.md"))
     }
 
     fn acquire_lease(&self, name: &str) -> SkillsBundleLease {
@@ -101,6 +120,7 @@ impl SkillsBundleCache {
         let key = ArtifactKey::skills_bundle();
         let remote_etag = artifacts.head_etag(&key).await?;
         let Some(etag) = remote_etag else {
+            self.sync_global_rules(None).await?;
             return Ok(CachedSkillsBundle {
                 dir: self.root.clone(),
                 manifest: SkillsBundleManifest::default(),
@@ -123,6 +143,7 @@ impl SkillsBundleCache {
         if let Some(manifest) = cached_manifest {
             let check_dir = target_dir.clone();
             if tokio::task::spawn_blocking(move || check_dir.is_dir()).await? {
+                self.sync_global_rules(Some(&target_dir)).await?;
                 return Ok(CachedSkillsBundle {
                     dir: target_dir,
                     manifest,
@@ -136,6 +157,7 @@ impl SkillsBundleCache {
             tokio::task::spawn_blocking(move || read_cached_manifest(&check_target)).await??
         {
             self.store_cached(etag, manifest.clone());
+            self.sync_global_rules(Some(&target_dir)).await?;
             return Ok(CachedSkillsBundle {
                 dir: target_dir,
                 manifest,
@@ -181,6 +203,7 @@ impl SkillsBundleCache {
             .await??;
 
         self.store_cached(etag, manifest.clone());
+        self.sync_global_rules(Some(&target_dir)).await?;
         Ok(CachedSkillsBundle {
             dir: target_dir,
             manifest,
@@ -188,10 +211,55 @@ impl SkillsBundleCache {
         })
     }
 
+    async fn sync_global_rules(&self, bundle_dir: Option<&Path>) -> Result<(), WorkspaceError> {
+        let Some(target) = self.global_agents_path.clone() else {
+            return Ok(());
+        };
+        let owned_bundle = bundle_dir.map(Path::to_path_buf);
+        tokio::task::spawn_blocking(move || sync_global_agents_md(owned_bundle.as_deref(), &target))
+            .await?
+    }
+
     fn store_cached(&self, etag: String, manifest: SkillsBundleManifest) {
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         *guard = Some(CachedBundleState { etag, manifest });
     }
+}
+
+fn sync_global_agents_md(bundle_dir: Option<&Path>, target: &Path) -> Result<(), WorkspaceError> {
+    if let Ok(meta) = fs::symlink_metadata(target)
+        && meta.file_type().is_symlink()
+    {
+        tracing::warn!(
+            path = %target.display(),
+            "refusing to overwrite existing AGENTS.md symlink"
+        );
+        return Ok(());
+    }
+    let source = bundle_dir
+        .map(|dir| dir.join(GLOBAL_RULES_FILE))
+        .filter(|path| path.is_file());
+    let Some(src_path) = source else {
+        match fs::remove_file(target) {
+            Ok(()) => return Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(WorkspaceError::Io(err)),
+        }
+    };
+    let bytes = fs::read(&src_path)?;
+    validate_global_rules(&bytes)
+        .map_err(|err| WorkspaceError::Artifact(ArtifactError::InvalidPath(err.to_string())))?;
+    if target.is_file()
+        && let Ok(existing) = fs::read(target)
+        && existing == bytes
+    {
+        return Ok(());
+    }
+    if let Some(parent) = target.parent() {
+        create_dir_all_private(parent)?;
+    }
+    write_file_atomic(target, &bytes, 0o600, true)?;
+    Ok(())
 }
 
 fn read_cached_manifest(dir: &Path) -> Result<Option<SkillsBundleManifest>, WorkspaceError> {
@@ -320,5 +388,49 @@ mod tests {
             Duration::ZERO,
         );
         assert!(!leased.exists());
+    }
+
+    #[test]
+    fn sync_global_agents_md_writes_removes_and_preserves_symlinks() {
+        let tmp = TempDir::new().unwrap();
+        let bundle_v1 = tmp.path().join("bundle-v1");
+        let bundle_v2 = tmp.path().join("bundle-v2");
+        fs::create_dir_all(&bundle_v1).unwrap();
+        fs::create_dir_all(&bundle_v2).unwrap();
+        fs::write(bundle_v1.join(GLOBAL_RULES_FILE), "# Rules v1\n").unwrap();
+
+        let target = tmp.path().join(".gemini/AGENTS.md");
+        sync_global_agents_md(Some(&bundle_v1), &target).unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "# Rules v1\n");
+
+        fs::write(bundle_v1.join(GLOBAL_RULES_FILE), "# Rules v1 updated\n").unwrap();
+        sync_global_agents_md(Some(&bundle_v1), &target).unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "# Rules v1 updated\n");
+
+        // Bundle without GLOBAL_RULES.md removes regular target file.
+        sync_global_agents_md(Some(&bundle_v2), &target).unwrap();
+        assert!(!target.exists());
+
+        #[cfg(unix)]
+        {
+            let linked_src = tmp.path().join("host-agents.md");
+            fs::write(&linked_src, "# Host Rules\n").unwrap();
+            std::os::unix::fs::symlink(&linked_src, &target).unwrap();
+            sync_global_agents_md(Some(&bundle_v1), &target).unwrap();
+            assert!(
+                fs::symlink_metadata(&target)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+            assert_eq!(fs::read_to_string(&linked_src).unwrap(), "# Host Rules\n");
+            sync_global_agents_md(None, &target).unwrap();
+            assert!(
+                fs::symlink_metadata(&target)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+        }
     }
 }
