@@ -1,5 +1,6 @@
 //! Structural code search backed by streaming `ast-grep`.
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 use std::process::Stdio;
@@ -8,11 +9,14 @@ use std::time::Duration;
 use krakozhia_protocol::lang::normalize_language;
 use serde::Deserialize;
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, BufReader};
-use tokio::process::Command;
+use tokio::process::Child;
 use tokio::time::{Instant, timeout_at};
 
 use crate::error::LspServiceError;
-use crate::process::{ProcessGroupGuard, read_pipe_capped, terminate_and_wait};
+use crate::process::{
+    CappedPipeTask, PIPE_DRAIN_TIMEOUT, ProcessGroupGuard, spawn_in_process_group,
+    terminate_and_wait,
+};
 use crate::workspace::paths::to_repo_relative_posix_with_canon;
 
 const DEFAULT_MATCH_LIMIT: usize = 50;
@@ -78,22 +82,17 @@ pub(crate) async fn run_ast_search(
         .limit
         .unwrap_or(DEFAULT_MATCH_LIMIT)
         .clamp(1, MAX_MATCH_LIMIT);
-    let canon_root = fs::canonicalize(repo_dir).ok();
+    let canon_root = tokio::task::spawn_blocking({
+        let repo_dir = repo_dir.to_path_buf();
+        move || fs::canonicalize(repo_dir).ok()
+    })
+    .await
+    .ok()
+    .flatten();
 
-    let mut cmd = Command::new(ast_grep_bin);
-    cmd.args(&args)
-        .current_dir(repo_dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    #[cfg(unix)]
-    cmd.process_group(0);
-
-    let mut child = cmd
-        .spawn()
-        .map_err(|err| LspServiceError::Unavailable(format!("ast-grep unavailable: {err}")))?;
-    let mut pg_guard = ProcessGroupGuard::new(child.id());
+    let (mut child, mut pg_guard) =
+        spawn_in_process_group(ast_grep_bin, &args, repo_dir, &[], Stdio::null())
+            .map_err(|err| LspServiceError::Unavailable(format!("ast-grep unavailable: {err}")))?;
 
     let stdout = child
         .stdout
@@ -103,9 +102,10 @@ pub(crate) async fn run_ast_search(
         .stderr
         .take()
         .ok_or_else(|| LspServiceError::Internal("ast-grep stderr pipe missing".to_string()))?;
-    let mut stderr_task = tokio::spawn(read_pipe_capped(stderr, MAX_AST_GREP_STDERR_BYTES));
+    let stderr_task = CappedPipeTask::spawn(stderr, MAX_AST_GREP_STDERR_BYTES);
     let mut reader = BufReader::new(stdout);
     let mut line_buf = Vec::new();
+    let mut path_cache: HashMap<String, Option<String>> = HashMap::new();
     let mut matches = Vec::new();
     let mut truncated = false;
     let deadline = Instant::now() + req_timeout;
@@ -122,16 +122,14 @@ pub(crate) async fn run_ast_search(
         match read_res {
             Err(_) => {
                 drop(reader);
-                terminate_and_wait(&mut child, &mut pg_guard).await;
-                stderr_task.abort();
+                stop_ast_grep(&mut child, &mut pg_guard, stderr_task).await;
                 return Err(LspServiceError::Timeout(
                     "ast-grep search timed out".to_string(),
                 ));
             }
             Ok(Err(err)) => {
                 drop(reader);
-                terminate_and_wait(&mut child, &mut pg_guard).await;
-                stderr_task.abort();
+                stop_ast_grep(&mut child, &mut pg_guard, stderr_task).await;
                 return Err(LspServiceError::Internal(format!(
                     "ast-grep read failed: {err}"
                 )));
@@ -145,12 +143,20 @@ pub(crate) async fn run_ast_search(
                 let Ok(line) = std::str::from_utf8(&line_buf) else {
                     continue;
                 };
-                if let Some(item) = parse_ast_grep_line(line, repo_dir, canon_root.as_deref()) {
+                if let Some(raw) = parse_raw_ast_grep_line(line)
+                    && let Some(path) = resolve_match_path(
+                        &raw.file,
+                        repo_dir,
+                        canon_root.as_deref(),
+                        &mut path_cache,
+                    )
+                    .await
+                {
                     if matches.len() >= limit {
                         truncated = true;
                         break;
                     }
-                    matches.push(item);
+                    matches.push(build_ast_search_match(raw, path));
                 }
             }
         }
@@ -158,8 +164,7 @@ pub(crate) async fn run_ast_search(
 
     drop(reader);
     if truncated {
-        terminate_and_wait(&mut child, &mut pg_guard).await;
-        stderr_task.abort();
+        stop_ast_grep(&mut child, &mut pg_guard, stderr_task).await;
         return Ok(AstSearchOutput { matches, truncated });
     }
 
@@ -169,25 +174,17 @@ pub(crate) async fn run_ast_search(
             status.code()
         }
         Ok(Err(err)) => {
-            terminate_and_wait(&mut child, &mut pg_guard).await;
-            stderr_task.abort();
+            stop_ast_grep(&mut child, &mut pg_guard, stderr_task).await;
             return Err(err.into());
         }
         Err(_) => {
-            terminate_and_wait(&mut child, &mut pg_guard).await;
-            stderr_task.abort();
+            stop_ast_grep(&mut child, &mut pg_guard, stderr_task).await;
             return Err(LspServiceError::Timeout(
                 "ast-grep search timed out".to_string(),
             ));
         }
     };
-    let stderr_bytes = match tokio::time::timeout(Duration::from_secs(2), &mut stderr_task).await {
-        Ok(Ok(bytes)) => bytes,
-        _ => {
-            stderr_task.abort();
-            Vec::new()
-        }
-    };
+    let stderr_bytes = stderr_task.drain(PIPE_DRAIN_TIMEOUT).await.bytes;
 
     // ast-grep exits with code 1 when zero matches are found.
     if !matches!(exit_code, Some(0 | 1)) {
@@ -198,6 +195,52 @@ pub(crate) async fn run_ast_search(
         )));
     }
     Ok(AstSearchOutput { matches, truncated })
+}
+
+async fn stop_ast_grep(
+    child: &mut Child,
+    pg_guard: &mut ProcessGroupGuard,
+    stderr_task: CappedPipeTask,
+) {
+    terminate_and_wait(child, pg_guard).await;
+    stderr_task.abort();
+}
+
+async fn resolve_match_path(
+    raw_file: &str,
+    repo_dir: &Path,
+    canon_root: Option<&Path>,
+    cache: &mut HashMap<String, Option<String>>,
+) -> Option<String> {
+    if let Some(cached) = cache.get(raw_file) {
+        return cached.clone();
+    }
+    let trimmed = raw_file.trim();
+    let resolved = if trimmed.is_empty() {
+        None
+    } else if Path::new(trimmed).is_absolute() {
+        let repo_dir = repo_dir.to_path_buf();
+        let canon_root = canon_root.map(Path::to_path_buf);
+        let candidate = trimmed.to_string();
+        tokio::task::spawn_blocking(move || {
+            to_repo_relative_posix_with_canon(
+                &repo_dir,
+                canon_root.as_deref(),
+                Path::new(&candidate),
+            )
+        })
+        .await
+        .ok()
+        .flatten()
+    } else {
+        let mut rel = trimmed;
+        while let Some(rest) = rel.strip_prefix("./") {
+            rel = rest;
+        }
+        to_repo_relative_posix_with_canon(repo_dir, canon_root, Path::new(rel))
+    };
+    cache.insert(raw_file.to_string(), resolved.clone());
+    resolved
 }
 
 fn build_ast_grep_args(
@@ -276,30 +319,48 @@ fn validate_glob(raw: &str) -> Result<String, LspServiceError> {
     Ok(trimmed.to_string())
 }
 
-fn parse_ast_grep_line(
-    line: &str,
-    repo_dir: &Path,
-    canon_root: Option<&Path>,
-) -> Option<AstSearchMatch> {
+fn parse_raw_ast_grep_line(line: &str) -> Option<RawAstGrepMatch> {
     let trimmed = line.trim();
     if trimmed.is_empty() {
         return None;
     }
-    let raw = serde_json::from_str::<RawAstGrepMatch>(trimmed).ok()?;
-    let path = to_repo_relative_posix_with_canon(repo_dir, canon_root, Path::new(&raw.file))?;
-    Some(AstSearchMatch {
+    serde_json::from_str::<RawAstGrepMatch>(trimmed).ok()
+}
+
+fn build_ast_search_match(raw: RawAstGrepMatch, path: String) -> AstSearchMatch {
+    AstSearchMatch {
         path,
         line: raw.range.start.line.saturating_add(1),
         column: raw.range.start.column.saturating_add(1),
         end_line: raw.range.end.line.saturating_add(1),
         end_column: raw.range.end.column.saturating_add(1),
         text: krakozhia_protocol::truncate_utf8(&raw.text, 512).to_string(),
-    })
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use tempfile::TempDir;
+
     use super::*;
+
+    fn write_script(dir: &Path, name: &str, body: &str) -> String {
+        let path = dir.join(name);
+        fs::write(&path, body).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    fn test_query(limit: Option<usize>) -> AstSearchQuery {
+        AstSearchQuery {
+            pattern: "foo($A)".to_string(),
+            language: "rust".to_string(),
+            path_glob: None,
+            limit,
+        }
+    }
 
     #[test]
     fn ast_grep_validation_and_line_parsing_work() {
@@ -326,11 +387,108 @@ mod tests {
         assert!(validate_glob("/etc/**").is_err());
 
         let line = r#"{"text":"foo(1)","range":{"start":{"line":4,"column":2},"end":{"line":4,"column":8}},"file":"src/lib.rs"}"#;
-        let parsed = parse_ast_grep_line(line, Path::new("/tmp/repo"), None).unwrap();
+        let raw = parse_raw_ast_grep_line(line).unwrap();
+        let path =
+            to_repo_relative_posix_with_canon(Path::new("/tmp/repo"), None, Path::new(&raw.file))
+                .unwrap();
+        let parsed = build_ast_search_match(raw, path);
         assert_eq!(parsed.path, "src/lib.rs");
         assert_eq!(parsed.line, 5);
         assert_eq!(parsed.column, 3);
         assert_eq!(parsed.end_line, 5);
         assert_eq!(parsed.end_column, 9);
+    }
+
+    #[tokio::test]
+    async fn run_ast_search_handles_early_stop_oversized_line_timeout_and_exit_codes() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(repo.join("src")).unwrap();
+        fs::write(repo.join("src/lib.rs"), "fn foo() {}\n").unwrap();
+
+        let early_stop_bin = write_script(
+            tmp.path(),
+            "early-stop.sh",
+            "#!/bin/sh\n\
+             printf '%s\\n' '{\"text\":\"foo(1)\",\"range\":{\"start\":{\"line\":0,\"column\":0},\"end\":{\"line\":0,\"column\":6}},\"file\":\"./src/lib.rs\"}'\n\
+             printf '%s\\n' '{\"text\":\"foo(2)\",\"range\":{\"start\":{\"line\":1,\"column\":0},\"end\":{\"line\":1,\"column\":6}},\"file\":\"./src/lib.rs\"}'\n\
+             printf '%s\\n' '{\"text\":\"foo(3)\",\"range\":{\"start\":{\"line\":2,\"column\":0},\"end\":{\"line\":2,\"column\":6}},\"file\":\"./src/lib.rs\"}'\n\
+             sleep 30\n",
+        );
+        let early = run_ast_search(
+            &early_stop_bin,
+            &repo,
+            &test_query(Some(2)),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        assert_eq!(early.matches.len(), 2);
+        assert!(early.truncated);
+        assert_eq!(early.matches[0].path, "src/lib.rs");
+
+        let huge_line = "x".repeat(MAX_AST_GREP_LINE_BYTES + 16);
+        let oversized_path = tmp.path().join("oversized.sh");
+        let oversized_body = format!(
+            "#!/bin/sh\n\
+             printf '%s\\n' '{{\"text\":\"foo(1)\",\"range\":{{\"start\":{{\"line\":0,\"column\":0}},\"end\":{{\"line\":0,\"column\":6}}}},\"file\":\"src/lib.rs\"}}'\n\
+             printf '%s\\n' '{huge_line}'\n"
+        );
+        fs::write(&oversized_path, oversized_body).unwrap();
+        fs::set_permissions(&oversized_path, fs::Permissions::from_mode(0o755)).unwrap();
+        let oversized = run_ast_search(
+            &oversized_path.to_string_lossy(),
+            &repo,
+            &test_query(Some(10)),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        assert_eq!(oversized.matches.len(), 1);
+        assert!(oversized.truncated);
+
+        let timeout_bin = write_script(tmp.path(), "timeout.sh", "#!/bin/sh\nsleep 30\n");
+        let timeout_res = run_ast_search(
+            &timeout_bin,
+            &repo,
+            &test_query(Some(10)),
+            Duration::from_millis(150),
+        )
+        .await;
+        assert!(matches!(timeout_res, Err(LspServiceError::Timeout(_))));
+
+        let no_match_bin = write_script(tmp.path(), "nomatch.sh", "#!/bin/sh\nexit 1\n");
+        let empty = run_ast_search(
+            &no_match_bin,
+            &repo,
+            &test_query(Some(10)),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        assert!(empty.matches.is_empty());
+        assert!(!empty.truncated);
+
+        let fail_bin = write_script(
+            tmp.path(),
+            "fail.sh",
+            "#!/bin/sh\nprintf 'bad pattern syntax\\n' >&2\nexit 2\n",
+        );
+        let fail_res = run_ast_search(
+            &fail_bin,
+            &repo,
+            &test_query(Some(10)),
+            Duration::from_secs(2),
+        )
+        .await;
+        match fail_res {
+            Err(LspServiceError::InvalidArgument(msg)) => {
+                assert!(
+                    msg.contains("bad pattern syntax"),
+                    "unexpected error: {msg}"
+                );
+            }
+            other => panic!("expected InvalidArgument, got {other:?}"),
+        }
     }
 }

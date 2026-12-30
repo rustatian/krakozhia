@@ -25,8 +25,8 @@ use tokio::sync::{Mutex, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
 
 use self::compile_db::ensure_compile_commands;
 use self::eviction::{
-    EvictionCandidate, disk_usage_pct, next_trash_path, scan_existing_workspaces,
-    select_next_eviction_target,
+    EvictionCandidate, disk_usage_pct, next_trash_path, probe_compile_db_dir,
+    scan_existing_workspaces, select_next_eviction_target,
 };
 use crate::config::LspConfig;
 use crate::diagnostics::run_static_diagnostics;
@@ -56,7 +56,12 @@ pub(crate) struct WorkspaceEntry {
 }
 
 impl WorkspaceEntry {
-    fn new(review_id: String, ws_dir: PathBuf, last_used_epoch_secs: i64) -> Self {
+    fn new(
+        review_id: String,
+        ws_dir: PathBuf,
+        last_used_epoch_secs: i64,
+        compile_db_dir: Option<PathBuf>,
+    ) -> Self {
         let repo_dir = ws_dir.join("repo");
         Self {
             review_id,
@@ -65,7 +70,7 @@ impl WorkspaceEntry {
             lifecycle: Arc::new(RwLock::new(())),
             lsp_sessions: Mutex::new(HashMap::new()),
             session_start_locks: Mutex::new(HashMap::new()),
-            compile_db_dir: RwLock::new(None),
+            compile_db_dir: RwLock::new(compile_db_dir),
             last_used_epoch_secs: AtomicI64::new(last_used_epoch_secs),
         }
     }
@@ -109,6 +114,18 @@ struct ReconcileInput<'a> {
     compile_db_dir: Option<&'a Path>,
 }
 
+struct DetachedWorkspace {
+    sessions: Vec<Arc<LspSession>>,
+    trash_path: Option<PathBuf>,
+    removed_on_disk: bool,
+}
+
+enum TrashMoveResult {
+    Missing,
+    Moved(PathBuf),
+    RenameFailed,
+}
+
 /// Shared manager owning all cached workspaces and their child LSP server pools.
 #[derive(Clone)]
 pub struct WorkspaceManager {
@@ -129,25 +146,33 @@ impl WorkspaceManager {
         }
     }
 
-    /// Indexes pre-restart workspace directories and deletes leftover `.trash-*` trees.
+    /// Indexes pre-restart workspaces immediately and removes leftover `.trash-*` trees asynchronously.
     pub async fn load_existing_workspaces(&self) {
         let workspaces_dir = self.cfg.workspaces_dir();
-        let discovered =
+        let scanned =
             tokio::task::spawn_blocking(move || scan_existing_workspaces(&workspaces_dir))
                 .await
                 .unwrap_or_default();
-        if discovered.is_empty() {
-            return;
+        if !scanned.workspaces.is_empty() {
+            let mut map = self.workspaces.write().await;
+            for item in scanned.workspaces {
+                map.entry(item.review_id.clone()).or_insert_with(|| {
+                    let ws_dir = self.cfg.workspaces_dir().join(&item.review_id);
+                    Arc::new(WorkspaceEntry::new(
+                        item.review_id,
+                        ws_dir,
+                        item.last_used_epoch_secs,
+                        item.compile_db_dir,
+                    ))
+                });
+            }
         }
-        let mut map = self.workspaces.write().await;
-        for item in discovered {
-            map.entry(item.review_id.clone()).or_insert_with(|| {
-                let ws_dir = self.cfg.workspaces_dir().join(&item.review_id);
-                Arc::new(WorkspaceEntry::new(
-                    item.review_id,
-                    ws_dir,
-                    item.last_used_epoch_secs,
-                ))
+        if !scanned.trash_dirs.is_empty() {
+            let trash_dirs = scanned.trash_dirs;
+            tokio::task::spawn_blocking(move || {
+                for dir in trash_dirs {
+                    remove_read_only_tree(&dir);
+                }
             });
         }
     }
@@ -203,10 +228,9 @@ impl WorkspaceManager {
             .map_err(|err| LspServiceError::Internal(format!("workspace mkdir failed: {err}")))??;
 
         let archive_bytes = self.artifacts.get_bytes(&snapshot_key).await?;
-        self.evict_if_needed(&req.review_id).await;
-
         let (entry, _write_guard) = self.acquire_workspace_write(&req.review_id).await;
         entry.touch();
+        self.evict_if_needed(&req.review_id).await;
 
         let ws_dir_init = entry.ws_dir.clone();
         let managed_path = entry.ws_dir.join(MANAGED_FILES_NAME);
@@ -331,18 +355,11 @@ impl WorkspaceManager {
         }
 
         let (entry, write_guard) = self.acquire_workspace_write(review_id).await;
-        let (sessions, trash_path) = self.detach_workspace(&entry).await;
+        let detached = self.detach_workspace(&entry).await;
         drop(write_guard);
 
-        for session in sessions {
-            session.shutdown().await;
-        }
-        let mut removed = true;
-        if let Some(trash_dir) = trash_path {
-            let _ = tokio::task::spawn_blocking(move || remove_read_only_tree(&trash_dir)).await;
-        } else {
-            removed = entry.ws_dir.exists();
-        }
+        let removed = detached.removed_on_disk;
+        finish_detached(detached).await;
         Ok(LspWorkspaceDeleteResponse {
             workspace_id: review_id.to_string(),
             removed,
@@ -392,14 +409,7 @@ impl WorkspaceManager {
                 if !valid {
                     return None;
                 }
-                let db_dir = if ws_dir.join("repo/compile_commands.json").is_file() {
-                    Some(ws_dir.join("repo"))
-                } else if ws_dir.join("meta/compile_commands.json").is_file() {
-                    Some(ws_dir.join("meta"))
-                } else {
-                    None
-                };
-                Some(db_dir)
+                Some(probe_compile_db_dir(&ws_dir))
             }
         })
         .await
@@ -671,36 +681,63 @@ impl WorkspaceManager {
         }
     }
 
-    async fn detach_workspace(
-        &self,
-        entry: &Arc<WorkspaceEntry>,
-    ) -> (Vec<Arc<LspSession>>, Option<PathBuf>) {
-        {
-            let mut map = self.workspaces.write().await;
-            if map
-                .get(&entry.review_id)
-                .is_some_and(|cur| Arc::ptr_eq(cur, entry))
-            {
-                map.remove(&entry.review_id);
-            }
-        }
+    async fn detach_workspace(&self, entry: &Arc<WorkspaceEntry>) -> DetachedWorkspace {
         let sessions = entry.drain_sessions().await;
         let ws_dir = entry.ws_dir.clone();
         let trash_dir = next_trash_path(&self.cfg.workspaces_dir(), &entry.review_id);
-        let moved = tokio::task::spawn_blocking(move || {
-            if !ws_dir.exists() {
-                return None;
-            }
-            if fs::rename(&ws_dir, &trash_dir).is_ok() {
-                Some(trash_dir)
-            } else {
-                Some(ws_dir)
+        let move_res = tokio::task::spawn_blocking({
+            let ws_dir = ws_dir.clone();
+            move || {
+                if !ws_dir.exists() {
+                    return TrashMoveResult::Missing;
+                }
+                if fs::rename(&ws_dir, &trash_dir).is_ok() {
+                    TrashMoveResult::Moved(trash_dir)
+                } else {
+                    TrashMoveResult::RenameFailed
+                }
             }
         })
         .await
-        .ok()
-        .flatten();
-        (sessions, moved)
+        .unwrap_or(TrashMoveResult::RenameFailed);
+
+        let detached = match move_res {
+            TrashMoveResult::Missing => DetachedWorkspace {
+                sessions,
+                trash_path: None,
+                removed_on_disk: false,
+            },
+            TrashMoveResult::Moved(trash_dir) => DetachedWorkspace {
+                sessions,
+                trash_path: Some(trash_dir),
+                removed_on_disk: true,
+            },
+            TrashMoveResult::RenameFailed => {
+                for session in sessions {
+                    session.shutdown().await;
+                }
+                let removed = tokio::task::spawn_blocking(move || {
+                    remove_read_only_tree(&ws_dir);
+                    !ws_dir.exists()
+                })
+                .await
+                .unwrap_or(false);
+                DetachedWorkspace {
+                    sessions: Vec::new(),
+                    trash_path: None,
+                    removed_on_disk: removed,
+                }
+            }
+        };
+
+        let mut map = self.workspaces.write().await;
+        if map
+            .get(&entry.review_id)
+            .is_some_and(|cur| Arc::ptr_eq(cur, entry))
+        {
+            map.remove(&entry.review_id);
+        }
+        detached
     }
 
     async fn get_or_insert_entry(&self, review_id: &str) -> Arc<WorkspaceEntry> {
@@ -712,6 +749,7 @@ impl WorkspaceManager {
                     review_id.to_string(),
                     ws_dir,
                     Utc::now().timestamp(),
+                    None,
                 ))
             })
             .clone()
@@ -762,17 +800,19 @@ impl WorkspaceManager {
             if !still_current {
                 continue;
             }
-            let (sessions, trash_path) = self.detach_workspace(&entry).await;
+            let detached = self.detach_workspace(&entry).await;
             drop(write_guard);
-
-            for session in sessions {
-                session.shutdown().await;
-            }
-            if let Some(trash_dir) = trash_path {
-                let _ =
-                    tokio::task::spawn_blocking(move || remove_read_only_tree(&trash_dir)).await;
-            }
+            finish_detached(detached).await;
         }
+    }
+}
+
+async fn finish_detached(detached: DetachedWorkspace) {
+    for session in detached.sessions {
+        session.shutdown().await;
+    }
+    if let Some(trash_dir) = detached.trash_path {
+        let _ = tokio::task::spawn_blocking(move || remove_read_only_tree(&trash_dir)).await;
     }
 }
 
@@ -807,4 +847,58 @@ fn save_managed_files(
         .map_err(|err| LspServiceError::Internal(format!("managed_files encode failed: {err}")))?;
     write_file_atomic(managed_path, &encoded, 0o600, true)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn load_existing_workspaces_populates_compile_db_and_cleans_trash_in_background() {
+        let tmp = TempDir::new().unwrap();
+        let ws_dir = tmp.path().join("workspaces/rev_c");
+        fs::create_dir_all(ws_dir.join("repo")).unwrap();
+        fs::create_dir_all(ws_dir.join("meta")).unwrap();
+        fs::write(ws_dir.join("repo/a.c"), "int main(void) { return 0; }\n").unwrap();
+        fs::write(ws_dir.join("managed_files.json"), "[\"a.c\"]").unwrap();
+        fs::write(ws_dir.join("meta/compile_commands.json"), "[]").unwrap();
+
+        let trash_dir = tmp.path().join("workspaces/.trash-stale");
+        fs::create_dir_all(&trash_dir).unwrap();
+        fs::write(trash_dir.join("leftover"), "x").unwrap();
+
+        let cfg = LspConfig::from_lookup(|k| match k {
+            "KRAKOZHIA_LSP_CACHE_DIR" => Some(tmp.path().to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .unwrap();
+        let manager = WorkspaceManager::new(
+            ArtifactStore::in_memory(),
+            cfg,
+            Arc::new(MetricsRegistry::new()),
+        );
+        manager.load_existing_workspaces().await;
+
+        let entry = manager
+            .workspaces
+            .read()
+            .await
+            .get("rev_c")
+            .cloned()
+            .unwrap();
+        assert_eq!(
+            *entry.compile_db_dir.read().await,
+            Some(ws_dir.join("meta"))
+        );
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while trash_dir.exists() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!trash_dir.exists());
+    }
 }

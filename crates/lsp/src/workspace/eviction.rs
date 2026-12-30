@@ -5,7 +5,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use krakozhia_artifacts::remove_read_only_tree;
 use krakozhia_protocol::error::validate_review_id;
 
 const TRASH_PREFIX: &str = ".trash-";
@@ -15,6 +14,30 @@ static TRASH_SEQ: AtomicU64 = AtomicU64::new(1);
 pub(super) struct EvictionCandidate {
     pub review_id: String,
     pub last_used_epoch_secs: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct DiscoveredWorkspace {
+    pub review_id: String,
+    pub last_used_epoch_secs: i64,
+    pub compile_db_dir: Option<PathBuf>,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct ScannedWorkspaces {
+    pub workspaces: Vec<DiscoveredWorkspace>,
+    pub trash_dirs: Vec<PathBuf>,
+}
+
+/// Returns the `compile_commands.json` directory for `ws_dir`, preferring `repo/` over `meta/`.
+pub(super) fn probe_compile_db_dir(ws_dir: &Path) -> Option<PathBuf> {
+    if ws_dir.join("repo/compile_commands.json").is_file() {
+        Some(ws_dir.join("repo"))
+    } else if ws_dir.join("meta/compile_commands.json").is_file() {
+        Some(ws_dir.join("meta"))
+    } else {
+        None
+    }
 }
 
 /// Returns a unique sibling trash directory path inside `workspaces_dir`.
@@ -29,12 +52,12 @@ pub(super) fn next_trash_path(workspaces_dir: &Path, review_id: &str) -> PathBuf
     ))
 }
 
-/// Removes leftover `.trash-*` directories and discovers existing valid workspaces on disk.
-pub(super) fn scan_existing_workspaces(workspaces_dir: &Path) -> Vec<EvictionCandidate> {
+/// Collects leftover `.trash-*` directories and discovers existing valid workspaces on disk.
+pub(super) fn scan_existing_workspaces(workspaces_dir: &Path) -> ScannedWorkspaces {
     let Ok(entries) = fs::read_dir(workspaces_dir) else {
-        return Vec::new();
+        return ScannedWorkspaces::default();
     };
-    let mut found = Vec::new();
+    let mut scanned = ScannedWorkspaces::default();
     for entry in entries.flatten() {
         let path = entry.path();
         let Ok(ft) = entry.file_type() else {
@@ -48,7 +71,7 @@ pub(super) fn scan_existing_workspaces(workspaces_dir: &Path) -> Vec<EvictionCan
             continue;
         };
         if name_str.starts_with(TRASH_PREFIX) {
-            remove_read_only_tree(&path);
+            scanned.trash_dirs.push(path);
             continue;
         }
         if validate_review_id(name_str).is_err() {
@@ -62,12 +85,13 @@ pub(super) fn scan_existing_workspaces(workspaces_dir: &Path) -> Vec<EvictionCan
             .ok()
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map_or(0, |d| d.as_secs() as i64);
-        found.push(EvictionCandidate {
+        scanned.workspaces.push(DiscoveredWorkspace {
             review_id: name_str.to_string(),
             last_used_epoch_secs: mtime_secs,
+            compile_db_dir: probe_compile_db_dir(&path),
         });
     }
-    found
+    scanned
 }
 
 pub(super) fn select_next_eviction_target(
@@ -152,5 +176,74 @@ mod tests {
             select_next_eviction_target(&candidates[..1], "rev_active", 1, Some(95), 80, 1),
             None
         );
+    }
+
+    #[test]
+    fn scan_existing_workspaces_filters_invalid_dirs_probes_compile_db_and_collects_trash() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Duration;
+
+        use tempfile::TempDir;
+
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+
+        let make_ws = |id: &str, mtime_secs: u64, db_rel: Option<&str>| {
+            let ws = root.join(id);
+            fs::create_dir_all(ws.join("repo")).unwrap();
+            let managed = ws.join("managed_files.json");
+            fs::write(&managed, "[]").unwrap();
+            let fh = fs::OpenOptions::new().write(true).open(&managed).unwrap();
+            fh.set_modified(UNIX_EPOCH + Duration::from_secs(mtime_secs))
+                .unwrap();
+            if let Some(rel) = db_rel {
+                let db = ws.join(rel);
+                fs::create_dir_all(db.parent().unwrap()).unwrap();
+                fs::write(db, "[]").unwrap();
+            }
+            ws
+        };
+
+        let ws_repo_db = make_ws("rev_repo_db", 100, Some("repo/compile_commands.json"));
+        let ws_meta_db = make_ws("rev_meta_db", 200, Some("meta/compile_commands.json"));
+        let _ws_no_db = make_ws("rev_no_db", 300, None);
+
+        let trash = root.join(".trash-old");
+        fs::create_dir_all(&trash).unwrap();
+        fs::write(trash.join("f"), "x").unwrap();
+        fs::set_permissions(&trash, fs::Permissions::from_mode(0o500)).unwrap();
+
+        fs::create_dir_all(root.join("-bad/repo")).unwrap();
+        fs::write(root.join("-bad/managed_files.json"), "[]").unwrap();
+        fs::create_dir_all(root.join("rev_partial/repo")).unwrap();
+        fs::write(root.join("plain-file"), "ignored").unwrap();
+
+        let mut scanned = scan_existing_workspaces(root);
+        scanned
+            .workspaces
+            .sort_by(|a, b| a.review_id.cmp(&b.review_id));
+        assert_eq!(scanned.trash_dirs, vec![trash.clone()]);
+        assert_eq!(
+            scanned.workspaces,
+            vec![
+                DiscoveredWorkspace {
+                    review_id: "rev_meta_db".to_string(),
+                    last_used_epoch_secs: 200,
+                    compile_db_dir: Some(ws_meta_db.join("meta")),
+                },
+                DiscoveredWorkspace {
+                    review_id: "rev_no_db".to_string(),
+                    last_used_epoch_secs: 300,
+                    compile_db_dir: None,
+                },
+                DiscoveredWorkspace {
+                    review_id: "rev_repo_db".to_string(),
+                    last_used_epoch_secs: 100,
+                    compile_db_dir: Some(ws_repo_db.join("repo")),
+                },
+            ]
+        );
+        // Restore permissions so TempDir cleans up cleanly.
+        fs::set_permissions(&trash, fs::Permissions::from_mode(0o700)).unwrap();
     }
 }

@@ -1,6 +1,7 @@
 //! Structured, zero-regex diagnostic parsers for compiler and linter outputs.
 
-use std::collections::BTreeMap;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use krakozhia_artifacts::validate_relative_path;
@@ -20,29 +21,64 @@ struct SplitDiagnosticBody<'a> {
     message: &'a str,
 }
 
-fn normalize_path(
-    base_dir: &Path,
-    repo_dir: &Path,
-    canon_repo: Option<&Path>,
-    raw: &str,
-) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
+struct PathNormalizer<'a> {
+    base_dir: &'a Path,
+    repo_dir: &'a Path,
+    canon_repo: Option<&'a Path>,
+    cache: HashMap<String, Option<String>>,
+}
+
+impl<'a> PathNormalizer<'a> {
+    fn new(base_dir: &'a Path, repo_dir: &'a Path, canon_repo: Option<&'a Path>) -> Self {
+        Self {
+            base_dir,
+            repo_dir,
+            canon_repo,
+            cache: HashMap::new(),
+        }
     }
-    let path = Path::new(trimmed);
-    if path.is_absolute() {
-        return to_repo_relative_posix_with_canon(repo_dir, canon_repo, path);
+
+    fn repo_only(repo_dir: &'a Path, canon_repo: Option<&'a Path>) -> Self {
+        Self::new(repo_dir, repo_dir, canon_repo)
     }
-    let mut normalized = trimmed.replace('\\', "/");
-    while let Some(rest) = normalized.strip_prefix("./") {
-        normalized = rest.to_string();
+
+    fn normalize(&mut self, raw: &str) -> Option<String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Some(cached) = self.cache.get(trimmed) {
+            return cached.clone();
+        }
+        let resolved = self.resolve_uncached(trimmed);
+        self.cache.insert(trimmed.to_string(), resolved.clone());
+        resolved
     }
-    let clean = validate_relative_path(&normalized).ok()?;
-    if base_dir == repo_dir {
-        return Some(clean);
+
+    fn resolve_uncached(&self, trimmed: &str) -> Option<String> {
+        let path = Path::new(trimmed);
+        if path.is_absolute() {
+            return to_repo_relative_posix_with_canon(self.repo_dir, self.canon_repo, path);
+        }
+        let normalized: Cow<'_, str> = if trimmed.contains('\\') {
+            Cow::Owned(trimmed.replace('\\', "/"))
+        } else {
+            Cow::Borrowed(trimmed)
+        };
+        let mut rel = normalized.as_ref();
+        while let Some(rest) = rel.strip_prefix("./") {
+            rel = rest;
+        }
+        let clean = validate_relative_path(rel).ok()?;
+        if self.base_dir == self.repo_dir {
+            return Some(clean);
+        }
+        to_repo_relative_posix_with_canon(
+            self.repo_dir,
+            self.canon_repo,
+            &self.base_dir.join(clean),
+        )
     }
-    to_repo_relative_posix_with_canon(repo_dir, canon_repo, &base_dir.join(clean))
 }
 
 fn clean_msg(raw: &str) -> String {
@@ -84,6 +120,7 @@ pub(crate) fn parse_cargo_clippy_json(
         is_primary: bool,
     }
 
+    let mut norm = PathNormalizer::new(base_dir, repo_dir, canon_repo);
     let mut out = Vec::new();
     for line in stdout.lines() {
         let Ok(event) = serde_json::from_str::<CargoEvent>(line) else {
@@ -108,7 +145,7 @@ pub(crate) fn parse_cargo_clippy_json(
         let Some(span) = span else {
             continue;
         };
-        let Some(path) = normalize_path(base_dir, repo_dir, canon_repo, &span.file_name) else {
+        let Some(path) = norm.normalize(&span.file_name) else {
             continue;
         };
         out.push(StaticDiagnostic {
@@ -160,11 +197,12 @@ pub(crate) fn parse_golangci_lint_json(
     let Ok(report) = serde_json::from_str::<Report>(stdout.trim()) else {
         return Vec::new();
     };
+    let mut norm = PathNormalizer::new(base_dir, repo_dir, canon_repo);
     report
         .issues
         .into_iter()
         .filter_map(|issue| {
-            let path = normalize_path(base_dir, repo_dir, canon_repo, &issue.pos.filename)?;
+            let path = norm.normalize(&issue.pos.filename)?;
             let severity = match issue.severity.as_str() {
                 s if s.eq_ignore_ascii_case("error") => StaticDiagnosticSeverity::Error,
                 s if s.eq_ignore_ascii_case("info") => StaticDiagnosticSeverity::Info,
@@ -199,6 +237,7 @@ pub(crate) fn parse_go_vet_json(
         message: String,
     }
 
+    let mut norm = PathNormalizer::new(base_dir, repo_dir, canon_repo);
     let mut out = Vec::new();
     let mut rest = stdout;
     while let Some(brace_idx) = rest.find('{') {
@@ -212,9 +251,7 @@ pub(crate) fn parse_go_vet_json(
                     for (analyzer, issues) in analyzers {
                         for issue in issues {
                             let loc = split_path_line_col(&issue.posn);
-                            let Some(path) =
-                                normalize_path(base_dir, repo_dir, canon_repo, loc.path)
-                            else {
+                            let Some(path) = norm.normalize(loc.path) else {
                                 continue;
                             };
                             out.push(StaticDiagnostic {
@@ -246,6 +283,7 @@ pub(crate) fn parse_tsc_output(
     repo_dir: &Path,
     canon_repo: Option<&Path>,
 ) -> Vec<StaticDiagnostic> {
+    let mut norm = PathNormalizer::new(base_dir, repo_dir, canon_repo);
     let mut out = Vec::new();
     for line in stdout.lines() {
         let Some((head, rest)) = line.split_once("): ") else {
@@ -267,7 +305,7 @@ pub(crate) fn parse_tsc_output(
         } else {
             continue;
         };
-        let Some(path) = normalize_path(base_dir, repo_dir, canon_repo, raw_path) else {
+        let Some(path) = norm.normalize(raw_path) else {
             continue;
         };
         let (code, message) = after_level
@@ -324,11 +362,12 @@ pub(crate) fn parse_oxlint_json(
     let Ok(report) = serde_json::from_str::<Report>(stdout.trim()) else {
         return Vec::new();
     };
+    let mut norm = PathNormalizer::repo_only(repo_dir, canon_repo);
     report
         .diagnostics
         .into_iter()
         .filter_map(|d| {
-            let path = normalize_path(repo_dir, repo_dir, canon_repo, &d.filename)?;
+            let path = norm.normalize(&d.filename)?;
             let severity = match d.severity.as_str() {
                 s if s.eq_ignore_ascii_case("error") => StaticDiagnosticSeverity::Error,
                 s if s.eq_ignore_ascii_case("info") || s.eq_ignore_ascii_case("advice") => {
@@ -378,6 +417,7 @@ fn parse_colon_diagnostics(
     canon_repo: Option<&Path>,
     trailing_bracket_code: bool,
 ) -> Vec<StaticDiagnostic> {
+    let mut norm = PathNormalizer::repo_only(repo_dir, canon_repo);
     let mut out = Vec::new();
     for line in output.lines() {
         let (severity, marker) = if line.contains(": error: ") {
@@ -394,7 +434,7 @@ fn parse_colon_diagnostics(
         if loc.line <= 0 {
             continue;
         }
-        let Some(path) = normalize_path(repo_dir, repo_dir, canon_repo, loc.path) else {
+        let Some(path) = norm.normalize(loc.path) else {
             continue;
         };
         let split = if trailing_bracket_code {
@@ -440,10 +480,11 @@ pub(crate) fn parse_ruff_json(
     let Ok(items) = serde_json::from_str::<Vec<RuffIssue>>(stdout.trim()) else {
         return Vec::new();
     };
+    let mut norm = PathNormalizer::repo_only(repo_dir, canon_repo);
     items
         .into_iter()
         .filter_map(|item| {
-            let path = normalize_path(repo_dir, repo_dir, canon_repo, &item.filename)?;
+            let path = norm.normalize(&item.filename)?;
             let severity = match item.severity.as_str() {
                 s if s.eq_ignore_ascii_case("error") => StaticDiagnosticSeverity::Error,
                 s if s.eq_ignore_ascii_case("info") => StaticDiagnosticSeverity::Info,
@@ -486,11 +527,12 @@ pub(crate) fn parse_shellcheck_json(
     let Ok(report) = serde_json::from_str::<Report>(stdout.trim()) else {
         return Vec::new();
     };
+    let mut norm = PathNormalizer::repo_only(repo_dir, canon_repo);
     report
         .comments
         .into_iter()
         .filter_map(|c| {
-            let path = normalize_path(repo_dir, repo_dir, canon_repo, &c.file)?;
+            let path = norm.normalize(&c.file)?;
             let severity = match c.level.as_str() {
                 "error" => StaticDiagnosticSeverity::Error,
                 "info" | "style" => StaticDiagnosticSeverity::Info,
@@ -528,10 +570,11 @@ pub(crate) fn parse_actionlint_json(
     let Ok(items) = serde_json::from_str::<Vec<Item>>(stdout.trim()) else {
         return Vec::new();
     };
+    let mut norm = PathNormalizer::repo_only(repo_dir, canon_repo);
     items
         .into_iter()
         .filter_map(|item| {
-            let path = normalize_path(repo_dir, repo_dir, canon_repo, &item.filepath)?;
+            let path = norm.normalize(&item.filepath)?;
             Some(StaticDiagnostic {
                 tool: "actionlint".to_string(),
                 severity: StaticDiagnosticSeverity::Warning,
@@ -571,6 +614,7 @@ pub(crate) fn parse_kubeconform_json(
     let Ok(report) = serde_json::from_str::<Report>(stdout.trim()) else {
         return Vec::new();
     };
+    let mut norm = PathNormalizer::repo_only(repo_dir, canon_repo);
     report
         .resources
         .into_iter()
@@ -584,7 +628,7 @@ pub(crate) fn parse_kubeconform_json(
             )
         })
         .filter_map(|r| {
-            let path = normalize_path(repo_dir, repo_dir, canon_repo, &r.filename)?;
+            let path = norm.normalize(&r.filename)?;
             let code = if !r.kind.is_empty() && !r.name.is_empty() {
                 format!("{}/{}", r.kind, r.name)
             } else {
@@ -622,10 +666,11 @@ pub(crate) fn parse_hadolint_json(
     let Ok(items) = serde_json::from_str::<Vec<Item>>(stdout.trim()) else {
         return Vec::new();
     };
+    let mut norm = PathNormalizer::repo_only(repo_dir, canon_repo);
     items
         .into_iter()
         .filter_map(|item| {
-            let path = normalize_path(repo_dir, repo_dir, canon_repo, &item.file)?;
+            let path = norm.normalize(&item.file)?;
             let severity = match item.level.as_str() {
                 "error" => StaticDiagnosticSeverity::Error,
                 "info" | "style" => StaticDiagnosticSeverity::Info,
@@ -791,5 +836,20 @@ mod tests {
         let h = parse_hadolint_json(hl, root, None);
         assert_eq!(h.len(), 1);
         assert_eq!(h[0].path, "Dockerfile");
+
+        let mut norm = PathNormalizer::repo_only(root, None);
+        assert_eq!(
+            norm.normalize("././src\\lib.rs"),
+            Some("src/lib.rs".to_string())
+        );
+        assert_eq!(
+            norm.normalize("/work/repo/src/lib.rs"),
+            Some("src/lib.rs".to_string())
+        );
+        assert_eq!(
+            norm.normalize("/work/repo/src/lib.rs"),
+            Some("src/lib.rs".to_string())
+        );
+        assert_eq!(norm.cache.len(), 2);
     }
 }

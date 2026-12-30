@@ -9,18 +9,19 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
-use tokio::process::{Child, ChildStdin, Command};
+use tokio::process::{Child, ChildStdin};
 use tokio::sync::{Mutex, Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, timeout, timeout_at};
 
 use crate::error::LspServiceError;
-use crate::process::{ProcessGroupGuard, terminate_and_wait};
+use crate::process::{ProcessGroupGuard, spawn_in_process_group, terminate_and_wait};
 
 const MAX_LSP_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_LSP_HEADER_LINE_BYTES: usize = 4096;
 const MAX_LSP_HEADERS: usize = 32;
 const STDIN_CHANNEL_CAPACITY: usize = 64;
+const REPLY_SEND_TIMEOUT: Duration = Duration::from_secs(5);
 const SHUTDOWN_RPC_TIMEOUT: Duration = Duration::from_secs(3);
 const EXIT_GRACE_TIMEOUT: Duration = Duration::from_millis(500);
 
@@ -32,7 +33,7 @@ struct ProgressState {
     saw_progress: bool,
 }
 
-// Declare pg_guard before child so reverse field drop order signals -pgid before Child is reaped.
+// Rust drops struct fields in declaration order, so pg_guard signals -pgid before child drops.
 struct ChildHandle {
     pg_guard: ProcessGroupGuard,
     child: Child,
@@ -66,24 +67,11 @@ impl JsonRpcClient {
         cwd: &Path,
         envs: &[(String, String)],
     ) -> Result<Self, LspServiceError> {
-        let mut cmd = Command::new(program);
-        cmd.args(args)
-            .current_dir(cwd)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        for (key, value) in envs {
-            cmd.env(key, value);
-        }
-        #[cfg(unix)]
-        cmd.process_group(0);
-
-        let mut child = cmd.spawn().map_err(|err| {
-            tracing::warn!(program = %program, error = %err, "failed to spawn lsp server");
-            LspServiceError::Unavailable("lsp server binary is unavailable".to_string())
-        })?;
-        let pg_guard = ProcessGroupGuard::new(child.id());
+        let (mut child, pg_guard) =
+            spawn_in_process_group(program, args, cwd, envs, Stdio::piped()).map_err(|err| {
+                tracing::warn!(program = %program, error = %err, "failed to spawn lsp server");
+                LspServiceError::Unavailable("lsp server binary is unavailable".to_string())
+            })?;
 
         let stdin = child
             .stdin
@@ -412,9 +400,16 @@ async fn stdout_reader_loop(
             tracing::debug!("ignoring malformed jsonrpc frame from lsp server");
             continue;
         };
-        if dispatch_message(msg, &writer_tx, &pending, &progress, &progress_notify)
-            .await
-            .is_err()
+        if dispatch_message(
+            msg,
+            &writer_tx,
+            REPLY_SEND_TIMEOUT,
+            &pending,
+            &progress,
+            &progress_notify,
+        )
+        .await
+        .is_err()
         {
             tracing::warn!("lsp reply queue full or closed; closing stalled session");
             break;
@@ -456,6 +451,7 @@ async fn read_content_length<R: AsyncBufReadExt + Unpin>(reader: &mut R) -> Opti
 async fn dispatch_message(
     msg: Value,
     writer_tx: &mpsc::Sender<Vec<u8>>,
+    reply_send_timeout: Duration,
     pending: &Arc<Mutex<PendingMap>>,
     progress: &Arc<Mutex<ProgressState>>,
     progress_notify: &Arc<Notify>,
@@ -472,7 +468,10 @@ async fn dispatch_message(
                 "result": result,
             });
             let frame = encode_jsonrpc_frame(&reply).map_err(|_| ())?;
-            writer_tx.try_send(frame).map_err(|_| ())?;
+            match timeout(reply_send_timeout, writer_tx.send(frame)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) | Err(_) => return Err(()),
+            }
         }
         (None, Some(id)) => {
             let Some(req_id) = id.as_i64() else {
@@ -584,5 +583,148 @@ async fn stderr_drain_loop(mut stderr: tokio::process::ChildStderr, server_label
         if !line.is_empty() {
             tracing::debug!(server = %server_label, output = %line, "lsp stderr");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn dispatch_message_waits_for_transient_burst_and_fails_on_stalled_queue() {
+        let (tx, mut rx) = mpsc::channel(1);
+        tx.send(b"occupied".to_vec()).await.unwrap();
+        let pending = Arc::new(Mutex::new(HashMap::new()));
+        let progress = Arc::new(Mutex::new(ProgressState {
+            active_tokens: HashSet::new(),
+            quiescent: None,
+            saw_progress: false,
+        }));
+        let notify = Arc::new(Notify::new());
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 42,
+            "method": "workspace/configuration",
+            "params": { "items": [{}] }
+        });
+
+        // Stalled queue times out and signals session close.
+        assert!(
+            dispatch_message(
+                req.clone(),
+                &tx,
+                Duration::from_millis(30),
+                &pending,
+                &progress,
+                &notify,
+            )
+            .await
+            .is_err()
+        );
+
+        // Transient full queue succeeds once stdin_writer_loop drains a slot.
+        let pop_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let first = rx.recv().await.unwrap();
+            assert_eq!(first, b"occupied");
+            rx.recv().await.unwrap()
+        });
+        assert!(
+            dispatch_message(
+                req,
+                &tx,
+                Duration::from_millis(500),
+                &pending,
+                &progress,
+                &notify,
+            )
+            .await
+            .is_ok()
+        );
+        let reply = String::from_utf8(pop_task.await.unwrap()).unwrap();
+        assert!(reply.contains("\"id\":42"));
+        assert!(reply.contains("[null]"));
+    }
+
+    #[tokio::test]
+    async fn stdin_write_timeout_returns_timeout_and_cleans_pending() {
+        let tmp = TempDir::new().unwrap();
+        let client = JsonRpcClient::spawn(
+            "sh",
+            &["-c".to_string(), "sleep 30".to_string()],
+            tmp.path(),
+            &[],
+        )
+        .unwrap();
+        let payload = json!({ "blob": "x".repeat(32 * 1024) });
+        let mut filled = false;
+        for _ in 0..200 {
+            if matches!(
+                client
+                    .notify("custom/pad", payload.clone(), Duration::from_millis(20))
+                    .await,
+                Err(LspServiceError::Timeout(_))
+            ) {
+                filled = true;
+                break;
+            }
+        }
+        assert!(filled, "expected stalled child stdin to fill writer queue");
+
+        let res = client
+            .request("textDocument/hover", payload, Duration::from_millis(30))
+            .await;
+        assert!(matches!(res, Err(LspServiceError::Timeout(_))));
+        assert!(client.pending.lock().await.is_empty());
+
+        client.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn progress_notifications_mark_non_rust_quiescent_and_wake_waiter() {
+        let tmp = TempDir::new().unwrap();
+        let client = JsonRpcClient::spawn(
+            "sh",
+            &["-c".to_string(), "sleep 30".to_string()],
+            tmp.path(),
+            &[],
+        )
+        .unwrap();
+        let begin = json!({ "token": "idx", "value": { "kind": "begin" } });
+        let end = json!({ "token": "idx", "value": { "kind": "end" } });
+
+        handle_notification(
+            "$/progress",
+            Some(&begin),
+            &client.progress,
+            &client.progress_notify,
+        )
+        .await;
+        assert!(!client.is_quiescent(false).await);
+        assert!(!client.is_quiescent(true).await);
+
+        let progress_end = Arc::clone(&client.progress);
+        let notify_end = Arc::clone(&client.progress_notify);
+        let wake = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            handle_notification("$/progress", Some(&end), &progress_end, &notify_end).await;
+        });
+        assert!(client.wait_quiescent(Duration::from_secs(1), false).await);
+        wake.await.unwrap();
+        assert!(client.is_quiescent(false).await);
+        assert!(!client.is_quiescent(true).await);
+
+        handle_notification(
+            "experimental/serverStatus",
+            Some(&json!({ "quiescent": true })),
+            &client.progress,
+            &client.progress_notify,
+        )
+        .await;
+        assert!(client.is_quiescent(true).await);
+
+        client.shutdown().await;
     }
 }

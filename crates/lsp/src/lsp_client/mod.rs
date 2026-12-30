@@ -30,8 +30,7 @@ pub(crate) use self::targets::{LspLanguage, LspTargetKey, detect_lsp_targets};
 use crate::config::LspConfig;
 use crate::error::LspServiceError;
 use crate::workspace::paths::{
-    CanonicalRoots, MAX_SOURCE_FILE_BYTES, read_utf8_file_bounded, resolve_workspace_file,
-    utf8_col_to_utf16,
+    CanonicalRoots, MAX_SOURCE_FILE_BYTES, read_utf8_file_bounded, utf8_col_to_utf16,
 };
 
 const MAX_HOVER_BYTES: usize = 16 * 1024;
@@ -45,6 +44,23 @@ const NOTIFY_SEND_TIMEOUT: Duration = Duration::from_secs(5);
 struct PreparedPosition {
     uri: String,
     position: Value,
+}
+
+struct ModifiedDoc {
+    rel_path: String,
+    uri: String,
+    text: String,
+}
+
+struct ClosedDoc {
+    rel_path: String,
+    uri: String,
+}
+
+struct PreparedSyncChanges {
+    watched_changes: Vec<Value>,
+    did_changes: Vec<ModifiedDoc>,
+    closed_docs: Vec<ClosedDoc>,
 }
 
 /// Active LSP server session attached to one workspace root.
@@ -217,7 +233,7 @@ impl LspSession {
     ) {
         self.touch();
         let opened_snapshot: HashMap<String, i32> = self.opened_docs.lock().await.clone();
-        let repo_root = self.roots.repo_root.clone();
+        let roots = self.roots.clone();
         let created_vec = created.to_vec();
         let modified_vec = modified.to_vec();
         let deleted_vec = deleted.to_vec();
@@ -226,14 +242,14 @@ impl LspSession {
             let mut watched_changes = Vec::new();
             let mut did_changes = Vec::new();
             for rel in &created_vec {
-                if let Ok(resolved) = resolve_workspace_file(&repo_root, rel)
+                if let Ok(resolved) = roots.resolve_workspace_file(rel)
                     && let Ok(uri) = Url::from_file_path(&resolved.abs_path)
                 {
                     watched_changes.push(json!({ "uri": uri.to_string(), "type": 1 }));
                 }
             }
             for rel in &modified_vec {
-                if let Ok(resolved) = resolve_workspace_file(&repo_root, rel)
+                if let Ok(resolved) = roots.resolve_workspace_file(rel)
                     && let Ok(uri) = Url::from_file_path(&resolved.abs_path)
                 {
                     let uri_str = uri.to_string();
@@ -242,31 +258,42 @@ impl LspSession {
                         && let Ok(text) =
                             read_utf8_file_bounded(&resolved.abs_path, MAX_SOURCE_FILE_BYTES, false)
                     {
-                        did_changes.push((resolved.rel_path, uri_str, text));
+                        did_changes.push(ModifiedDoc {
+                            rel_path: resolved.rel_path,
+                            uri: uri_str,
+                            text,
+                        });
                     }
                 }
             }
-            let mut closed_uris = Vec::new();
+            let mut closed_docs = Vec::new();
             for rel in &deleted_vec {
-                let abs_path = repo_root.join(rel);
+                let abs_path = roots.repo_root.join(rel);
                 if let Ok(uri) = Url::from_file_path(&abs_path) {
                     let uri_str = uri.to_string();
                     watched_changes.push(json!({ "uri": uri_str, "type": 3 }));
-                    closed_uris.push((rel.clone(), uri_str));
+                    closed_docs.push(ClosedDoc {
+                        rel_path: rel.clone(),
+                        uri: uri_str,
+                    });
                 }
             }
-            (watched_changes, did_changes, closed_uris)
+            PreparedSyncChanges {
+                watched_changes,
+                did_changes,
+                closed_docs,
+            }
         })
         .await;
 
-        let Ok((watched_changes, did_changes, closed_uris)) = prepared else {
+        let Ok(prepared) = prepared else {
             return;
         };
 
-        for (rel_path, uri_str, text) in did_changes {
+        for doc in prepared.did_changes {
             let version = {
                 let mut opened = self.opened_docs.lock().await;
-                if let Some(ver) = opened.get_mut(&rel_path) {
+                if let Some(ver) = opened.get_mut(&doc.rel_path) {
                     *ver += 1;
                     Some(*ver)
                 } else {
@@ -279,8 +306,8 @@ impl LspSession {
                     .notify(
                         "textDocument/didChange",
                         json!({
-                            "textDocument": { "uri": uri_str, "version": ver },
-                            "contentChanges": [{ "text": text }],
+                            "textDocument": { "uri": doc.uri, "version": ver },
+                            "contentChanges": [{ "text": doc.text }],
                         }),
                         NOTIFY_SEND_TIMEOUT,
                     )
@@ -289,33 +316,38 @@ impl LspSession {
                     .client
                     .notify(
                         "textDocument/didSave",
-                        json!({ "textDocument": { "uri": uri_str } }),
+                        json!({ "textDocument": { "uri": doc.uri } }),
                         NOTIFY_SEND_TIMEOUT,
                     )
                     .await;
             }
         }
 
-        for (rel, uri_str) in closed_uris {
-            let was_open = self.opened_docs.lock().await.remove(&rel).is_some();
+        for doc in prepared.closed_docs {
+            let was_open = self
+                .opened_docs
+                .lock()
+                .await
+                .remove(&doc.rel_path)
+                .is_some();
             if was_open {
                 let _ = self
                     .client
                     .notify(
                         "textDocument/didClose",
-                        json!({ "textDocument": { "uri": uri_str } }),
+                        json!({ "textDocument": { "uri": doc.uri } }),
                         NOTIFY_SEND_TIMEOUT,
                     )
                     .await;
             }
         }
 
-        if !watched_changes.is_empty() {
+        if !prepared.watched_changes.is_empty() {
             let _ = self
                 .client
                 .notify(
                     "workspace/didChangeWatchedFiles",
-                    json!({ "changes": watched_changes }),
+                    json!({ "changes": prepared.watched_changes }),
                     NOTIFY_SEND_TIMEOUT,
                 )
                 .await;
@@ -471,9 +503,9 @@ impl LspSession {
         let effective_limit = limit
             .unwrap_or(DEFAULT_LOCATION_LIMIT)
             .clamp(1, MAX_LOCATION_LIMIT);
-        let roots = self.roots.clone();
+        let mut roots = self.roots.clone();
         tokio::task::spawn_blocking(move || {
-            normalize_incoming_calls(target_name, &incoming, &roots, effective_limit)
+            normalize_incoming_calls(target_name, &incoming, &mut roots, effective_limit)
         })
         .await
         .map_err(|err| LspServiceError::Internal(format!("call hierarchy decode failed: {err}")))
@@ -486,10 +518,10 @@ impl LspSession {
         timeout: Duration,
     ) -> Result<DocumentSymbolsResult, LspServiceError> {
         self.touch();
-        let repo_root = self.roots.repo_root.clone();
+        let roots = self.roots.clone();
         let rel_owned = rel_path.to_string();
         let (resolved, file_text) = tokio::task::spawn_blocking(move || {
-            let resolved = resolve_workspace_file(&repo_root, &rel_owned)?;
+            let resolved = roots.resolve_workspace_file(&rel_owned)?;
             let text = read_utf8_file_bounded(&resolved.abs_path, MAX_SOURCE_FILE_BYTES, false)?;
             Ok::<_, LspServiceError>((resolved, text))
         })
@@ -576,8 +608,8 @@ impl LspSession {
         value: Value,
         limit: usize,
     ) -> Result<LocationsResult, LspServiceError> {
-        let roots = self.roots.clone();
-        tokio::task::spawn_blocking(move || normalize_locations_value(&value, &roots, limit))
+        let mut roots = self.roots.clone();
+        tokio::task::spawn_blocking(move || normalize_locations_value(&value, &mut roots, limit))
             .await
             .map_err(|err| LspServiceError::Internal(format!("location decode failed: {err}")))
     }
@@ -593,10 +625,10 @@ impl LspSession {
                 "line and character must be >= 1".to_string(),
             ));
         }
-        let repo_root = self.roots.repo_root.clone();
+        let roots = self.roots.clone();
         let rel_owned = rel_path.to_string();
         let (resolved, text) = tokio::task::spawn_blocking(move || {
-            let resolved = resolve_workspace_file(&repo_root, &rel_owned)?;
+            let resolved = roots.resolve_workspace_file(&rel_owned)?;
             let text = read_utf8_file_bounded(&resolved.abs_path, MAX_SOURCE_FILE_BYTES, false)?;
             Ok::<_, LspServiceError>((resolved, text))
         })

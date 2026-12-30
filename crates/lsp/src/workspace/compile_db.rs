@@ -79,21 +79,25 @@ fn scan_c_sources(repo_dir: &Path) -> Option<ScannedSources> {
         let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
             continue;
         };
-        if ext.eq_ignore_ascii_case("c") {
-            c_sources.push(path.to_path_buf());
-        } else if ext.eq_ignore_ascii_case("cc")
-            || ext.eq_ignore_ascii_case("cpp")
-            || ext.eq_ignore_ascii_case("cxx")
-        {
-            cpp_sources.push(path.to_path_buf());
-        } else if (ext.eq_ignore_ascii_case("h")
-            || ext.eq_ignore_ascii_case("hh")
-            || ext.eq_ignore_ascii_case("hpp")
-            || ext.eq_ignore_ascii_case("hxx"))
-            && include_dirs.len() < MAX_HEADER_INCLUDE_DIRS
-            && let Some(parent) = path.parent()
-        {
-            include_dirs.insert(parent.to_path_buf());
+        match ext {
+            e if e.eq_ignore_ascii_case("c") => c_sources.push(path.to_path_buf()),
+            e if e.eq_ignore_ascii_case("cc")
+                || e.eq_ignore_ascii_case("cpp")
+                || e.eq_ignore_ascii_case("cxx") =>
+            {
+                cpp_sources.push(path.to_path_buf());
+            }
+            e if (e.eq_ignore_ascii_case("h")
+                || e.eq_ignore_ascii_case("hh")
+                || e.eq_ignore_ascii_case("hpp")
+                || e.eq_ignore_ascii_case("hxx"))
+                && include_dirs.len() < MAX_HEADER_INCLUDE_DIRS =>
+            {
+                if let Some(parent) = path.parent() {
+                    include_dirs.insert(parent.to_path_buf());
+                }
+            }
+            _ => {}
         }
     }
 

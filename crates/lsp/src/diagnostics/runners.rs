@@ -1,7 +1,6 @@
 //! Individual compiler and static linter subprocess runners.
 
 use std::collections::HashSet;
-use std::fs;
 use std::path::Path;
 
 use krakozhia_protocol::lsp::StaticDiagnostic;
@@ -36,6 +35,11 @@ pub(super) struct FileLinterSpec<'a> {
     pub parser: FileLinterParser,
 }
 
+pub(super) struct NodeInstallCommand {
+    pub program: &'static str,
+    pub args: Vec<String>,
+}
+
 pub(super) async fn run_file_linter(
     ctx: &RunnerContext<'_>,
     spec: FileLinterSpec<'_>,
@@ -54,15 +58,26 @@ pub(super) async fn run_file_linter(
     )
     .await
     {
-        if !spec.parse_stderr && output.stdout_truncated {
+        if spec.parse_stderr && output.stderr_truncated {
+            warnings.push(format!("{} stderr truncated", spec.program));
+        } else if !spec.parse_stderr && output.stdout_truncated {
             warnings.push(format!("{} output truncated at 8 MiB", spec.program));
         }
-        let raw = if spec.parse_stderr {
-            String::from_utf8_lossy(&output.stderr)
+        let raw_bytes = if spec.parse_stderr {
+            output.stderr
         } else {
-            String::from_utf8_lossy(&output.stdout)
+            output.stdout
         };
-        out.extend((spec.parser)(&raw, ctx.repo_dir, ctx.canon_repo));
+        let repo_dir = ctx.repo_dir.to_path_buf();
+        let canon_repo = ctx.canon_repo.map(Path::to_path_buf);
+        let parser = spec.parser;
+        out.extend(
+            parse_in_blocking(move || {
+                let raw = String::from_utf8_lossy(&raw_bytes);
+                parser(&raw, &repo_dir, canon_repo.as_deref())
+            })
+            .await,
+        );
     }
 }
 
@@ -94,13 +109,22 @@ pub(super) async fn run_cargo_clippy(
         if output.stdout_truncated {
             warnings.push("cargo clippy output truncated at 8 MiB".to_string());
         }
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        out.extend(parsers::parse_cargo_clippy_json(
-            &stdout,
-            project_root,
-            ctx.repo_dir,
-            ctx.canon_repo,
-        ));
+        let stdout_bytes = output.stdout;
+        let base_dir = project_root.to_path_buf();
+        let repo_dir = ctx.repo_dir.to_path_buf();
+        let canon_repo = ctx.canon_repo.map(Path::to_path_buf);
+        out.extend(
+            parse_in_blocking(move || {
+                let stdout = String::from_utf8_lossy(&stdout_bytes);
+                parsers::parse_cargo_clippy_json(
+                    &stdout,
+                    &base_dir,
+                    &repo_dir,
+                    canon_repo.as_deref(),
+                )
+            })
+            .await,
+        );
     }
 }
 
@@ -131,13 +155,22 @@ pub(super) async fn run_go_checks(
             if output.stdout_truncated {
                 warnings.push("golangci-lint output truncated at 8 MiB".to_string());
             }
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            out.extend(parsers::parse_golangci_lint_json(
-                &stdout,
-                project_root,
-                ctx.repo_dir,
-                ctx.canon_repo,
-            ));
+            let stdout_bytes = output.stdout;
+            let base_dir = project_root.to_path_buf();
+            let repo_dir = ctx.repo_dir.to_path_buf();
+            let canon_repo = ctx.canon_repo.map(Path::to_path_buf);
+            out.extend(
+                parse_in_blocking(move || {
+                    let stdout = String::from_utf8_lossy(&stdout_bytes);
+                    parsers::parse_golangci_lint_json(
+                        &stdout,
+                        &base_dir,
+                        &repo_dir,
+                        canon_repo.as_deref(),
+                    )
+                })
+                .await,
+            );
         }
         ExecResult::NotFound => {
             let vet_args = vec!["vet".to_string(), "-json".to_string(), "./...".to_string()];
@@ -154,27 +187,36 @@ pub(super) async fn run_go_checks(
                 if output.stdout_truncated {
                     warnings.push("go vet output truncated at 8 MiB".to_string());
                 }
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                out.extend(parsers::parse_go_vet_json(
-                    &stdout,
-                    project_root,
-                    ctx.repo_dir,
-                    ctx.canon_repo,
-                ));
+                let stdout_bytes = output.stdout;
+                let base_dir = project_root.to_path_buf();
+                let repo_dir = ctx.repo_dir.to_path_buf();
+                let canon_repo = ctx.canon_repo.map(Path::to_path_buf);
+                out.extend(
+                    parse_in_blocking(move || {
+                        let stdout = String::from_utf8_lossy(&stdout_bytes);
+                        parsers::parse_go_vet_json(
+                            &stdout,
+                            &base_dir,
+                            &repo_dir,
+                            canon_repo.as_deref(),
+                        )
+                    })
+                    .await,
+                );
             }
         }
         ExecResult::OtherFailure => {}
     }
 }
 
-pub(super) async fn ensure_node_modules(
-    ctx: &RunnerContext<'_>,
+/// Inspects lockfiles and `node_modules` synchronously; callers run this in `spawn_blocking`.
+pub(super) fn plan_node_install_command(
+    repo_dir: &Path,
     project_root: &Path,
     modified_lockfiles: &HashSet<String>,
-    warnings: &mut Vec<String>,
-) {
+) -> Option<NodeInstallCommand> {
     let rel_root = project_root
-        .strip_prefix(ctx.repo_dir)
+        .strip_prefix(repo_dir)
         .ok()
         .map(crate::workspace::paths::path_to_posix)
         .unwrap_or_default();
@@ -186,35 +228,43 @@ pub(super) async fn ensure_node_modules(
         }
     };
     let has_nm = project_root.join("node_modules").is_dir();
-    let (program, args) = if project_root.join("pnpm-lock.yaml").is_file() {
+    if project_root.join("pnpm-lock.yaml").is_file() {
         if has_nm && !modified_lockfiles.contains(&lock_path("pnpm-lock.yaml")) {
-            return;
+            return None;
         }
-        (
-            "pnpm",
-            vec![
+        Some(NodeInstallCommand {
+            program: "pnpm",
+            args: vec![
                 "install".to_string(),
                 "--frozen-lockfile".to_string(),
                 "--ignore-scripts".to_string(),
                 "--ignore-pnpmfile".to_string(),
                 "--prefer-offline".to_string(),
             ],
-        )
+        })
     } else if project_root.join("package-lock.json").is_file() {
         if has_nm && !modified_lockfiles.contains(&lock_path("package-lock.json")) {
-            return;
+            return None;
         }
-        (
-            "npm",
-            vec!["ci".to_string(), "--ignore-scripts".to_string()],
-        )
+        Some(NodeInstallCommand {
+            program: "npm",
+            args: vec!["ci".to_string(), "--ignore-scripts".to_string()],
+        })
     } else {
-        return;
-    };
+        None
+    }
+}
+
+pub(super) async fn run_node_install(
+    ctx: &RunnerContext<'_>,
+    project_root: &Path,
+    cmd: &NodeInstallCommand,
+    warnings: &mut Vec<String>,
+) {
     let envs = ctx.cfg.pnpm_env();
     if let ExecResult::Ran(output) = exec_optional(
-        program,
-        &args,
+        cmd.program,
+        &cmd.args,
         project_root,
         &envs,
         ctx.cfg.diagnostic_timeout,
@@ -224,8 +274,8 @@ pub(super) async fn ensure_node_modules(
         && output.exit_code != Some(0)
     {
         warnings.push(format!(
-            "{program} dependency install failed with exit code {:?}",
-            output.exit_code
+            "{} dependency install failed with exit code {:?}",
+            cmd.program, output.exit_code
         ));
     }
 }
@@ -254,13 +304,17 @@ pub(super) async fn run_tsc(
         if output.stdout_truncated {
             warnings.push("tsc output truncated at 8 MiB".to_string());
         }
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        out.extend(parsers::parse_tsc_output(
-            &stdout,
-            project_root,
-            ctx.repo_dir,
-            ctx.canon_repo,
-        ));
+        let stdout_bytes = output.stdout;
+        let base_dir = project_root.to_path_buf();
+        let repo_dir = ctx.repo_dir.to_path_buf();
+        let canon_repo = ctx.canon_repo.map(Path::to_path_buf);
+        out.extend(
+            parse_in_blocking(move || {
+                let stdout = String::from_utf8_lossy(&stdout_bytes);
+                parsers::parse_tsc_output(&stdout, &base_dir, &repo_dir, canon_repo.as_deref())
+            })
+            .await,
+        );
     }
 }
 
@@ -291,18 +345,25 @@ pub(super) async fn run_clang_tidy(
         if output.stdout_truncated || output.stderr_truncated {
             warnings.push("clang-tidy output truncated".to_string());
         }
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        out.extend(parsers::parse_clang_tidy_output(
-            &stdout,
-            ctx.repo_dir,
-            ctx.canon_repo,
-        ));
-        out.extend(parsers::parse_clang_tidy_output(
-            &stderr,
-            ctx.repo_dir,
-            ctx.canon_repo,
-        ));
+        let stdout_bytes = output.stdout;
+        let stderr_bytes = output.stderr;
+        let repo_dir = ctx.repo_dir.to_path_buf();
+        let canon_repo = ctx.canon_repo.map(Path::to_path_buf);
+        out.extend(
+            parse_in_blocking(move || {
+                let stdout = String::from_utf8_lossy(&stdout_bytes);
+                let stderr = String::from_utf8_lossy(&stderr_bytes);
+                let mut diags =
+                    parsers::parse_clang_tidy_output(&stdout, &repo_dir, canon_repo.as_deref());
+                diags.extend(parsers::parse_clang_tidy_output(
+                    &stderr,
+                    &repo_dir,
+                    canon_repo.as_deref(),
+                ));
+                diags
+            })
+            .await,
+        );
     }
 }
 
@@ -313,7 +374,6 @@ pub(super) async fn run_kubeconform(
     warnings: &mut Vec<String>,
 ) {
     let cache_dir = ctx.cfg.kubeconform_cache_dir();
-    let _ = fs::create_dir_all(&cache_dir);
     let prefix_args = vec![
         "-cache".to_string(),
         cache_dir.to_string_lossy().into_owned(),
@@ -337,6 +397,13 @@ pub(super) async fn run_kubeconform(
         warnings,
     )
     .await;
+}
+
+async fn parse_in_blocking<F>(f: F) -> Vec<StaticDiagnostic>
+where
+    F: FnOnce() -> Vec<StaticDiagnostic> + Send + 'static,
+{
+    tokio::task::spawn_blocking(f).await.unwrap_or_default()
 }
 
 async fn exec_optional(

@@ -10,13 +10,29 @@ use std::path::{Path, PathBuf};
 use krakozhia_protocol::lsp::{StaticDiagnostic, StaticDiagnosticSeverity};
 
 use self::runners::{
-    FileLinterSpec, RunnerContext, ensure_node_modules, run_cargo_clippy, run_clang_tidy,
-    run_file_linter, run_go_checks, run_kubeconform, run_tsc,
+    FileLinterSpec, NodeInstallCommand, RunnerContext, plan_node_install_command, run_cargo_clippy,
+    run_clang_tidy, run_file_linter, run_go_checks, run_kubeconform, run_node_install, run_tsc,
 };
 use crate::config::LspConfig;
 use crate::workspace::paths::{MarkerSearchMode, find_ancestor_with_marker};
 
 const MAX_DIAGNOSTICS_RETURNED: usize = 200;
+
+struct TsProjectTarget {
+    root: PathBuf,
+    has_tsconfig: bool,
+    install_cmd: Option<NodeInstallCommand>,
+}
+
+#[derive(Default)]
+struct DiagnosticsPlan {
+    canon_repo: Option<PathBuf>,
+    rust_roots: Vec<PathBuf>,
+    go_roots: Vec<PathBuf>,
+    ts_files: Vec<String>,
+    ts_projects: Vec<TsProjectTarget>,
+    k8s_files: Vec<String>,
+}
 
 /// Aggregated result from running applicable static diagnostics for one revision.
 #[derive(Debug, Default)]
@@ -37,52 +53,85 @@ pub(crate) async fn run_static_diagnostics(
     compile_db_dir: Option<&Path>,
     modified_lockfiles: &HashSet<String>,
 ) -> DiagnosticsSummary {
-    let canon_repo = tokio::task::spawn_blocking({
+    let plan = tokio::task::spawn_blocking({
         let repo_dir = repo_dir.to_path_buf();
-        move || fs::canonicalize(repo_dir).ok()
+        let changed_files = changed_files.to_vec();
+        let modified_lockfiles = modified_lockfiles.clone();
+        let kubeconform_cache_dir = cfg.kubeconform_cache_dir();
+        move || {
+            let canon_repo = fs::canonicalize(&repo_dir).ok();
+            let rust_roots = collect_project_roots(
+                &repo_dir,
+                &changed_files,
+                &["rs"],
+                &["Cargo.toml"],
+                MarkerSearchMode::Highest,
+            );
+            let go_roots = collect_project_roots(
+                &repo_dir,
+                &changed_files,
+                &["go"],
+                &["go.mod"],
+                MarkerSearchMode::Nearest,
+            );
+            let ts_files = filter_by_ext(&changed_files, &["ts", "tsx", "js", "jsx", "mjs", "cjs"]);
+            let ts_projects = if ts_files.is_empty() {
+                Vec::new()
+            } else {
+                collect_roots_from_files(
+                    &repo_dir,
+                    &ts_files,
+                    &["tsconfig.json", "package.json"],
+                    MarkerSearchMode::Nearest,
+                )
+                .into_iter()
+                .map(|root| TsProjectTarget {
+                    has_tsconfig: root.join("tsconfig.json").is_file(),
+                    install_cmd: plan_node_install_command(&repo_dir, &root, &modified_lockfiles),
+                    root,
+                })
+                .collect()
+            };
+            let k8s_files = filter_kubeconform_candidates(&repo_dir, &changed_files);
+            if !k8s_files.is_empty() {
+                let _ = fs::create_dir_all(&kubeconform_cache_dir);
+            }
+            DiagnosticsPlan {
+                canon_repo,
+                rust_roots,
+                go_roots,
+                ts_files,
+                ts_projects,
+                k8s_files,
+            }
+        }
     })
     .await
-    .ok()
-    .flatten();
+    .unwrap_or_default();
+
     let ctx = RunnerContext {
         cfg,
         repo_dir,
-        canon_repo: canon_repo.as_deref(),
+        canon_repo: plan.canon_repo.as_deref(),
     };
     let mut raw_diags = Vec::new();
     let mut warnings = Vec::new();
 
-    for root in collect_project_roots(
-        repo_dir,
-        changed_files,
-        &["rs"],
-        &["Cargo.toml"],
-        MarkerSearchMode::Highest,
-    ) {
-        run_cargo_clippy(&ctx, ws_dir, &root, &mut raw_diags, &mut warnings).await;
+    for root in &plan.rust_roots {
+        run_cargo_clippy(&ctx, ws_dir, root, &mut raw_diags, &mut warnings).await;
     }
 
-    for root in collect_project_roots(
-        repo_dir,
-        changed_files,
-        &["go"],
-        &["go.mod"],
-        MarkerSearchMode::Nearest,
-    ) {
-        run_go_checks(&ctx, &root, &mut raw_diags, &mut warnings).await;
+    for root in &plan.go_roots {
+        run_go_checks(&ctx, root, &mut raw_diags, &mut warnings).await;
     }
 
-    let ts_files = filter_by_ext(changed_files, &["ts", "tsx", "js", "jsx", "mjs", "cjs"]);
-    if !ts_files.is_empty() {
-        for root in collect_roots_from_files(
-            repo_dir,
-            &ts_files,
-            &["tsconfig.json", "package.json"],
-            MarkerSearchMode::Nearest,
-        ) {
-            ensure_node_modules(&ctx, &root, modified_lockfiles, &mut warnings).await;
-            if root.join("tsconfig.json").is_file() {
-                run_tsc(&ctx, &root, &mut raw_diags, &mut warnings).await;
+    if !plan.ts_files.is_empty() {
+        for project in &plan.ts_projects {
+            if let Some(cmd) = &project.install_cmd {
+                run_node_install(&ctx, &project.root, cmd, &mut warnings).await;
+            }
+            if project.has_tsconfig {
+                run_tsc(&ctx, &project.root, &mut raw_diags, &mut warnings).await;
             }
         }
         run_file_linter(
@@ -90,7 +139,7 @@ pub(crate) async fn run_static_diagnostics(
             FileLinterSpec {
                 program: "oxlint",
                 prefix_args: vec!["--format".to_string(), "json".to_string(), "--".to_string()],
-                files: &ts_files,
+                files: &plan.ts_files,
                 parse_stderr: false,
                 parser: parsers::parse_oxlint_json,
             },
@@ -196,9 +245,8 @@ pub(crate) async fn run_static_diagnostics(
         .await;
     }
 
-    let k8s_files = filter_kubeconform_candidates_async(repo_dir, changed_files).await;
-    if !k8s_files.is_empty() {
-        run_kubeconform(&ctx, &k8s_files, &mut raw_diags, &mut warnings).await;
+    if !plan.k8s_files.is_empty() {
+        run_kubeconform(&ctx, &plan.k8s_files, &mut raw_diags, &mut warnings).await;
     }
 
     let docker_files: Vec<String> = changed_files
@@ -305,14 +353,6 @@ fn contains_ascii_ignore_case(haystack: &str, needle: &str) -> bool {
         return false;
     }
     h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
-}
-
-async fn filter_kubeconform_candidates_async(repo_dir: &Path, files: &[String]) -> Vec<String> {
-    let repo_dir = repo_dir.to_path_buf();
-    let files = files.to_vec();
-    tokio::task::spawn_blocking(move || filter_kubeconform_candidates(&repo_dir, &files))
-        .await
-        .unwrap_or_default()
 }
 
 fn filter_kubeconform_candidates(repo_dir: &Path, files: &[String]) -> Vec<String> {

@@ -28,25 +28,51 @@ pub(crate) enum MarkerSearchMode {
 #[derive(Debug, Clone)]
 pub(crate) struct CanonicalRoots {
     pub repo_root: PathBuf,
-    pub allow_roots: Vec<PathBuf>,
+    allow_roots: Vec<PathBuf>,
+    unresolved_allow_roots: Vec<PathBuf>,
 }
 
 impl CanonicalRoots {
-    /// Canonicalizes `repo_root` and any currently existing `allow_roots`.
+    /// Canonicalizes `repo_root` and existing `allow_roots`, keeping missing roots for lazy retry.
     pub(crate) fn new(repo_root: &Path, allow_roots: &[PathBuf]) -> Option<Self> {
         let canon_repo = fs::canonicalize(repo_root).ok()?;
-        let canon_allow = allow_roots
-            .iter()
-            .filter_map(|root| fs::canonicalize(root).ok())
-            .collect();
+        let mut canon_allow = Vec::new();
+        let mut unresolved_allow_roots = Vec::new();
+        for root in allow_roots {
+            if let Ok(canon) = fs::canonicalize(root) {
+                canon_allow.push(canon);
+            } else {
+                unresolved_allow_roots.push(root.clone());
+            }
+        }
         Some(Self {
             repo_root: canon_repo,
             allow_roots: canon_allow,
+            unresolved_allow_roots,
+        })
+    }
+
+    /// Resolves a repository-relative path strictly inside the pre-canonicalized `repo_root`.
+    pub(crate) fn resolve_workspace_file(
+        &self,
+        rel_path: &str,
+    ) -> Result<ResolvedWorkspaceFile, LspServiceError> {
+        let clean = validate_relative_path(rel_path)?;
+        let canon_target = fs::canonicalize(self.repo_root.join(&clean))
+            .map_err(|_| LspServiceError::NotFound(format!("file not found: {clean}")))?;
+        if !canon_target.starts_with(&self.repo_root) || !canon_target.is_file() {
+            return Err(LspServiceError::InvalidArgument(format!(
+                "path {clean:?} escapes workspace or is not a file"
+            )));
+        }
+        Ok(ResolvedWorkspaceFile {
+            abs_path: canon_target,
+            rel_path: clean,
         })
     }
 
     /// Converts an LSP `file://` URI into a repo-relative or allowlisted dependency path.
-    pub(crate) fn normalize_lsp_uri(&self, uri: &str) -> Option<NormalizedPath> {
+    pub(crate) fn normalize_lsp_uri(&mut self, uri: &str) -> Option<NormalizedPath> {
         let parsed = Url::parse(uri).ok()?;
         if parsed.scheme() != "file" {
             return None;
@@ -73,6 +99,27 @@ impl CanonicalRoots {
                 path: canon_file.to_string_lossy().into_owned(),
                 in_workspace: false,
             });
+        }
+        if !self.unresolved_allow_roots.is_empty() {
+            let mut still_unresolved = Vec::new();
+            let mut matched = false;
+            for root in self.unresolved_allow_roots.drain(..) {
+                if let Ok(canon_allow) = fs::canonicalize(&root) {
+                    if canon_file.starts_with(&canon_allow) {
+                        matched = true;
+                    }
+                    self.allow_roots.push(canon_allow);
+                } else {
+                    still_unresolved.push(root);
+                }
+            }
+            self.unresolved_allow_roots = still_unresolved;
+            if matched {
+                return Some(NormalizedPath {
+                    path: canon_file.to_string_lossy().into_owned(),
+                    in_workspace: false,
+                });
+            }
         }
         None
     }
@@ -137,28 +184,6 @@ pub(crate) fn find_ancestor_with_marker(
         current = dir.parent();
     }
     found
-}
-
-/// Resolves a repository-relative path strictly inside `repo_root`.
-pub(crate) fn resolve_workspace_file(
-    repo_root: &Path,
-    rel_path: &str,
-) -> Result<ResolvedWorkspaceFile, LspServiceError> {
-    let clean = validate_relative_path(rel_path)?;
-    let canon_root = fs::canonicalize(repo_root).map_err(|_| {
-        LspServiceError::NotFound("workspace repository directory is missing".to_string())
-    })?;
-    let canon_target = fs::canonicalize(canon_root.join(&clean))
-        .map_err(|_| LspServiceError::NotFound(format!("file not found: {clean}")))?;
-    if !canon_target.starts_with(&canon_root) || !canon_target.is_file() {
-        return Err(LspServiceError::InvalidArgument(format!(
-            "path {clean:?} escapes workspace or is not a file"
-        )));
-    }
-    Ok(ResolvedWorkspaceFile {
-        abs_path: canon_target,
-        rel_path: clean,
-    })
 }
 
 /// Resolves a dependency file path strictly inside `allow_roots` or workspace `node_modules`.
@@ -402,11 +427,13 @@ mod tests {
         symlink(&sib_file, repo.join("src/escape.rs")).unwrap();
         symlink(&sib_file, allow_root.join("crate-1/escape.rs")).unwrap();
 
-        assert!(resolve_workspace_file(&repo, "src/lib.rs").is_ok());
-        assert!(resolve_workspace_file(&repo, "../secret.rs").is_err());
-        assert!(resolve_workspace_file(&repo, "src/escape.rs").is_err());
+        let later_root = tmp.path().join("later-gomod");
+        let allow = vec![allow_root.clone(), later_root.clone()];
+        let mut roots = CanonicalRoots::new(&repo, &allow).unwrap();
+        assert!(roots.resolve_workspace_file("src/lib.rs").is_ok());
+        assert!(roots.resolve_workspace_file("../secret.rs").is_err());
+        assert!(roots.resolve_workspace_file("src/escape.rs").is_err());
 
-        let allow = vec![allow_root.clone()];
         assert!(resolve_dependency_file(&repo, &allow, &dep_file.to_string_lossy()).is_ok());
         assert!(resolve_dependency_file(&repo, &allow, "node_modules/pkg/index.js").is_ok());
         assert!(resolve_dependency_file(&repo, &allow, &nm_file.to_string_lossy()).is_ok());
@@ -421,7 +448,6 @@ mod tests {
             .is_err()
         );
 
-        let roots = CanonicalRoots::new(&repo, &allow).unwrap();
         let dep_uri = Url::from_file_path(&dep_file).unwrap().to_string();
         let ws_uri = Url::from_file_path(&ws_file).unwrap().to_string();
         let sib_uri = Url::from_file_path(&sib_file).unwrap().to_string();
@@ -440,6 +466,17 @@ mod tests {
         assert_eq!(roots.normalize_lsp_uri(&sib_uri), None);
         let root_uri = Url::from_file_path(&repo).unwrap().to_string();
         assert_eq!(roots.normalize_lsp_uri(&root_uri), None);
+
+        // Allowlist root created after CanonicalRoots::new is promoted lazily on URI lookup.
+        let later_file = later_root.join("crate-2/lib.rs");
+        fs::create_dir_all(later_file.parent().unwrap()).unwrap();
+        fs::write(&later_file, "package main\n").unwrap();
+        let later_uri = Url::from_file_path(&later_file).unwrap().to_string();
+        assert!(
+            roots
+                .normalize_lsp_uri(&later_uri)
+                .is_some_and(|p| !p.in_workspace && p.path.ends_with("crate-2/lib.rs"))
+        );
 
         assert_eq!(
             to_repo_relative_posix_with_canon(

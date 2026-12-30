@@ -144,7 +144,7 @@ pub(super) fn extract_hover_text(contents: Option<&Value>) -> String {
 /// Normalizes LSP location responses while buffering at most one source file at a time.
 pub(super) fn normalize_locations_value(
     value: &Value,
-    roots: &CanonicalRoots,
+    roots: &mut CanonicalRoots,
     limit: usize,
 ) -> LocationsResult {
     let items: Vec<&Value> = match value {
@@ -206,8 +206,12 @@ pub(super) fn normalize_locations_value(
             active_path = Some(item.file_path);
         }
         let text = active_text.as_deref();
-        let start = decode_position_from_text(item.range.and_then(|r| r.get("start")), text);
-        let end = decode_position_from_text(item.range.and_then(|r| r.get("end")), text);
+        let start = decode_position(item.range.and_then(|r| r.get("start")), |idx| {
+            text.and_then(|t| t.lines().nth(idx))
+        });
+        let end = decode_position(item.range.and_then(|r| r.get("end")), |idx| {
+            text.and_then(|t| t.lines().nth(idx))
+        });
         let preview = text.and_then(|t| line_preview(t, start.line));
         resolved.push((
             item.orig_idx,
@@ -238,7 +242,7 @@ pub(super) fn normalize_locations_value(
 pub(super) fn normalize_incoming_calls(
     target_name: String,
     incoming: &Value,
-    roots: &CanonicalRoots,
+    roots: &mut CanonicalRoots,
     limit: usize,
 ) -> IncomingCallsResult {
     let mut uri_cache: HashMap<&str, Option<NormalizedPath>> = HashMap::new();
@@ -304,7 +308,10 @@ pub(super) fn normalize_incoming_calls(
                 read_utf8_file_bounded(&item.file_path, MAX_SOURCE_FILE_BYTES, false).ok();
             active_path = Some(item.file_path);
         }
-        let pos = decode_position_from_text(item.range_start, active_text.as_deref());
+        let text = active_text.as_deref();
+        let pos = decode_position(item.range_start, |idx| {
+            text.and_then(|t| t.lines().nth(idx))
+        });
         let kind_num = item.from.get("kind").and_then(Value::as_u64).unwrap_or(0);
         resolved.push((
             item.orig_idx,
@@ -356,8 +363,12 @@ pub(super) fn collect_symbols(
             .get("selectionRange")
             .or_else(|| item.get("range"))
             .or_else(|| item.pointer("/location/range"));
-        let start = decode_position_from_lines(range.and_then(|r| r.get("start")), file_lines);
-        let end = decode_position_from_lines(range.and_then(|r| r.get("end")), file_lines);
+        let start = decode_position(range.and_then(|r| r.get("start")), |idx| {
+            file_lines.get(idx).copied()
+        });
+        let end = decode_position(range.and_then(|r| r.get("end")), |idx| {
+            file_lines.get(idx).copied()
+        });
         let own_container = item
             .get("containerName")
             .and_then(Value::as_str)
@@ -390,7 +401,10 @@ fn line_preview(text: &str, one_based_line: u32) -> Option<String> {
     Some(krakozhia_protocol::truncate_utf8(trimmed, MAX_LINE_PREVIEW_BYTES).to_string())
 }
 
-fn decode_position_from_text(pos: Option<&Value>, file_text: Option<&str>) -> DecodedPosition {
+fn decode_position<'a>(
+    pos: Option<&Value>,
+    line_at: impl FnOnce(usize) -> Option<&'a str>,
+) -> DecodedPosition {
     let line_zero = pos
         .and_then(|p| p.get("line"))
         .and_then(Value::as_u64)
@@ -399,28 +413,7 @@ fn decode_position_from_text(pos: Option<&Value>, file_text: Option<&str>) -> De
         .and_then(|p| p.get("character"))
         .and_then(Value::as_u64)
         .unwrap_or(0) as u32;
-    let character = file_text
-        .and_then(|text| text.lines().nth(line_zero as usize))
-        .map_or_else(
-            || utf16_col.saturating_add(1),
-            |line| utf16_col_to_utf8(line, utf16_col),
-        );
-    DecodedPosition {
-        line: line_zero.saturating_add(1),
-        character,
-    }
-}
-
-fn decode_position_from_lines(pos: Option<&Value>, file_lines: &[&str]) -> DecodedPosition {
-    let line_zero = pos
-        .and_then(|p| p.get("line"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0) as u32;
-    let utf16_col = pos
-        .and_then(|p| p.get("character"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0) as u32;
-    let character = file_lines.get(line_zero as usize).map_or_else(
+    let character = line_at(line_zero as usize).map_or_else(
         || utf16_col.saturating_add(1),
         |line| utf16_col_to_utf8(line, utf16_col),
     );

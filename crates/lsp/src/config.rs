@@ -181,31 +181,6 @@ impl LspConfig {
         self.cache_dir.join("workspaces")
     }
 
-    /// Returns the Cargo home cache directory.
-    pub fn cargo_home_dir(&self) -> PathBuf {
-        self.cache_dir.join("cargo")
-    }
-
-    /// Returns the Go module cache directory.
-    pub fn gomod_dir(&self) -> PathBuf {
-        self.cache_dir.join("gomod")
-    }
-
-    /// Returns the Go build cache directory.
-    pub fn gobuild_dir(&self) -> PathBuf {
-        self.cache_dir.join("gobuild")
-    }
-
-    /// Returns the GOPATH cache directory.
-    pub fn gopath_dir(&self) -> PathBuf {
-        self.cache_dir.join("go")
-    }
-
-    /// Returns the pnpm store directory.
-    pub fn pnpm_store_dir(&self) -> PathBuf {
-        self.cache_dir.join("pnpm")
-    }
-
     /// Returns the kubeconform schema cache directory.
     pub fn kubeconform_cache_dir(&self) -> PathBuf {
         self.cache_dir.join("kubeconform")
@@ -216,7 +191,7 @@ impl LspConfig {
         vec![
             (
                 "CARGO_HOME".to_string(),
-                self.cargo_home_dir().to_string_lossy().into_owned(),
+                self.cache_dir.join("cargo").to_string_lossy().into_owned(),
             ),
             (
                 "CARGO_TARGET_DIR".to_string(),
@@ -231,15 +206,18 @@ impl LspConfig {
         vec![
             (
                 "GOMODCACHE".to_string(),
-                self.gomod_dir().to_string_lossy().into_owned(),
+                self.cache_dir.join("gomod").to_string_lossy().into_owned(),
             ),
             (
                 "GOCACHE".to_string(),
-                self.gobuild_dir().to_string_lossy().into_owned(),
+                self.cache_dir
+                    .join("gobuild")
+                    .to_string_lossy()
+                    .into_owned(),
             ),
             (
                 "GOPATH".to_string(),
-                self.gopath_dir().to_string_lossy().into_owned(),
+                self.cache_dir.join("go").to_string_lossy().into_owned(),
             ),
             ("GOMAXPROCS".to_string(), self.max_jobs.to_string()),
         ]
@@ -249,7 +227,7 @@ impl LspConfig {
     pub(crate) fn pnpm_env(&self) -> Vec<(String, String)> {
         vec![(
             "PNPM_STORE_DIR".to_string(),
-            self.pnpm_store_dir().to_string_lossy().into_owned(),
+            self.cache_dir.join("pnpm").to_string_lossy().into_owned(),
         )]
     }
 }

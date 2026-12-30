@@ -399,13 +399,28 @@ fn sync_repo_snapshot_with_limits(
     // Pre-validate all delete and write targets against cached non-symlink parent dirs.
     let mut verified_dirs = HashSet::new();
     verified_dirs.insert(abs_root.clone());
+    let mut replaceable_dirs = Vec::new();
     let mut delete_targets = Vec::with_capacity(delete_set.len());
     for old_rel in &delete_set {
-        let target = verify_sync_path(&abs_root, old_rel, &delete_set, &mut verified_dirs, true)?;
+        let target = verify_sync_path(
+            &abs_root,
+            old_rel,
+            &delete_set,
+            &mut verified_dirs,
+            &mut replaceable_dirs,
+            true,
+        )?;
         delete_targets.push((old_rel.clone(), target));
     }
     for rel_path in &repo_paths {
-        let _ = verify_sync_path(&abs_root, rel_path, &delete_set, &mut verified_dirs, false)?;
+        let _ = verify_sync_path(
+            &abs_root,
+            rel_path,
+            &delete_set,
+            &mut verified_dirs,
+            &mut replaceable_dirs,
+            false,
+        )?;
     }
 
     let mut deleted_paths = Vec::new();
@@ -415,6 +430,13 @@ fn sync_repo_snapshot_with_limits(
                 deleted_paths.push(old_rel);
                 prune_empty_parents(&target, &abs_root);
             }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+    for dir in replaceable_dirs {
+        match fs::remove_dir(&dir) {
+            Ok(()) => {}
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
             Err(err) => return Err(err.into()),
         }
@@ -477,6 +499,7 @@ fn verify_sync_path(
     rel_path: &str,
     delete_set: &BTreeSet<String>,
     verified_dirs: &mut HashSet<PathBuf>,
+    replaceable_dirs: &mut Vec<PathBuf>,
     for_delete: bool,
 ) -> Result<PathBuf, ArtifactError> {
     let mut current = abs_root.to_path_buf();
@@ -509,7 +532,12 @@ fn verify_sync_path(
                                 "delete target {rel_path:?} is a directory"
                             )));
                         }
-                        verify_replaceable_dir(&current, &ancestor_rel, delete_set)?;
+                        verify_replaceable_dir(
+                            &current,
+                            &ancestor_rel,
+                            delete_set,
+                            replaceable_dirs,
+                        )?;
                     } else if !ft.is_file() {
                         return Err(ArtifactError::InvalidPath(format!(
                             "snapshot target {rel_path:?} is not a regular file"
@@ -544,6 +572,7 @@ fn verify_replaceable_dir(
     dir: &Path,
     rel_prefix: &str,
     delete_set: &BTreeSet<String>,
+    replaceable_dirs: &mut Vec<PathBuf>,
 ) -> Result<(), ArtifactError> {
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
@@ -562,13 +591,14 @@ fn verify_replaceable_dir(
             )));
         }
         if ft.is_dir() {
-            verify_replaceable_dir(&child_path, &child_rel, delete_set)?;
+            verify_replaceable_dir(&child_path, &child_rel, delete_set, replaceable_dirs)?;
         } else if !ft.is_file() || !delete_set.contains(&child_rel) {
             return Err(ArtifactError::InvalidPath(format!(
                 "snapshot target {rel_prefix:?} collides with existing entry {child_rel:?}"
             )));
         }
     }
+    replaceable_dirs.push(dir.to_path_buf());
     Ok(())
 }
 
@@ -1820,6 +1850,9 @@ mod tests {
             100,
         )
         .unwrap();
+        // Add an empty directory and a nested empty subtree inside c/d before dir-to-file swap.
+        fs::create_dir_all(swap_dir.join("empty_dir")).unwrap();
+        fs::create_dir_all(swap_dir.join("c/d/empty/sub")).unwrap();
         let swap2 = RepoSnapshotInput {
             repo_files: vec![
                 SnapshotFileEntry {
@@ -1829,6 +1862,10 @@ mod tests {
                 SnapshotFileEntry {
                     rel_path: "c/d".to_string(),
                     content: b"file-v2\n".to_vec(),
+                },
+                SnapshotFileEntry {
+                    rel_path: "empty_dir".to_string(),
+                    content: b"replaced-empty\n".to_vec(),
                 },
             ],
             ..Default::default()
@@ -1852,19 +1889,60 @@ mod tests {
             fs::read_to_string(swap_dir.join("c/d")).unwrap(),
             "file-v2\n"
         );
+        assert_eq!(
+            fs::read_to_string(swap_dir.join("empty_dir")).unwrap(),
+            "replaced-empty\n"
+        );
 
-        // Relative path normalization stops prune_empty_parents at stop_root.
-        let rel_stop = Path::new("rel-root-test");
-        let abs_stop = absolutize(rel_stop).unwrap();
-        let abs_nested = abs_stop.join("sub/file.rs");
-        assert!(abs_nested.starts_with(&abs_stop));
-        let real_stop = tmp.path().join("prune-stop");
-        let real_nested = real_stop.join("sub/only.rs");
-        fs::create_dir_all(real_nested.parent().unwrap()).unwrap();
-        fs::write(&real_nested, b"fn x() {}\n").unwrap();
-        fs::remove_file(&real_nested).unwrap();
-        prune_empty_parents(&real_nested, &real_stop);
-        assert!(!real_stop.join("sub").exists());
-        assert!(real_stop.is_dir());
+        // Relative repo_dir sync normalizes stop_root before pruning empty parent directories.
+        let abs_repo = tmp.path().join("rel-root");
+        let cwd = std::env::current_dir().unwrap();
+        let cwd_parts: Vec<_> = cwd.components().collect();
+        let target_parts: Vec<_> = abs_repo.components().collect();
+        let common = cwd_parts
+            .iter()
+            .zip(target_parts.iter())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let mut rel_repo = PathBuf::new();
+        for _ in common..cwd_parts.len() {
+            rel_repo.push("..");
+        }
+        for part in &target_parts[common..] {
+            rel_repo.push(part);
+        }
+        assert!(!rel_repo.is_absolute());
+
+        let rel_snap1 = RepoSnapshotInput {
+            repo_files: vec![SnapshotFileEntry {
+                rel_path: "sub/only.rs".to_string(),
+                content: b"fn x() {}\n".to_vec(),
+            }],
+            ..Default::default()
+        };
+        let rel_bytes1 = pack_repo_snapshot_tar_zst_with_limits(&rel_snap1, 64, 100).unwrap();
+        let rel_s1 = sync_repo_snapshot_with_limits(
+            &rel_bytes1,
+            &rel_repo,
+            &BTreeSet::new(),
+            &limits,
+            64,
+            100,
+        )
+        .unwrap();
+        let rel_snap2 = RepoSnapshotInput::default();
+        let rel_bytes2 = pack_repo_snapshot_tar_zst_with_limits(&rel_snap2, 64, 100).unwrap();
+        let rel_s2 = sync_repo_snapshot_with_limits(
+            &rel_bytes2,
+            &rel_repo,
+            &rel_s1.managed_files,
+            &limits,
+            64,
+            100,
+        )
+        .unwrap();
+        assert_eq!(rel_s2.deleted_paths, vec!["sub/only.rs"]);
+        assert!(!abs_repo.join("sub").exists());
+        assert!(abs_repo.is_dir());
     }
 }

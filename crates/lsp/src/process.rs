@@ -14,7 +14,8 @@ use tokio::time::timeout;
 const PROCESS_TERM_GRACE: Duration = Duration::from_secs(3);
 #[cfg(unix)]
 const PROCESS_POLL_INTERVAL: Duration = Duration::from_millis(25);
-const STDERR_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+pub(crate) const PIPE_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_POST_CAP_DISCARD_BYTES: usize = 8 * 1024 * 1024;
 
 /// Result of running one bounded command to completion or timeout.
 pub(crate) struct CommandOutput {
@@ -27,9 +28,76 @@ pub(crate) struct CommandOutput {
 }
 
 #[derive(Default)]
-struct CappedBuffer {
-    bytes: Vec<u8>,
-    truncated: bool,
+pub(crate) struct CappedBuffer {
+    pub bytes: Vec<u8>,
+    pub truncated: bool,
+}
+
+/// Spawned pipe reader task whose captured bytes stay available if draining times out.
+pub(crate) struct CappedPipeTask {
+    task: tokio::task::JoinHandle<()>,
+    buffer: Arc<Mutex<CappedBuffer>>,
+}
+
+impl CappedPipeTask {
+    pub(crate) fn spawn<R: AsyncRead + Unpin + Send + 'static>(reader: R, cap: usize) -> Self {
+        Self::spawn_bounded(reader, cap, MAX_POST_CAP_DISCARD_BYTES)
+    }
+
+    fn spawn_bounded<R: AsyncRead + Unpin + Send + 'static>(
+        reader: R,
+        cap: usize,
+        max_discard: usize,
+    ) -> Self {
+        let buffer = Arc::new(Mutex::new(CappedBuffer::default()));
+        let task = tokio::spawn(read_stream_capped(
+            reader,
+            cap,
+            max_discard,
+            Arc::clone(&buffer),
+        ));
+        Self { task, buffer }
+    }
+
+    /// Waits up to `drain_timeout`, aborting on expiry while preserving captured bytes.
+    pub(crate) async fn drain(mut self, drain_timeout: Duration) -> CappedBuffer {
+        if timeout(drain_timeout, &mut self.task).await.is_err() {
+            self.task.abort();
+            let _ = (&mut self.task).await;
+        }
+        let mut guard = self.buffer.lock().unwrap_or_else(PoisonError::into_inner);
+        std::mem::take(&mut *guard)
+    }
+
+    pub(crate) fn abort(self) {
+        self.task.abort();
+    }
+}
+
+/// Spawns `program` in its own Unix process group with piped stdout and stderr.
+pub(crate) fn spawn_in_process_group(
+    program: &str,
+    args: &[String],
+    cwd: &Path,
+    envs: &[(String, String)],
+    stdin_cfg: Stdio,
+) -> io::Result<(Child, ProcessGroupGuard)> {
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .current_dir(cwd)
+        .stdin(stdin_cfg)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    for (key, value) in envs {
+        cmd.env(key, value);
+    }
+    #[cfg(unix)]
+    cmd.process_group(0);
+
+    let child = cmd.spawn()?;
+    let pg_guard = ProcessGroupGuard::new(child.id());
+    Ok((child, pg_guard))
 }
 
 /// Ensures a spawned child process group is killed if its owner drops early.
@@ -142,21 +210,8 @@ pub(crate) async fn run_command_bounded(
     max_stderr_bytes: usize,
     wall_timeout: Duration,
 ) -> io::Result<CommandOutput> {
-    let mut cmd = Command::new(program);
-    cmd.args(args)
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    for (key, value) in envs {
-        cmd.env(key, value);
-    }
-    #[cfg(unix)]
-    cmd.process_group(0);
-
-    let mut child = cmd.spawn()?;
-    let mut pg_guard = ProcessGroupGuard::new(child.id());
+    let (mut child, mut pg_guard) =
+        spawn_in_process_group(program, args, cwd, envs, Stdio::null())?;
 
     let stdout_pipe = child
         .stdout
@@ -167,18 +222,8 @@ pub(crate) async fn run_command_bounded(
         .take()
         .ok_or_else(|| io::Error::other("stderr pipe missing"))?;
 
-    let stdout_buf = Arc::new(Mutex::new(CappedBuffer::default()));
-    let stderr_buf = Arc::new(Mutex::new(CappedBuffer::default()));
-    let mut stdout_task = tokio::spawn(read_stream_capped(
-        stdout_pipe,
-        max_stdout_bytes,
-        Arc::clone(&stdout_buf),
-    ));
-    let mut stderr_task = tokio::spawn(read_stream_capped(
-        stderr_pipe,
-        max_stderr_bytes,
-        Arc::clone(&stderr_buf),
-    ));
+    let stdout_task = CappedPipeTask::spawn(stdout_pipe, max_stdout_bytes);
+    let stderr_task = CappedPipeTask::spawn(stderr_pipe, max_stderr_bytes);
 
     let (exit_code, timed_out) = match timeout(wall_timeout, child.wait()).await {
         Ok(Ok(status)) => {
@@ -197,8 +242,8 @@ pub(crate) async fn run_command_bounded(
         }
     };
 
-    let stdout = drain_task(&mut stdout_task, &stdout_buf).await;
-    let stderr = drain_task(&mut stderr_task, &stderr_buf).await;
+    let stdout = stdout_task.drain(PIPE_DRAIN_TIMEOUT).await;
+    let stderr = stderr_task.drain(PIPE_DRAIN_TIMEOUT).await;
     Ok(CommandOutput {
         exit_code,
         timed_out,
@@ -209,56 +254,140 @@ pub(crate) async fn run_command_bounded(
     })
 }
 
-/// Drains a spawned stream reader task, preserving captured bytes if the drain times out.
-async fn drain_task(
-    task: &mut tokio::task::JoinHandle<()>,
-    buffer: &Arc<Mutex<CappedBuffer>>,
-) -> CappedBuffer {
-    if timeout(STDERR_DRAIN_TIMEOUT, &mut *task).await.is_err() {
-        task.abort();
-        let _ = (&mut *task).await;
-    }
-    let mut guard = buffer.lock().unwrap_or_else(PoisonError::into_inner);
-    std::mem::take(&mut *guard)
-}
-
 async fn read_stream_capped<R: AsyncRead + Unpin>(
     mut reader: R,
     cap: usize,
+    max_discard: usize,
     buffer: Arc<Mutex<CappedBuffer>>,
 ) {
     let mut chunk = [0u8; 8192];
+    let mut captured = 0usize;
+    let mut truncated = false;
+    let mut discarded = 0usize;
+
     loop {
         match reader.read(&mut chunk).await {
             Ok(0) | Err(_) => break,
             Ok(n) => {
-                let mut guard = buffer.lock().unwrap_or_else(PoisonError::into_inner);
-                if guard.bytes.len() < cap {
-                    let take = n.min(cap - guard.bytes.len());
-                    guard.bytes.extend_from_slice(&chunk[..take]);
-                    if take < n {
-                        guard.truncated = true;
+                if captured < cap {
+                    let take = n.min(cap - captured);
+                    let overflow = n - take;
+                    {
+                        let mut guard = buffer.lock().unwrap_or_else(PoisonError::into_inner);
+                        guard.bytes.extend_from_slice(&chunk[..take]);
+                        if overflow > 0 {
+                            guard.truncated = true;
+                        }
+                    }
+                    captured += take;
+                    if overflow > 0 {
+                        truncated = true;
+                        discarded = discarded.saturating_add(overflow);
+                        if discarded >= max_discard {
+                            break;
+                        }
                     }
                 } else {
-                    guard.truncated = true;
+                    if !truncated {
+                        let mut guard = buffer.lock().unwrap_or_else(PoisonError::into_inner);
+                        guard.truncated = true;
+                        truncated = true;
+                    }
+                    discarded = discarded.saturating_add(n);
+                    if discarded >= max_discard {
+                        break;
+                    }
                 }
             }
         }
     }
 }
 
-/// Reads bytes from an async reader into a capped buffer, returning captured text.
-pub(crate) async fn read_pipe_capped<R: AsyncRead + Unpin>(mut reader: R, cap: usize) -> Vec<u8> {
-    let mut out = Vec::new();
-    let mut chunk = [0u8; 4096];
-    while let Ok(n) = reader.read(&mut chunk).await {
-        if n == 0 {
-            break;
-        }
-        if out.len() < cap {
-            let take = n.min(cap - out.len());
-            out.extend_from_slice(&chunk[..take]);
-        }
+#[cfg(test)]
+mod tests {
+    use tempfile::TempDir;
+    use tokio::io::AsyncWriteExt as _;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn run_command_bounded_caps_output_sets_truncation_flags_and_handles_timeout() {
+        let tmp = TempDir::new().unwrap();
+        let out = run_command_bounded(
+            "sh",
+            &[
+                "-c".to_string(),
+                "printf '0123456789abcdefghij'; printf 'ABCDEFGHIJ0123456789' >&2".to_string(),
+            ],
+            tmp.path(),
+            &[],
+            16,
+            16,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.exit_code, Some(0));
+        assert!(!out.timed_out);
+        assert_eq!(out.stdout.len(), 16);
+        assert!(out.stdout_truncated);
+        assert_eq!(out.stderr.len(), 16);
+        assert!(out.stderr_truncated);
+
+        let small = run_command_bounded(
+            "sh",
+            &["-c".to_string(), "printf 'ok'".to_string()],
+            tmp.path(),
+            &[],
+            16,
+            16,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        assert_eq!(small.stdout, b"ok");
+        assert!(!small.stdout_truncated);
+        assert!(!small.stderr_truncated);
+
+        let timed = run_command_bounded(
+            "sh",
+            &["-c".to_string(), "sleep 30".to_string()],
+            tmp.path(),
+            &[],
+            16,
+            16,
+            Duration::from_millis(100),
+        )
+        .await
+        .unwrap();
+        assert!(timed.timed_out);
+        assert_eq!(timed.exit_code, None);
     }
-    out
+
+    #[tokio::test]
+    async fn capped_pipe_task_preserves_bytes_on_drain_timeout_and_stops_after_discard_limit() {
+        let (mut writer, reader) = tokio::io::duplex(64);
+        let task = CappedPipeTask::spawn_bounded(reader, 64, 64);
+        writer.write_all(b"partial-bytes").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let drained = task.drain(Duration::from_millis(50)).await;
+        assert_eq!(drained.bytes, b"partial-bytes");
+        assert!(!drained.truncated);
+        drop(writer);
+
+        let (mut overflow_writer, overflow_reader) = tokio::io::duplex(64);
+        let overflow_task = CappedPipeTask::spawn_bounded(overflow_reader, 16, 32);
+        let mut saw_broken_pipe = false;
+        for _ in 0..64 {
+            if overflow_writer.write_all(&[b'x'; 32]).await.is_err() {
+                saw_broken_pipe = true;
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(saw_broken_pipe);
+        let overflow = overflow_task.drain(Duration::from_secs(1)).await;
+        assert_eq!(overflow.bytes.len(), 16);
+        assert!(overflow.truncated);
+    }
 }

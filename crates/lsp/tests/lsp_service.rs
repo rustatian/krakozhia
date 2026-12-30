@@ -4,7 +4,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 
 use krakozhia_artifacts::{
     ArtifactKey, ArtifactStore, RepoSnapshotInput, SnapshotFileEntry, pack_repo_snapshot_tar_zst,
@@ -27,6 +27,7 @@ use tokio_util::sync::CancellationToken;
 const MOCK_LSP_PY: &str = r#"import json
 import os
 import sys
+import time
 
 log_path = sys.argv[1]
 dep_path = sys.argv[2]
@@ -92,6 +93,7 @@ while True:
     log(event)
 
     if method == "initialize":
+        time.sleep(0.05)
         root_uri = params.get("rootUri") or ""
         caps = params.get("capabilities") or {}
         supports_server_status = bool((caps.get("experimental") or {}).get("serverStatusNotification"))
@@ -458,6 +460,8 @@ async fn lsp_service_handles_prepare_mcp_tools_ast_search_sync_and_delete() {
     assert_eq!(prep_resp.active_lsps.len(), 1);
     assert_eq!(prep_resp.active_lsps[0].server, "rust-analyzer");
     assert_eq!(prep_resp.active_lsps[0].state, LspServerState::Ready);
+    assert_eq!(h.manager.reap_idle_lsps().await, 0);
+    assert_eq!(h.manager.runtime_counts().await.running_servers, 1);
 
     let mcp_url = format!("{}/mcp/rev_1", h.base_url);
     let tools_resp = mcp_call(
@@ -652,6 +656,29 @@ async fn lsp_service_handles_prepare_mcp_tools_ast_search_sync_and_delete() {
         );
     }
 
+    for bad_pos in [(0, 1), (1, 0)] {
+        let invalid_pos = mcp_call(
+            &h.client,
+            &mcp_url,
+            json!({
+                "jsonrpc": "2.0", "id": 14, "method": "tools/call",
+                "params": { "name": "lsp_hover", "arguments": { "path": "src/lib.rs", "line": bad_pos.0, "character": bad_pos.1 } }
+            }),
+        )
+        .await;
+        assert_eq!(
+            invalid_pos
+                .pointer("/result/isError")
+                .and_then(Value::as_bool),
+            Some(true)
+        );
+        let msg = invalid_pos
+            .pointer("/result/content/0/text")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        assert!(msg.contains(">= 1"), "unexpected error text: {msg}");
+    }
+
     let non_rust_macro = mcp_call(
         &h.client,
         &mcp_url,
@@ -666,6 +693,14 @@ async fn lsp_service_handles_prepare_mcp_tools_ast_search_sync_and_delete() {
             .pointer("/result/isError")
             .and_then(Value::as_bool),
         Some(true)
+    );
+    let macro_msg = non_rust_macro
+        .pointer("/result/content/0/text")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    assert!(
+        macro_msg.contains("Rust"),
+        "unexpected error text: {macro_msg}"
     );
 
     // Open src/old.rs before rev 2 deletes it.
@@ -730,6 +765,22 @@ async fn lsp_service_handles_prepare_mcp_tools_ast_search_sync_and_delete() {
         .unwrap();
     assert!(del_resp.removed);
     assert!(!h.cache_dir.join("workspaces/rev_1").exists());
+    let after_del = mcp_call(
+        &h.client,
+        &mcp_url,
+        json!({
+            "jsonrpc": "2.0", "id": 17, "method": "tools/call",
+            "params": { "name": "lsp_hover", "arguments": { "path": "src/lib.rs", "line": 1, "character": 1 } }
+        }),
+    )
+    .await;
+    assert_eq!(
+        after_del
+            .pointer("/result/isError")
+            .and_then(Value::as_bool),
+        Some(true)
+    );
+    assert_eq!(h.manager.runtime_counts().await.active_workspaces, 0);
 
     let events = h.read_events();
     let hover_pos = events
@@ -780,6 +831,11 @@ async fn lsp_service_handles_prepare_mcp_tools_ast_search_sync_and_delete() {
         .find(|u| u.ends_with("/src/old.rs"))
         .unwrap();
     assert_eq!(old_close_uri, old_open_uri);
+    assert!(
+        events
+            .iter()
+            .any(|e| e.get("reply_id") == Some(&json!(9001)))
+    );
     assert!(events.iter().any(
         |e| e.get("reply_id") == Some(&json!(9002)) && e.get("result") == Some(&json!([null]))
     ));
@@ -832,25 +888,30 @@ async fn lsp_service_reaps_idle_servers_and_recovers_after_crash_and_manifest_ch
     assert_eq!(reaped, 1);
     assert_eq!(h.manager.runtime_counts().await.running_servers, 0);
 
-    // Next MCP request lazily spawns a new server instance.
+    // Concurrent cold MCP requests serialize behind session_start_locks and spawn one server.
     let mcp_url = format!("{}/mcp/rev_life", h.base_url);
-    let _ = extract_tool_json(
-        &mcp_call(
+    let hover_req = |id: i64| {
+        mcp_call(
             &h.client,
             &mcp_url,
             json!({
-                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "jsonrpc": "2.0", "id": id, "method": "tools/call",
                 "params": { "name": "lsp_hover", "arguments": { "path": "src/lib.rs", "line": 1, "character": 1 } }
             }),
         )
-        .await,
-    );
-    let second_pid = h
+    };
+    let (resp_a, resp_b) = tokio::join!(hover_req(1), hover_req(2));
+    assert_eq!(extract_tool_json(&resp_a)["content"], "fn demo() -> usize");
+    assert_eq!(extract_tool_json(&resp_b)["content"], "fn demo() -> usize");
+    assert_eq!(h.manager.runtime_counts().await.running_servers, 1);
+    let new_pids: std::collections::BTreeSet<i64> = h
         .read_events()
         .iter()
         .filter_map(|e| e["pid"].as_i64())
-        .find(|p| *p != first_pid)
-        .expect("lazy restart must spawn new pid");
+        .filter(|p| *p != first_pid)
+        .collect();
+    assert_eq!(new_pids.len(), 1, "expected single cold-started lsp pid");
+    let second_pid = *new_pids.iter().next().unwrap();
 
     // Hovering src/crash.rs terminates the child; the next hover recovers cleanly.
     let crashed = mcp_call(
@@ -949,8 +1010,19 @@ async fn lsp_service_loads_and_evicts_pre_restart_workspaces() {
         )
         .await;
     let _ = h.prepare("rev_old", 1, k1).await;
-    tokio::time::sleep(Duration::from_millis(1100)).await;
     let _ = h.prepare("rev_new", 1, k2).await;
+    let set_mtime = |id: &str, secs: u64| {
+        let managed = h
+            .cache_dir
+            .join("workspaces")
+            .join(id)
+            .join("managed_files.json");
+        let fh = fs::OpenOptions::new().write(true).open(managed).unwrap();
+        fh.set_modified(UNIX_EPOCH + Duration::from_secs(secs))
+            .unwrap();
+    };
+    set_mtime("rev_old", 1_000);
+    set_mtime("rev_new", 2_000);
     let TestHarness {
         _tmp: keep_tmp,
         cache_dir,
