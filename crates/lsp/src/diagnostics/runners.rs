@@ -26,6 +26,36 @@ enum ExecResult {
 }
 
 type FileLinterParser = fn(&str, &Path, Option<&Path>) -> Vec<StaticDiagnostic>;
+type ProjectLinterParser = fn(&str, &Path, &Path, Option<&Path>) -> Vec<StaticDiagnostic>;
+
+impl RunnerContext<'_> {
+    async fn parse_in_blocking<F>(&self, out: &mut Vec<StaticDiagnostic>, f: F)
+    where
+        F: FnOnce(&Path, Option<&Path>) -> Vec<StaticDiagnostic> + Send + 'static,
+    {
+        let repo_dir = self.repo_dir.to_path_buf();
+        let canon_repo = self.canon_repo.map(Path::to_path_buf);
+        let parsed = tokio::task::spawn_blocking(move || f(&repo_dir, canon_repo.as_deref()))
+            .await
+            .unwrap_or_default();
+        out.extend(parsed);
+    }
+
+    async fn parse_project_stdout(
+        &self,
+        project_root: &Path,
+        stdout: Vec<u8>,
+        parser: ProjectLinterParser,
+        out: &mut Vec<StaticDiagnostic>,
+    ) {
+        let base_dir = project_root.to_path_buf();
+        self.parse_in_blocking(out, move |repo_dir, canon_repo| {
+            let text = String::from_utf8_lossy(&stdout);
+            parser(&text, &base_dir, repo_dir, canon_repo)
+        })
+        .await;
+    }
+}
 
 pub(super) struct FileLinterSpec<'a> {
     pub program: &'a str,
@@ -54,6 +84,7 @@ pub(super) async fn run_file_linter(
         ctx.repo_dir,
         &[],
         ctx.cfg.diagnostic_timeout,
+        true,
         warnings,
     )
     .await
@@ -68,16 +99,12 @@ pub(super) async fn run_file_linter(
         } else {
             output.stdout
         };
-        let repo_dir = ctx.repo_dir.to_path_buf();
-        let canon_repo = ctx.canon_repo.map(Path::to_path_buf);
         let parser = spec.parser;
-        out.extend(
-            parse_in_blocking(move || {
-                let raw = String::from_utf8_lossy(&raw_bytes);
-                parser(&raw, &repo_dir, canon_repo.as_deref())
-            })
-            .await,
-        );
+        ctx.parse_in_blocking(out, move |repo_dir, canon_repo| {
+            let raw = String::from_utf8_lossy(&raw_bytes);
+            parser(&raw, repo_dir, canon_repo)
+        })
+        .await;
     }
 }
 
@@ -102,6 +129,7 @@ pub(super) async fn run_cargo_clippy(
         project_root,
         &envs,
         ctx.cfg.diagnostic_timeout,
+        true,
         warnings,
     )
     .await
@@ -109,22 +137,13 @@ pub(super) async fn run_cargo_clippy(
         if output.stdout_truncated {
             warnings.push("cargo clippy output truncated at 8 MiB".to_string());
         }
-        let stdout_bytes = output.stdout;
-        let base_dir = project_root.to_path_buf();
-        let repo_dir = ctx.repo_dir.to_path_buf();
-        let canon_repo = ctx.canon_repo.map(Path::to_path_buf);
-        out.extend(
-            parse_in_blocking(move || {
-                let stdout = String::from_utf8_lossy(&stdout_bytes);
-                parsers::parse_cargo_clippy_json(
-                    &stdout,
-                    &base_dir,
-                    &repo_dir,
-                    canon_repo.as_deref(),
-                )
-            })
-            .await,
-        );
+        ctx.parse_project_stdout(
+            project_root,
+            output.stdout,
+            parsers::parse_cargo_clippy_json,
+            out,
+        )
+        .await;
     }
 }
 
@@ -147,6 +166,7 @@ pub(super) async fn run_go_checks(
         project_root,
         &envs,
         ctx.cfg.diagnostic_timeout,
+        true,
         warnings,
     )
     .await
@@ -155,22 +175,13 @@ pub(super) async fn run_go_checks(
             if output.stdout_truncated {
                 warnings.push("golangci-lint output truncated at 8 MiB".to_string());
             }
-            let stdout_bytes = output.stdout;
-            let base_dir = project_root.to_path_buf();
-            let repo_dir = ctx.repo_dir.to_path_buf();
-            let canon_repo = ctx.canon_repo.map(Path::to_path_buf);
-            out.extend(
-                parse_in_blocking(move || {
-                    let stdout = String::from_utf8_lossy(&stdout_bytes);
-                    parsers::parse_golangci_lint_json(
-                        &stdout,
-                        &base_dir,
-                        &repo_dir,
-                        canon_repo.as_deref(),
-                    )
-                })
-                .await,
-            );
+            ctx.parse_project_stdout(
+                project_root,
+                output.stdout,
+                parsers::parse_golangci_lint_json,
+                out,
+            )
+            .await;
         }
         ExecResult::NotFound => {
             let vet_args = vec!["vet".to_string(), "-json".to_string(), "./...".to_string()];
@@ -180,6 +191,7 @@ pub(super) async fn run_go_checks(
                 project_root,
                 &envs,
                 ctx.cfg.diagnostic_timeout,
+                true,
                 warnings,
             )
             .await
@@ -187,22 +199,13 @@ pub(super) async fn run_go_checks(
                 if output.stdout_truncated {
                     warnings.push("go vet output truncated at 8 MiB".to_string());
                 }
-                let stdout_bytes = output.stdout;
-                let base_dir = project_root.to_path_buf();
-                let repo_dir = ctx.repo_dir.to_path_buf();
-                let canon_repo = ctx.canon_repo.map(Path::to_path_buf);
-                out.extend(
-                    parse_in_blocking(move || {
-                        let stdout = String::from_utf8_lossy(&stdout_bytes);
-                        parsers::parse_go_vet_json(
-                            &stdout,
-                            &base_dir,
-                            &repo_dir,
-                            canon_repo.as_deref(),
-                        )
-                    })
-                    .await,
-                );
+                ctx.parse_project_stdout(
+                    project_root,
+                    output.stdout,
+                    parsers::parse_go_vet_json,
+                    out,
+                )
+                .await;
             }
         }
         ExecResult::OtherFailure => {}
@@ -268,6 +271,7 @@ pub(super) async fn run_node_install(
         project_root,
         &envs,
         ctx.cfg.diagnostic_timeout,
+        false,
         warnings,
     )
     .await
@@ -297,6 +301,7 @@ pub(super) async fn run_tsc(
         project_root,
         &[],
         ctx.cfg.diagnostic_timeout,
+        true,
         warnings,
     )
     .await
@@ -304,17 +309,8 @@ pub(super) async fn run_tsc(
         if output.stdout_truncated {
             warnings.push("tsc output truncated at 8 MiB".to_string());
         }
-        let stdout_bytes = output.stdout;
-        let base_dir = project_root.to_path_buf();
-        let repo_dir = ctx.repo_dir.to_path_buf();
-        let canon_repo = ctx.canon_repo.map(Path::to_path_buf);
-        out.extend(
-            parse_in_blocking(move || {
-                let stdout = String::from_utf8_lossy(&stdout_bytes);
-                parsers::parse_tsc_output(&stdout, &base_dir, &repo_dir, canon_repo.as_deref())
-            })
-            .await,
-        );
+        ctx.parse_project_stdout(project_root, output.stdout, parsers::parse_tsc_output, out)
+            .await;
     }
 }
 
@@ -338,6 +334,7 @@ pub(super) async fn run_clang_tidy(
         ctx.repo_dir,
         &[],
         ctx.cfg.diagnostic_timeout,
+        true,
         warnings,
     )
     .await
@@ -347,23 +344,16 @@ pub(super) async fn run_clang_tidy(
         }
         let stdout_bytes = output.stdout;
         let stderr_bytes = output.stderr;
-        let repo_dir = ctx.repo_dir.to_path_buf();
-        let canon_repo = ctx.canon_repo.map(Path::to_path_buf);
-        out.extend(
-            parse_in_blocking(move || {
-                let stdout = String::from_utf8_lossy(&stdout_bytes);
-                let stderr = String::from_utf8_lossy(&stderr_bytes);
-                let mut diags =
-                    parsers::parse_clang_tidy_output(&stdout, &repo_dir, canon_repo.as_deref());
-                diags.extend(parsers::parse_clang_tidy_output(
-                    &stderr,
-                    &repo_dir,
-                    canon_repo.as_deref(),
-                ));
-                diags
-            })
-            .await,
-        );
+        ctx.parse_in_blocking(out, move |repo_dir, canon_repo| {
+            let stdout = String::from_utf8_lossy(&stdout_bytes);
+            let stderr = String::from_utf8_lossy(&stderr_bytes);
+            let mut diags = parsers::parse_clang_tidy_output(&stdout, repo_dir, canon_repo);
+            diags.extend(parsers::parse_clang_tidy_output(
+                &stderr, repo_dir, canon_repo,
+            ));
+            diags
+        })
+        .await;
     }
 }
 
@@ -399,28 +389,27 @@ pub(super) async fn run_kubeconform(
     .await;
 }
 
-async fn parse_in_blocking<F>(f: F) -> Vec<StaticDiagnostic>
-where
-    F: FnOnce() -> Vec<StaticDiagnostic> + Send + 'static,
-{
-    tokio::task::spawn_blocking(f).await.unwrap_or_default()
-}
-
 async fn exec_optional(
     program: &str,
     args: &[String],
     cwd: &Path,
     envs: &[(String, String)],
     wall_timeout: std::time::Duration,
+    capture_output: bool,
     warnings: &mut Vec<String>,
 ) -> ExecResult {
+    let (max_stdout, max_stderr) = if capture_output {
+        (MAX_DIAG_STDOUT_BYTES, MAX_DIAG_STDERR_BYTES)
+    } else {
+        (0, 0)
+    };
     match run_command_bounded(
         program,
         args,
         cwd,
         envs,
-        MAX_DIAG_STDOUT_BYTES,
-        MAX_DIAG_STDERR_BYTES,
+        max_stdout,
+        max_stderr,
         wall_timeout,
     )
     .await
@@ -429,7 +418,18 @@ async fn exec_optional(
             warnings.push(format!("{program} timed out"));
             ExecResult::OtherFailure
         }
-        Ok(output) => ExecResult::Ran(output),
+        Ok(output) => {
+            if output.exit_code.is_none() {
+                warnings.push(format!("{program} terminated by signal"));
+            }
+            if output.stdout_discard_limit_hit {
+                warnings.push(format!("{program} stdout exceeded discard limit"));
+            }
+            if output.stderr_discard_limit_hit {
+                warnings.push(format!("{program} stderr exceeded discard limit"));
+            }
+            ExecResult::Ran(output)
+        }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             warnings.push(format!("{program} is not installed"));
             ExecResult::NotFound
@@ -444,5 +444,125 @@ async fn exec_optional(
 fn push_safe_rel_paths(args: &mut Vec<String>, files: &[String]) {
     for rel in files {
         args.push(format!("./{rel}"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[test]
+    fn plan_node_install_command_handles_lockfiles_and_node_modules() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        let sub = repo.join("web");
+        fs::create_dir_all(&sub).unwrap();
+
+        let empty_mods = HashSet::new();
+        assert!(plan_node_install_command(&repo, &sub, &empty_mods).is_none());
+
+        fs::write(sub.join("pnpm-lock.yaml"), "lockfileVersion: 9.0\n").unwrap();
+        let pnpm = plan_node_install_command(&repo, &sub, &empty_mods).unwrap();
+        assert_eq!(pnpm.program, "pnpm");
+        assert!(pnpm.args.iter().any(|a| a == "--ignore-pnpmfile"));
+
+        fs::create_dir_all(sub.join("node_modules")).unwrap();
+        assert!(plan_node_install_command(&repo, &sub, &empty_mods).is_none());
+        let pnpm_mod = HashSet::from(["web/pnpm-lock.yaml".to_string()]);
+        assert_eq!(
+            plan_node_install_command(&repo, &sub, &pnpm_mod)
+                .unwrap()
+                .program,
+            "pnpm"
+        );
+
+        fs::remove_file(sub.join("pnpm-lock.yaml")).unwrap();
+        fs::remove_dir_all(sub.join("node_modules")).unwrap();
+        fs::write(sub.join("package-lock.json"), "{}").unwrap();
+        let npm = plan_node_install_command(&repo, &sub, &empty_mods).unwrap();
+        assert_eq!(npm.program, "npm");
+        assert!(npm.args.iter().any(|a| a == "ci"));
+
+        fs::create_dir_all(sub.join("node_modules")).unwrap();
+        assert!(plan_node_install_command(&repo, &sub, &empty_mods).is_none());
+        let npm_mod = HashSet::from(["web/package-lock.json".to_string()]);
+        assert_eq!(
+            plan_node_install_command(&repo, &sub, &npm_mod)
+                .unwrap()
+                .program,
+            "npm"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_file_linter_warns_on_stderr_truncation_and_parses_diagnostics() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let script = tmp.path().join("mock-swift-lint.sh");
+        fs::write(
+            &script,
+            "#!/bin/sh\n\
+             printf './Sources/App.swift:4:1: warning: [Indent] indent by 2 spaces\\n' >&2\n\
+             head -c 263000 /dev/zero | tr '\\0' 'x' >&2\n",
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cfg = LspConfig::from_lookup(|_| None).unwrap();
+        let ctx = RunnerContext {
+            cfg: &cfg,
+            repo_dir: &repo,
+            canon_repo: None,
+        };
+        let files = vec!["Sources/App.swift".to_string()];
+        let mut diags = Vec::new();
+        let mut warnings = Vec::new();
+        run_file_linter(
+            &ctx,
+            FileLinterSpec {
+                program: script.to_str().unwrap(),
+                prefix_args: Vec::new(),
+                files: &files,
+                parse_stderr: true,
+                parser: parsers::parse_swift_format_output,
+            },
+            &mut diags,
+            &mut warnings,
+        )
+        .await;
+        assert_eq!(diags.len(), 1);
+        assert_eq!(diags[0].path, "Sources/App.swift");
+        assert!(
+            warnings.iter().any(|w| w.contains("stderr truncated")),
+            "expected stderr truncation warning, got: {warnings:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn exec_optional_warns_on_signal_termination() {
+        let tmp = TempDir::new().unwrap();
+        let mut warnings = Vec::new();
+        let res = exec_optional(
+            "sh",
+            &["-c".to_string(), "kill -KILL $$".to_string()],
+            tmp.path(),
+            &[],
+            Duration::from_secs(5),
+            true,
+            &mut warnings,
+        )
+        .await;
+        assert!(matches!(res, ExecResult::Ran(_)));
+        assert!(
+            warnings.iter().any(|w| w.contains("terminated by signal")),
+            "expected signal warning, got: {warnings:?}"
+        );
     }
 }

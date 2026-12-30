@@ -67,7 +67,7 @@ struct PreparedSyncChanges {
 pub(crate) struct LspSession {
     pub key: LspTargetKey,
     client: JsonRpcClient,
-    roots: CanonicalRoots,
+    roots: Arc<CanonicalRoots>,
     opened_docs: Mutex<HashMap<String, i32>>,
     state: Mutex<LspServerState>,
     last_used_epoch_secs: AtomicI64,
@@ -96,9 +96,9 @@ impl LspSession {
         })
         .await
         .map_err(|err| LspServiceError::Internal(format!("root canonicalize failed: {err}")))?;
-        let roots = roots.ok_or_else(|| {
+        let roots = Arc::new(roots.ok_or_else(|| {
             LspServiceError::NotFound("workspace repository directory is missing".to_string())
-        })?;
+        })?);
         let root_uri = Url::from_file_path(&canon_root)
             .map_err(|()| LspServiceError::Internal("invalid workspace root URI".to_string()))?
             .to_string();
@@ -233,7 +233,7 @@ impl LspSession {
     ) {
         self.touch();
         let opened_snapshot: HashMap<String, i32> = self.opened_docs.lock().await.clone();
-        let roots = self.roots.clone();
+        let roots = Arc::clone(&self.roots);
         let created_vec = created.to_vec();
         let modified_vec = modified.to_vec();
         let deleted_vec = deleted.to_vec();
@@ -503,9 +503,9 @@ impl LspSession {
         let effective_limit = limit
             .unwrap_or(DEFAULT_LOCATION_LIMIT)
             .clamp(1, MAX_LOCATION_LIMIT);
-        let mut roots = self.roots.clone();
+        let roots = Arc::clone(&self.roots);
         tokio::task::spawn_blocking(move || {
-            normalize_incoming_calls(target_name, &incoming, &mut roots, effective_limit)
+            normalize_incoming_calls(target_name, &incoming, &roots, effective_limit)
         })
         .await
         .map_err(|err| LspServiceError::Internal(format!("call hierarchy decode failed: {err}")))
@@ -518,7 +518,7 @@ impl LspSession {
         timeout: Duration,
     ) -> Result<DocumentSymbolsResult, LspServiceError> {
         self.touch();
-        let roots = self.roots.clone();
+        let roots = Arc::clone(&self.roots);
         let rel_owned = rel_path.to_string();
         let (resolved, file_text) = tokio::task::spawn_blocking(move || {
             let resolved = roots.resolve_workspace_file(&rel_owned)?;
@@ -608,8 +608,8 @@ impl LspSession {
         value: Value,
         limit: usize,
     ) -> Result<LocationsResult, LspServiceError> {
-        let mut roots = self.roots.clone();
-        tokio::task::spawn_blocking(move || normalize_locations_value(&value, &mut roots, limit))
+        let roots = Arc::clone(&self.roots);
+        tokio::task::spawn_blocking(move || normalize_locations_value(&value, &roots, limit))
             .await
             .map_err(|err| LspServiceError::Internal(format!("location decode failed: {err}")))
     }
@@ -625,7 +625,7 @@ impl LspSession {
                 "line and character must be >= 1".to_string(),
             ));
         }
-        let roots = self.roots.clone();
+        let roots = Arc::clone(&self.roots);
         let rel_owned = rel_path.to_string();
         let (resolved, text) = tokio::task::spawn_blocking(move || {
             let resolved = roots.resolve_workspace_file(&rel_owned)?;

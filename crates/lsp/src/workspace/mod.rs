@@ -901,4 +901,128 @@ mod tests {
         }
         assert!(!trash_dir.exists());
     }
+
+    async fn put_readme_snapshot(store: &ArtifactStore, review_id: &str) -> String {
+        let key = ArtifactKey::revision_snapshot_attempt(review_id, 1, "a1").unwrap();
+        let snap = krakozhia_artifacts::RepoSnapshotInput {
+            repo_files: vec![krakozhia_artifacts::SnapshotFileEntry {
+                rel_path: "README.md".to_string(),
+                content: format!("# {review_id}\n").into_bytes(),
+            }],
+            ..Default::default()
+        };
+        store
+            .put_bytes_create(
+                &key,
+                krakozhia_artifacts::pack_repo_snapshot_tar_zst(&snap).unwrap(),
+            )
+            .await
+            .unwrap();
+        key.to_string()
+    }
+
+    #[tokio::test]
+    async fn concurrent_prepare_enforces_max_workspaces_eviction() {
+        let tmp = TempDir::new().unwrap();
+        let cfg = LspConfig::from_lookup(|k| match k {
+            "KRAKOZHIA_LSP_CACHE_DIR" => Some(tmp.path().to_string_lossy().into_owned()),
+            "KRAKOZHIA_LSP_MAX_WORKSPACES" => Some("2".to_string()),
+            "KRAKOZHIA_LSP_LRU_HIGH_WATER_PCT" => Some("99".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        let store = ArtifactStore::in_memory();
+        let manager = WorkspaceManager::new(store.clone(), cfg, Arc::new(MetricsRegistry::new()));
+
+        let k1 = put_readme_snapshot(&store, "rev_1").await;
+        let k2 = put_readme_snapshot(&store, "rev_2").await;
+        let k3 = put_readme_snapshot(&store, "rev_3").await;
+        let k4 = put_readme_snapshot(&store, "rev_4").await;
+
+        let req = |id: &str, key: String| LspWorkspacePrepareRequest {
+            review_id: id.to_string(),
+            revision: 1,
+            snapshot_key: key,
+            changed_files: vec!["README.md".to_string()],
+            languages: Vec::new(),
+        };
+        manager.prepare(req("rev_1", k1)).await.unwrap();
+        manager.prepare(req("rev_2", k2)).await.unwrap();
+        {
+            let map = manager.workspaces.read().await;
+            map["rev_1"]
+                .last_used_epoch_secs
+                .store(100, Ordering::Release);
+            map["rev_2"]
+                .last_used_epoch_secs
+                .store(200, Ordering::Release);
+        }
+
+        let (r3, r4) = tokio::join!(
+            manager.prepare(req("rev_3", k3)),
+            manager.prepare(req("rev_4", k4))
+        );
+        r3.unwrap();
+        r4.unwrap();
+
+        assert_eq!(manager.runtime_counts().await.active_workspaces, 2);
+        let ws_root = tmp.path().join("workspaces");
+        assert!(!ws_root.join("rev_1").exists());
+        assert!(!ws_root.join("rev_2").exists());
+        assert!(ws_root.join("rev_3").is_dir());
+        assert!(ws_root.join("rev_4").is_dir());
+    }
+
+    #[tokio::test]
+    async fn delete_handles_missing_directory_and_rename_failure_fallback() {
+        let tmp = TempDir::new().unwrap();
+        let cfg = LspConfig::from_lookup(|k| match k {
+            "KRAKOZHIA_LSP_CACHE_DIR" => Some(tmp.path().to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .unwrap();
+        let store = ArtifactStore::in_memory();
+        let manager = WorkspaceManager::new(store.clone(), cfg, Arc::new(MetricsRegistry::new()));
+
+        let k_missing = put_readme_snapshot(&store, "rev_missing").await;
+        manager
+            .prepare(LspWorkspacePrepareRequest {
+                review_id: "rev_missing".to_string(),
+                revision: 1,
+                snapshot_key: k_missing,
+                changed_files: vec!["README.md".to_string()],
+                languages: Vec::new(),
+            })
+            .await
+            .unwrap();
+        fs::remove_dir_all(tmp.path().join("workspaces/rev_missing")).unwrap();
+        let missing_resp = manager.delete("rev_missing").await.unwrap();
+        assert!(!missing_resp.removed);
+        assert!(!manager.workspaces.read().await.contains_key("rev_missing"));
+
+        #[cfg(unix)]
+        if unsafe { libc::geteuid() } != 0 {
+            use std::os::unix::fs::PermissionsExt;
+
+            let k_locked = put_readme_snapshot(&store, "rev_locked").await;
+            manager
+                .prepare(LspWorkspacePrepareRequest {
+                    review_id: "rev_locked".to_string(),
+                    revision: 1,
+                    snapshot_key: k_locked,
+                    changed_files: vec!["README.md".to_string()],
+                    languages: Vec::new(),
+                })
+                .await
+                .unwrap();
+            let workspaces_dir = tmp.path().join("workspaces");
+            let locked_ws = workspaces_dir.join("rev_locked");
+            fs::set_permissions(&workspaces_dir, fs::Permissions::from_mode(0o500)).unwrap();
+            let locked_resp = manager.delete("rev_locked").await.unwrap();
+            fs::set_permissions(&workspaces_dir, fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(!locked_resp.removed);
+            assert!(!locked_ws.join("repo").exists());
+            assert!(!manager.workspaces.read().await.contains_key("rev_locked"));
+        }
+    }
 }

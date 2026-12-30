@@ -90,9 +90,16 @@ pub(crate) async fn run_ast_search(
     .ok()
     .flatten();
 
-    let (mut child, mut pg_guard) =
-        spawn_in_process_group(ast_grep_bin, &args, repo_dir, &[], Stdio::null())
-            .map_err(|err| LspServiceError::Unavailable(format!("ast-grep unavailable: {err}")))?;
+    let (mut child, mut pg_guard) = spawn_in_process_group(
+        ast_grep_bin,
+        &args,
+        repo_dir,
+        &[],
+        Stdio::null(),
+        Stdio::piped(),
+        Stdio::piped(),
+    )
+    .map_err(|err| LspServiceError::Unavailable(format!("ast-grep unavailable: {err}")))?;
 
     let stdout = child
         .stdout
@@ -184,11 +191,22 @@ pub(crate) async fn run_ast_search(
             ));
         }
     };
-    let stderr_bytes = stderr_task.drain(PIPE_DRAIN_TIMEOUT).await.bytes;
+    let stderr_buf = stderr_task.drain(PIPE_DRAIN_TIMEOUT).await;
 
     // ast-grep exits with code 1 when zero matches are found.
     if !matches!(exit_code, Some(0 | 1)) {
-        let stderr_text = String::from_utf8_lossy(&stderr_bytes);
+        if exit_code.is_none() && stderr_buf.discard_limit_hit {
+            return Ok(AstSearchOutput {
+                matches,
+                truncated: true,
+            });
+        }
+        if exit_code.is_none() {
+            return Err(LspServiceError::Internal(
+                "ast-grep terminated by signal".to_string(),
+            ));
+        }
+        let stderr_text = String::from_utf8_lossy(&stderr_buf.bytes);
         let detail = krakozhia_protocol::sanitize_inline(stderr_text.trim(), Some(300));
         return Err(LspServiceError::InvalidArgument(format!(
             "ast-grep failed: {detail}"

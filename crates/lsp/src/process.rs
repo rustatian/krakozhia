@@ -23,14 +23,17 @@ pub(crate) struct CommandOutput {
     pub timed_out: bool,
     pub stdout: Vec<u8>,
     pub stdout_truncated: bool,
+    pub stdout_discard_limit_hit: bool,
     pub stderr: Vec<u8>,
     pub stderr_truncated: bool,
+    pub stderr_discard_limit_hit: bool,
 }
 
 #[derive(Default)]
 pub(crate) struct CappedBuffer {
     pub bytes: Vec<u8>,
     pub truncated: bool,
+    pub discard_limit_hit: bool,
 }
 
 /// Spawned pipe reader task whose captured bytes stay available if draining times out.
@@ -74,20 +77,22 @@ impl CappedPipeTask {
     }
 }
 
-/// Spawns `program` in its own Unix process group with piped stdout and stderr.
+/// Spawns `program` in its own Unix process group with configurable stdio streams.
 pub(crate) fn spawn_in_process_group(
     program: &str,
     args: &[String],
     cwd: &Path,
     envs: &[(String, String)],
     stdin_cfg: Stdio,
+    stdout_cfg: Stdio,
+    stderr_cfg: Stdio,
 ) -> io::Result<(Child, ProcessGroupGuard)> {
     let mut cmd = Command::new(program);
     cmd.args(args)
         .current_dir(cwd)
         .stdin(stdin_cfg)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stdout(stdout_cfg)
+        .stderr(stderr_cfg)
         .kill_on_drop(true);
     for (key, value) in envs {
         cmd.env(key, value);
@@ -210,20 +215,44 @@ pub(crate) async fn run_command_bounded(
     max_stderr_bytes: usize,
     wall_timeout: Duration,
 ) -> io::Result<CommandOutput> {
-    let (mut child, mut pg_guard) =
-        spawn_in_process_group(program, args, cwd, envs, Stdio::null())?;
+    let stdout_cfg = if max_stdout_bytes == 0 {
+        Stdio::null()
+    } else {
+        Stdio::piped()
+    };
+    let stderr_cfg = if max_stderr_bytes == 0 {
+        Stdio::null()
+    } else {
+        Stdio::piped()
+    };
+    let (mut child, mut pg_guard) = spawn_in_process_group(
+        program,
+        args,
+        cwd,
+        envs,
+        Stdio::null(),
+        stdout_cfg,
+        stderr_cfg,
+    )?;
 
-    let stdout_pipe = child
-        .stdout
-        .take()
-        .ok_or_else(|| io::Error::other("stdout pipe missing"))?;
-    let stderr_pipe = child
-        .stderr
-        .take()
-        .ok_or_else(|| io::Error::other("stderr pipe missing"))?;
-
-    let stdout_task = CappedPipeTask::spawn(stdout_pipe, max_stdout_bytes);
-    let stderr_task = CappedPipeTask::spawn(stderr_pipe, max_stderr_bytes);
+    let stdout_task = if max_stdout_bytes == 0 {
+        None
+    } else {
+        let pipe = child
+            .stdout
+            .take()
+            .ok_or_else(|| io::Error::other("stdout pipe missing"))?;
+        Some(CappedPipeTask::spawn(pipe, max_stdout_bytes))
+    };
+    let stderr_task = if max_stderr_bytes == 0 {
+        None
+    } else {
+        let pipe = child
+            .stderr
+            .take()
+            .ok_or_else(|| io::Error::other("stderr pipe missing"))?;
+        Some(CappedPipeTask::spawn(pipe, max_stderr_bytes))
+    };
 
     let (exit_code, timed_out) = match timeout(wall_timeout, child.wait()).await {
         Ok(Ok(status)) => {
@@ -232,8 +261,12 @@ pub(crate) async fn run_command_bounded(
         }
         Ok(Err(err)) => {
             terminate_and_wait(&mut child, &mut pg_guard).await;
-            stdout_task.abort();
-            stderr_task.abort();
+            if let Some(task) = stdout_task {
+                task.abort();
+            }
+            if let Some(task) = stderr_task {
+                task.abort();
+            }
             return Err(err);
         }
         Err(_) => {
@@ -242,15 +275,23 @@ pub(crate) async fn run_command_bounded(
         }
     };
 
-    let stdout = stdout_task.drain(PIPE_DRAIN_TIMEOUT).await;
-    let stderr = stderr_task.drain(PIPE_DRAIN_TIMEOUT).await;
+    let stdout = match stdout_task {
+        Some(task) => task.drain(PIPE_DRAIN_TIMEOUT).await,
+        None => CappedBuffer::default(),
+    };
+    let stderr = match stderr_task {
+        Some(task) => task.drain(PIPE_DRAIN_TIMEOUT).await,
+        None => CappedBuffer::default(),
+    };
     Ok(CommandOutput {
         exit_code,
         timed_out,
         stdout: stdout.bytes,
         stdout_truncated: stdout.truncated,
+        stdout_discard_limit_hit: stdout.discard_limit_hit,
         stderr: stderr.bytes,
         stderr_truncated: stderr.truncated,
+        stderr_discard_limit_hit: stderr.discard_limit_hit,
     })
 }
 
@@ -284,6 +325,8 @@ async fn read_stream_capped<R: AsyncRead + Unpin>(
                         truncated = true;
                         discarded = discarded.saturating_add(overflow);
                         if discarded >= max_discard {
+                            let mut guard = buffer.lock().unwrap_or_else(PoisonError::into_inner);
+                            guard.discard_limit_hit = true;
                             break;
                         }
                     }
@@ -295,6 +338,8 @@ async fn read_stream_capped<R: AsyncRead + Unpin>(
                     }
                     discarded = discarded.saturating_add(n);
                     if discarded >= max_discard {
+                        let mut guard = buffer.lock().unwrap_or_else(PoisonError::into_inner);
+                        guard.discard_limit_hit = true;
                         break;
                     }
                 }
@@ -362,6 +407,26 @@ mod tests {
         .unwrap();
         assert!(timed.timed_out);
         assert_eq!(timed.exit_code, None);
+
+        let discarded = run_command_bounded(
+            "sh",
+            &[
+                "-c".to_string(),
+                "printf 'noisy-out'; printf 'noisy-err' >&2".to_string(),
+            ],
+            tmp.path(),
+            &[],
+            0,
+            0,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        assert_eq!(discarded.exit_code, Some(0));
+        assert!(discarded.stdout.is_empty());
+        assert!(discarded.stderr.is_empty());
+        assert!(!discarded.stdout_discard_limit_hit);
+        assert!(!discarded.stderr_discard_limit_hit);
     }
 
     #[tokio::test]
@@ -373,6 +438,7 @@ mod tests {
         let drained = task.drain(Duration::from_millis(50)).await;
         assert_eq!(drained.bytes, b"partial-bytes");
         assert!(!drained.truncated);
+        assert!(!drained.discard_limit_hit);
         drop(writer);
 
         let (mut overflow_writer, overflow_reader) = tokio::io::duplex(64);
@@ -389,5 +455,6 @@ mod tests {
         let overflow = overflow_task.drain(Duration::from_secs(1)).await;
         assert_eq!(overflow.bytes.len(), 16);
         assert!(overflow.truncated);
+        assert!(overflow.discard_limit_hit);
     }
 }

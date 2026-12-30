@@ -4,6 +4,7 @@ use std::ffi::OsStr;
 use std::fs;
 use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
+use std::sync::RwLock;
 
 use krakozhia_artifacts::validate_relative_path;
 use serde::Serialize;
@@ -24,31 +25,46 @@ pub(crate) enum MarkerSearchMode {
     Highest,
 }
 
-/// Pre-canonicalized workspace and allowlisted dependency roots.
-#[derive(Debug, Clone)]
+struct AllowRootState {
+    resolved: Vec<PathBuf>,
+    unresolved: Vec<PathBuf>,
+}
+
+/// Pre-canonicalized workspace and allowlisted dependency roots shared via `Arc`.
+#[derive(Debug)]
 pub(crate) struct CanonicalRoots {
     pub repo_root: PathBuf,
-    allow_roots: Vec<PathBuf>,
-    unresolved_allow_roots: Vec<PathBuf>,
+    allow_state: RwLock<AllowRootState>,
+}
+
+impl std::fmt::Debug for AllowRootState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AllowRootState")
+            .field("resolved", &self.resolved)
+            .field("unresolved", &self.unresolved)
+            .finish()
+    }
 }
 
 impl CanonicalRoots {
     /// Canonicalizes `repo_root` and existing `allow_roots`, keeping missing roots for lazy retry.
     pub(crate) fn new(repo_root: &Path, allow_roots: &[PathBuf]) -> Option<Self> {
         let canon_repo = fs::canonicalize(repo_root).ok()?;
-        let mut canon_allow = Vec::new();
-        let mut unresolved_allow_roots = Vec::new();
+        let mut resolved = Vec::new();
+        let mut unresolved = Vec::new();
         for root in allow_roots {
             if let Ok(canon) = fs::canonicalize(root) {
-                canon_allow.push(canon);
+                resolved.push(canon);
             } else {
-                unresolved_allow_roots.push(root.clone());
+                unresolved.push(root.clone());
             }
         }
         Some(Self {
             repo_root: canon_repo,
-            allow_roots: canon_allow,
-            unresolved_allow_roots,
+            allow_state: RwLock::new(AllowRootState {
+                resolved,
+                unresolved,
+            }),
         })
     }
 
@@ -72,7 +88,7 @@ impl CanonicalRoots {
     }
 
     /// Converts an LSP `file://` URI into a repo-relative or allowlisted dependency path.
-    pub(crate) fn normalize_lsp_uri(&mut self, uri: &str) -> Option<NormalizedPath> {
+    pub(crate) fn normalize_lsp_uri(&self, uri: &str) -> Option<NormalizedPath> {
         let parsed = Url::parse(uri).ok()?;
         if parsed.scheme() != "file" {
             return None;
@@ -90,30 +106,52 @@ impl CanonicalRoots {
                 in_workspace: true,
             });
         }
-        if self
-            .allow_roots
-            .iter()
-            .any(|allow| canon_file.starts_with(allow))
-        {
-            return Some(NormalizedPath {
-                path: canon_file.to_string_lossy().into_owned(),
-                in_workspace: false,
-            });
-        }
-        if !self.unresolved_allow_roots.is_empty() {
+        let needs_promote = {
+            let state = self
+                .allow_state
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state
+                .resolved
+                .iter()
+                .any(|allow| canon_file.starts_with(allow))
+            {
+                return Some(NormalizedPath {
+                    path: canon_file.to_string_lossy().into_owned(),
+                    in_workspace: false,
+                });
+            }
+            !state.unresolved.is_empty()
+        };
+        if needs_promote {
+            let mut state = self
+                .allow_state
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state
+                .resolved
+                .iter()
+                .any(|allow| canon_file.starts_with(allow))
+            {
+                return Some(NormalizedPath {
+                    path: canon_file.to_string_lossy().into_owned(),
+                    in_workspace: false,
+                });
+            }
+            let unresolved = std::mem::take(&mut state.unresolved);
             let mut still_unresolved = Vec::new();
             let mut matched = false;
-            for root in self.unresolved_allow_roots.drain(..) {
+            for root in unresolved {
                 if let Ok(canon_allow) = fs::canonicalize(&root) {
                     if canon_file.starts_with(&canon_allow) {
                         matched = true;
                     }
-                    self.allow_roots.push(canon_allow);
+                    state.resolved.push(canon_allow);
                 } else {
                     still_unresolved.push(root);
                 }
             }
-            self.unresolved_allow_roots = still_unresolved;
+            state.unresolved = still_unresolved;
             if matched {
                 return Some(NormalizedPath {
                     path: canon_file.to_string_lossy().into_owned(),
@@ -429,7 +467,7 @@ mod tests {
 
         let later_root = tmp.path().join("later-gomod");
         let allow = vec![allow_root.clone(), later_root.clone()];
-        let mut roots = CanonicalRoots::new(&repo, &allow).unwrap();
+        let roots = CanonicalRoots::new(&repo, &allow).unwrap();
         assert!(roots.resolve_workspace_file("src/lib.rs").is_ok());
         assert!(roots.resolve_workspace_file("../secret.rs").is_err());
         assert!(roots.resolve_workspace_file("src/escape.rs").is_err());
@@ -477,6 +515,7 @@ mod tests {
                 .normalize_lsp_uri(&later_uri)
                 .is_some_and(|p| !p.in_workspace && p.path.ends_with("crate-2/lib.rs"))
         );
+        assert!(roots.allow_state.read().unwrap().unresolved.is_empty());
 
         assert_eq!(
             to_repo_relative_posix_with_canon(

@@ -204,12 +204,11 @@ fn write_mock_lsp_wrapper(tmp: &Path, log_file: &Path, dep_file: &Path) -> PathB
     let py_path = tmp.join("mock_lsp.py");
     fs::write(&py_path, MOCK_LSP_PY).unwrap();
     let wrapper = tmp.join("mock-ra.sh");
-    let canon_dep = fs::canonicalize(dep_file).unwrap();
     let script = format!(
         "#!/bin/sh\nexec python3 {} {} {}\n",
         shell_quote(&py_path.to_string_lossy()),
         shell_quote(&log_file.to_string_lossy()),
-        shell_quote(&canon_dep.to_string_lossy())
+        shell_quote(&dep_file.to_string_lossy())
     );
     fs::write(&wrapper, script).unwrap();
     fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
@@ -240,10 +239,11 @@ impl TestHarness {
     async fn start(max_workspaces: usize, idle_timeout: Duration) -> Self {
         let tmp = TempDir::new().unwrap();
         let cache_dir = tmp.path().join("cache");
-        let dep_root = cache_dir.join("cargo/registry/src/crate-1");
-        fs::create_dir_all(&dep_root).unwrap();
-        let dep_file = dep_root.join("lib.rs");
-        fs::write(&dep_file, "pub fn dep_one() {}\npub fn dep_two() {}\n").unwrap();
+        fs::create_dir_all(&cache_dir).unwrap();
+        // Do not pre-create cargo/registry/src so LspSession::start exercises lazy allow-root promotion.
+        let dep_file = fs::canonicalize(&cache_dir)
+            .unwrap()
+            .join("cargo/registry/src/crate-1/lib.rs");
 
         let log_file = tmp.path().join("lsp.log");
         let mock_ra = write_mock_lsp_wrapper(tmp.path(), &log_file, &dep_file);
@@ -504,21 +504,27 @@ async fn lsp_service_handles_prepare_mcp_tools_ast_search_sync_and_delete() {
     );
     assert_eq!(hover["content"], "fn demo() -> usize");
 
-    let defs = extract_tool_json(
-        &mcp_call(
-            &h.client,
-            &mcp_url,
-            json!({
-                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
-                "params": { "name": "lsp_definition", "arguments": { "path": "src/lib.rs", "line": 1, "character": 8 } }
-            }),
-        )
-        .await,
-    );
-    assert_eq!(defs["locations"].as_array().unwrap().len(), 2);
-    assert_eq!(defs["filtered_outside_allowlist"], 1);
-    assert_eq!(defs["locations"][0]["path"], "src/lib.rs");
-    assert_eq!(defs["locations"][1]["in_workspace"], false);
+    // Create the allowlisted dependency file after LspSession::start to test lazy promotion across calls.
+    fs::create_dir_all(h.dep_file.parent().unwrap()).unwrap();
+    fs::write(&h.dep_file, "pub fn dep_one() {}\npub fn dep_two() {}\n").unwrap();
+
+    for call_id in [3, 18] {
+        let defs = extract_tool_json(
+            &mcp_call(
+                &h.client,
+                &mcp_url,
+                json!({
+                    "jsonrpc": "2.0", "id": call_id, "method": "tools/call",
+                    "params": { "name": "lsp_definition", "arguments": { "path": "src/lib.rs", "line": 1, "character": 8 } }
+                }),
+            )
+            .await,
+        );
+        assert_eq!(defs["locations"].as_array().unwrap().len(), 2);
+        assert_eq!(defs["filtered_outside_allowlist"], 1);
+        assert_eq!(defs["locations"][0]["path"], "src/lib.rs");
+        assert_eq!(defs["locations"][1]["in_workspace"], false);
+    }
 
     let refs = extract_tool_json(
         &mcp_call(

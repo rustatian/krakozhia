@@ -144,7 +144,7 @@ pub(super) fn extract_hover_text(contents: Option<&Value>) -> String {
 /// Normalizes LSP location responses while buffering at most one source file at a time.
 pub(super) fn normalize_locations_value(
     value: &Value,
-    roots: &mut CanonicalRoots,
+    roots: &CanonicalRoots,
     limit: usize,
 ) -> LocationsResult {
     let items: Vec<&Value> = match value {
@@ -242,7 +242,7 @@ pub(super) fn normalize_locations_value(
 pub(super) fn normalize_incoming_calls(
     target_name: String,
     incoming: &Value,
-    roots: &mut CanonicalRoots,
+    roots: &CanonicalRoots,
     limit: usize,
 ) -> IncomingCallsResult {
     let mut uri_cache: HashMap<&str, Option<NormalizedPath>> = HashMap::new();

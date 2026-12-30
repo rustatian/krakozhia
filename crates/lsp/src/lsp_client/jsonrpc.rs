@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
-use tokio::process::{Child, ChildStdin};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, BufReader};
+use tokio::process::Child;
 use tokio::sync::{Mutex, Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, timeout, timeout_at};
@@ -21,6 +21,7 @@ const MAX_LSP_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_LSP_HEADER_LINE_BYTES: usize = 4096;
 const MAX_LSP_HEADERS: usize = 32;
 const STDIN_CHANNEL_CAPACITY: usize = 64;
+const REPLY_CHANNEL_CAPACITY: usize = 64;
 const REPLY_SEND_TIMEOUT: Duration = Duration::from_secs(5);
 const SHUTDOWN_RPC_TIMEOUT: Duration = Duration::from_secs(3);
 const EXIT_GRACE_TIMEOUT: Duration = Duration::from_millis(500);
@@ -67,11 +68,19 @@ impl JsonRpcClient {
         cwd: &Path,
         envs: &[(String, String)],
     ) -> Result<Self, LspServiceError> {
-        let (mut child, pg_guard) =
-            spawn_in_process_group(program, args, cwd, envs, Stdio::piped()).map_err(|err| {
-                tracing::warn!(program = %program, error = %err, "failed to spawn lsp server");
-                LspServiceError::Unavailable("lsp server binary is unavailable".to_string())
-            })?;
+        let (mut child, pg_guard) = spawn_in_process_group(
+            program,
+            args,
+            cwd,
+            envs,
+            Stdio::piped(),
+            Stdio::piped(),
+            Stdio::piped(),
+        )
+        .map_err(|err| {
+            tracing::warn!(program = %program, error = %err, "failed to spawn lsp server");
+            LspServiceError::Unavailable("lsp server binary is unavailable".to_string())
+        })?;
 
         let stdin = child
             .stdin
@@ -87,6 +96,7 @@ impl JsonRpcClient {
             .ok_or_else(|| LspServiceError::Internal("lsp stderr pipe missing".to_string()))?;
 
         let (writer_tx, writer_rx) = mpsc::channel(STDIN_CHANNEL_CAPACITY);
+        let (reply_tx, reply_rx) = mpsc::channel(REPLY_CHANNEL_CAPACITY);
         let pending = Arc::new(Mutex::new(HashMap::new()));
         let progress = Arc::new(Mutex::new(ProgressState {
             active_tokens: HashSet::new(),
@@ -98,6 +108,7 @@ impl JsonRpcClient {
 
         let writer_task = tokio::spawn(stdin_writer_loop(
             stdin,
+            reply_rx,
             writer_rx,
             Arc::clone(&alive),
             Arc::clone(&pending),
@@ -105,7 +116,7 @@ impl JsonRpcClient {
         ));
         let reader_task = tokio::spawn(stdout_reader_loop(
             stdout,
-            writer_tx.clone(),
+            reply_tx,
             Arc::clone(&pending),
             Arc::clone(&progress),
             Arc::clone(&progress_notify),
@@ -324,10 +335,12 @@ impl JsonRpcClient {
         self.progress_notify.notify_waiters();
 
         if let Some(mut handle) = self.child.lock().await.take() {
-            if matches!(
-                timeout(EXIT_GRACE_TIMEOUT, handle.child.wait()).await,
-                Ok(Ok(_))
-            ) {
+            if was_alive
+                && matches!(
+                    timeout(EXIT_GRACE_TIMEOUT, handle.child.wait()).await,
+                    Ok(Ok(_))
+                )
+            {
                 handle.pg_guard.disarm();
             } else {
                 if let Some(task) = self.writer_task.lock().await.take() {
@@ -358,14 +371,34 @@ fn encode_jsonrpc_frame(payload: &Value) -> Result<Vec<u8>, LspServiceError> {
     Ok(frame)
 }
 
-async fn stdin_writer_loop(
-    mut stdin: ChildStdin,
-    mut rx: mpsc::Receiver<Vec<u8>>,
+async fn stdin_writer_loop<W: AsyncWrite + Unpin>(
+    mut stdin: W,
+    mut reply_rx: mpsc::Receiver<Vec<u8>>,
+    mut writer_rx: mpsc::Receiver<Vec<u8>>,
     alive: Arc<AtomicBool>,
     pending: Arc<Mutex<PendingMap>>,
     progress_notify: Arc<Notify>,
 ) {
-    while let Some(frame) = rx.recv().await {
+    let mut reply_open = true;
+    let mut writer_open = true;
+    while reply_open || writer_open {
+        let frame = tokio::select! {
+            biased;
+            msg = reply_rx.recv(), if reply_open => match msg {
+                Some(frame) => frame,
+                None => {
+                    reply_open = false;
+                    continue;
+                }
+            },
+            msg = writer_rx.recv(), if writer_open => match msg {
+                Some(frame) => frame,
+                None => {
+                    writer_open = false;
+                    continue;
+                }
+            },
+        };
         if stdin.write_all(&frame).await.is_err() || stdin.flush().await.is_err() {
             break;
         }
@@ -377,7 +410,7 @@ async fn stdin_writer_loop(
 
 async fn stdout_reader_loop(
     stdout: tokio::process::ChildStdout,
-    writer_tx: mpsc::Sender<Vec<u8>>,
+    reply_tx: mpsc::Sender<Vec<u8>>,
     pending: Arc<Mutex<PendingMap>>,
     progress: Arc<Mutex<ProgressState>>,
     progress_notify: Arc<Notify>,
@@ -402,7 +435,7 @@ async fn stdout_reader_loop(
         };
         if dispatch_message(
             msg,
-            &writer_tx,
+            &reply_tx,
             REPLY_SEND_TIMEOUT,
             &pending,
             &progress,
@@ -676,10 +709,47 @@ mod tests {
         let res = client
             .request("textDocument/hover", payload, Duration::from_millis(30))
             .await;
-        assert!(matches!(res, Err(LspServiceError::Timeout(_))));
+        match res {
+            Err(LspServiceError::Timeout(msg)) => {
+                assert!(
+                    msg.contains("stdin write timed out"),
+                    "expected stdin write timeout, got: {msg}"
+                );
+            }
+            other => panic!("expected stdin write timeout, got: {other:?}"),
+        }
         assert!(client.pending.lock().await.is_empty());
 
+        client.alive.store(false, Ordering::Release);
         client.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn stdin_writer_loop_prioritizes_server_replies_over_client_queue() {
+        let (writer, mut reader) = tokio::io::duplex(4096);
+        let (reply_tx, reply_rx) = mpsc::channel(4);
+        let (writer_tx, writer_rx) = mpsc::channel(4);
+        writer_tx.send(b"CLIENT".to_vec()).await.unwrap();
+        reply_tx.send(b"REPLY".to_vec()).await.unwrap();
+        drop(reply_tx);
+        drop(writer_tx);
+
+        let alive = Arc::new(AtomicBool::new(true));
+        let pending = Arc::new(Mutex::new(HashMap::new()));
+        let notify = Arc::new(Notify::new());
+        let task = tokio::spawn(stdin_writer_loop(
+            writer,
+            reply_rx,
+            writer_rx,
+            Arc::clone(&alive),
+            pending,
+            notify,
+        ));
+        let mut captured = Vec::new();
+        reader.read_to_end(&mut captured).await.unwrap();
+        task.await.unwrap();
+        assert_eq!(captured, b"REPLYCLIENT");
+        assert!(!alive.load(Ordering::Acquire));
     }
 
     #[tokio::test]
@@ -725,6 +795,7 @@ mod tests {
         .await;
         assert!(client.is_quiescent(true).await);
 
+        client.alive.store(false, Ordering::Release);
         client.shutdown().await;
     }
 }
