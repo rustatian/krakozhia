@@ -589,4 +589,59 @@ mod tests {
         assert_eq!(utf8_col_to_utf16(line, 1), 0);
         assert_eq!(utf16_col_to_utf8(line, 0), 1);
     }
+
+    #[test]
+    fn canonical_roots_concurrent_promotion_returns_match_without_duplicates() {
+        use std::sync::{Arc, Barrier};
+
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let missing_root = tmp.path().join("never-created");
+
+        for round in 0..8 {
+            let later_root = tmp.path().join(format!("later-root-{round}"));
+            let keep_missing = round >= 4;
+            let allow = if keep_missing {
+                vec![later_root.clone(), missing_root.clone()]
+            } else {
+                vec![later_root.clone()]
+            };
+            let roots = Arc::new(CanonicalRoots::new(&repo, &allow).unwrap());
+
+            let dep_file = later_root.join("crate-2/lib.rs");
+            fs::create_dir_all(dep_file.parent().unwrap()).unwrap();
+            fs::write(&dep_file, "package main\n").unwrap();
+            let uri = Url::from_file_path(&dep_file).unwrap().to_string();
+
+            let barrier = Arc::new(Barrier::new(8));
+            let handles: Vec<_> = (0..8)
+                .map(|_| {
+                    let roots = Arc::clone(&roots);
+                    let barrier = Arc::clone(&barrier);
+                    let uri = uri.clone();
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        let mut probed = false;
+                        roots.normalize_lsp_uri(&uri, &mut probed)
+                    })
+                })
+                .collect();
+
+            for handle in handles {
+                let norm = handle.join().unwrap();
+                assert!(
+                    norm.is_some_and(|p| !p.in_workspace && p.path.ends_with("crate-2/lib.rs")),
+                    "round {round} dropped promoted dependency URI"
+                );
+            }
+            let state = roots.allow_state.read().unwrap();
+            assert_eq!(state.resolved.len(), 1, "round {round} duplicated roots");
+            if keep_missing {
+                assert_eq!(state.unresolved, vec![missing_root.clone()]);
+            } else {
+                assert!(state.unresolved.is_empty());
+            }
+        }
+    }
 }
