@@ -5,7 +5,9 @@ use std::process::Command;
 
 use krakozhia::gitdiff::{ReviewOptions, collect_review_snapshot, resolve_repo_context};
 use krakozhia::{RunEnv, run};
-use krakozhia_artifacts::MAX_SNAPSHOT_FILE_BYTES;
+use krakozhia_artifacts::{
+    MAX_SNAPSHOT_FILE_BYTES, extract_repo_snapshot_async, pack_repo_snapshot_tar_zst,
+};
 use tempfile::TempDir;
 
 struct CliRunOutput {
@@ -85,6 +87,17 @@ async fn gitdiff_collects_full_repo_before_diff_and_skips_ignored_and_oversized(
     fs::write(repo.path().join("app.rs"), "fn main() {}\n").expect("write app.rs");
     fs::write(repo.path().join("README.md"), "updated\n").expect("modify readme");
     fs::write(repo.path().join("Cargo.lock"), "version = 4\n").expect("write Cargo.lock");
+    fs::create_dir_all(repo.path().join("sub")).expect("create sub dir");
+    let big_lockfile = format!("# lock\n{}\n", "a".repeat(MAX_SNAPSHOT_FILE_BYTES + 1024));
+    fs::write(repo.path().join("sub/pnpm-lock.yaml"), &big_lockfile).expect("write pnpm-lock");
+    fs::create_dir_all(repo.path().join(".agents")).expect("create .agents dir");
+    fs::write(
+        repo.path().join(".agents/mcp_config.json"),
+        "{\"mcpServers\":{}}\n",
+    )
+    .expect("write mcp_config.json");
+    fs::create_dir_all(repo.path().join(".agent")).expect("create .agent dir");
+    fs::write(repo.path().join(".agent/hooks.json"), "{}\n").expect("write hooks.json");
     fs::write(repo.path().join("bin.dat"), b"abc\0def").expect("write bin.dat");
     let oversized = "x".repeat(MAX_SNAPSHOT_FILE_BYTES + 1);
     fs::write(repo.path().join("big.txt"), &oversized).expect("write big.txt");
@@ -111,13 +124,16 @@ async fn gitdiff_collects_full_repo_before_diff_and_skips_ignored_and_oversized(
         .iter()
         .map(|f| (f.rel_path.as_str(), f.content.as_slice()))
         .collect();
-    // Unchanged tracked file is included for full-repo rg context.
+    // Unchanged tracked file and lockfiles are included for full-repo and LSP context.
     assert_eq!(repo_paths["unchanged.rs"], b"pub fn base() {}\n");
     assert_eq!(repo_paths["app.rs"], b"fn main() {}\n");
-    assert!(!repo_paths.contains_key("Cargo.lock"));
+    assert_eq!(repo_paths["Cargo.lock"], b"version = 4\n");
+    assert_eq!(repo_paths["sub/pnpm-lock.yaml"], big_lockfile.as_bytes());
     assert!(!repo_paths.contains_key("bin.dat"));
     assert!(!repo_paths.contains_key("big.txt"));
-    assert!(committed.snapshot_input.meta.skipped_repo_files >= 3);
+    assert!(!repo_paths.contains_key(".agents/mcp_config.json"));
+    assert!(!repo_paths.contains_key(".agent/hooks.json"));
+    assert!(committed.snapshot_input.meta.skipped_repo_files >= 4);
 
     let before_paths: HashMap<&str, &[u8]> = committed
         .snapshot_input
@@ -127,7 +143,24 @@ async fn gitdiff_collects_full_repo_before_diff_and_skips_ignored_and_oversized(
         .collect();
     assert_eq!(before_paths["README.md"], b"hello\n");
     assert!(!before_paths.contains_key("app.rs"));
+    assert!(!before_paths.contains_key("Cargo.lock"));
+    assert!(!before_paths.contains_key("sub/pnpm-lock.yaml"));
+    assert!(!before_paths.contains_key(".agents/mcp_config.json"));
+    assert!(!before_paths.contains_key(".agent/hooks.json"));
     assert!(committed.snapshot_input.diff_patch.contains("+++ b/app.rs"));
+    assert!(
+        committed
+            .snapshot_input
+            .diff_patch
+            .contains("+++ b/.agents/mcp_config.json")
+    );
+    assert!(!committed.snapshot_input.diff_patch.contains("Cargo.lock"));
+    assert!(
+        !committed
+            .snapshot_input
+            .diff_patch
+            .contains("pnpm-lock.yaml")
+    );
 
     let changed_by_path: HashMap<&str, _> = committed
         .snapshot_input
@@ -136,17 +169,46 @@ async fn gitdiff_collects_full_repo_before_diff_and_skips_ignored_and_oversized(
         .iter()
         .map(|f| (f.path.as_str(), f))
         .collect();
-    assert_eq!(changed_by_path["Cargo.lock"].omitted_reason, "lockfile");
+    assert!(!changed_by_path.contains_key("Cargo.lock"));
+    assert!(!changed_by_path.contains_key("sub/pnpm-lock.yaml"));
     assert_eq!(changed_by_path["bin.dat"].omitted_reason, "binary");
     assert_eq!(changed_by_path["big.txt"].omitted_reason, "too_large");
+    assert_eq!(
+        changed_by_path[".agents/mcp_config.json"].omitted_reason,
+        "untrusted_config"
+    );
+    assert_eq!(
+        changed_by_path[".agent/hooks.json"].omitted_reason,
+        "untrusted_config"
+    );
+    // app.rs (1) + README.md (1) + .agents/mcp_config.json (1) + .agent/hooks.json (1) + big.txt (1); lockfiles excluded.
+    assert_eq!(committed.added_lines, 5);
+    assert_eq!(committed.deleted_lines, 1);
 
-    // Revision 2 delta collection computes delta.patch against prior_head_sha and falls back cleanly on unknown SHAs.
+    let packed = pack_repo_snapshot_tar_zst(&committed.snapshot_input).expect("pack snapshot");
+    let extract_dir = TempDir::new().expect("create extract dir");
+    extract_repo_snapshot_async(packed, extract_dir.path().to_path_buf())
+        .await
+        .expect("extract snapshot");
+    assert_eq!(
+        fs::read(extract_dir.path().join("repo/Cargo.lock")).expect("read extracted Cargo.lock"),
+        b"version = 4\n"
+    );
+    assert_eq!(
+        fs::read(extract_dir.path().join("repo/sub/pnpm-lock.yaml"))
+            .expect("read extracted pnpm-lock.yaml"),
+        big_lockfile.as_bytes()
+    );
+
+    // Revision 2 delta collection computes delta.patch against prior_head_sha and omits lockfiles.
     fs::write(
         repo.path().join("app.rs"),
         "fn main() { println!(\"v2\"); }\n",
     )
     .expect("update app");
-    run_git(repo.path(), &["add", "app.rs"]);
+    fs::write(repo.path().join("Cargo.lock"), "version = 4\n# updated\n")
+        .expect("update Cargo.lock");
+    run_git(repo.path(), &["add", "app.rs", "Cargo.lock"]);
     run_git(repo.path(), &["commit", "-m", "fix: v2 delta"]);
 
     let rev2 = collect_review_snapshot(
@@ -167,6 +229,7 @@ async fn gitdiff_collects_full_repo_before_diff_and_skips_ignored_and_oversized(
         .expect("delta.patch must be populated");
     assert!(delta_patch.contains("println!(\"v2\")"));
     assert!(!delta_patch.contains("+++ b/README.md"));
+    assert!(!delta_patch.contains("Cargo.lock"));
     assert_eq!(rev2.snapshot_input.meta.delta_changed_files.len(), 1);
     assert_eq!(
         rev2.snapshot_input.meta.delta_changed_files[0].path,

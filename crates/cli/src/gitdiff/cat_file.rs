@@ -5,9 +5,7 @@ use std::path::Path;
 use std::process::Stdio;
 
 use anyhow::{Context, Result, bail};
-use krakozhia_artifacts::{
-    MAX_SNAPSHOT_ENTRIES, MAX_SNAPSHOT_FILE_BYTES, MAX_SNAPSHOT_TOTAL_BYTES, SnapshotFileEntry,
-};
+use krakozhia_artifacts::{MAX_SNAPSHOT_ENTRIES, MAX_SNAPSHOT_TOTAL_BYTES, SnapshotFileEntry};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader, BufWriter};
 use tokio::process::{Child, Command};
 use tokio::task::JoinHandle;
@@ -20,6 +18,7 @@ pub(super) struct CatFileTarget {
     pub(super) rel_path: String,
     pub(super) alias_path: Option<String>,
     pub(super) object_spec: String,
+    pub(super) max_bytes: usize,
 }
 
 pub(super) struct CatFileBatchResult {
@@ -119,7 +118,7 @@ pub(super) async fn run_cat_file_batch(
                 skipped_count += 1;
                 continue;
             }
-            if size > MAX_SNAPSHOT_FILE_BYTES {
+            if size > target.max_bytes {
                 discard_bytes(&mut reader, size + 1).await?;
                 skipped_count += 1;
                 let report_path = target.alias_path.unwrap_or(target.rel_path);
@@ -294,6 +293,7 @@ async fn discard_bytes<R: AsyncReadExt + Unpin>(
 mod tests {
     use std::process::Command as StdCommand;
 
+    use krakozhia_artifacts::MAX_SNAPSHOT_FILE_BYTES;
     use tempfile::TempDir;
 
     use super::*;
@@ -329,11 +329,13 @@ mod tests {
                     rel_path: "submod".to_string(),
                     alias_path: None,
                     object_spec: commit_sha,
+                    max_bytes: MAX_SNAPSHOT_FILE_BYTES,
                 },
                 CatFileTarget {
                     rel_path: "hello.txt".to_string(),
                     alias_path: None,
                     object_spec: blob_sha,
+                    max_bytes: MAX_SNAPSHOT_FILE_BYTES,
                 },
             ],
             BatchBudget {

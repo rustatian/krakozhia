@@ -280,12 +280,13 @@ fn assemble_changed_files(
     let mut deleted_lines = 0i32;
 
     for entry in entries {
+        if is_review_lockfile(&entry.path) {
+            continue;
+        }
         let stat = numstats.get(&entry.path).copied().unwrap_or_default();
         let omitted_reason =
             if is_non_file_mode(&entry.old_mode) || is_non_file_mode(&entry.new_mode) {
                 "submodule".to_string()
-            } else if is_review_lockfile(&entry.path) {
-                "lockfile".to_string()
             } else if stat.binary {
                 "binary".to_string()
             } else {
