@@ -28,12 +28,12 @@ Use immutable SemVer Git tags (`vX.Y.Z`). Keep `[workspace.package].version` in 
 
 | What changed | Build and local action | Cluster manifest target (`rustatian/infrastructure`) |
 | --- | --- | --- |
-| `crates/protocol` | Cut tag, `make build-push`, `make install` | Pin tag in `02-deployment.yaml`, `04-workflow.yaml`, and `05-worker.yaml` (`seed-cli-auth` and `worker`) |
-| `crates/artifacts` | Cut tag, `make build-push-worker`, `make build-push-lsp`, `make install-cli` | Pin tag in `05-worker.yaml` (`seed-cli-auth` and `worker`) |
+| `crates/protocol` | Cut tag, `make build-push`, `make install` | Pin tag in `02-deployment.yaml`, `04-workflow.yaml`, `05-worker.yaml` (`seed-cli-auth` and `worker`), and `06-lsp.yaml` |
+| `crates/artifacts` | Cut tag, `make build-push-worker`, `make build-push-lsp`, `make install-cli` | Pin tag in `05-worker.yaml` (`seed-cli-auth` and `worker`) and `06-lsp.yaml` |
 | `crates/kb` or `Dockerfile` (`kb`) | Cut tag, `make build-push-kb` | Pin tag in `02-deployment.yaml` |
 | `crates/workflow` or `Dockerfile` (`workflow`) | Cut tag, `make build-push-workflow` | Pin tag in `04-workflow.yaml` |
 | `crates/worker` or `deploy/docker/Dockerfile.worker` | Cut tag, `make build-push-worker` | Pin tag in `05-worker.yaml` (`seed-cli-auth` and `worker`) |
-| `crates/lsp` or `deploy/docker/Dockerfile.lsp` | Cut tag, `make build-push-lsp` | None (image build only) |
+| `crates/lsp` or `deploy/docker/Dockerfile.lsp` | Cut tag, `make build-push-lsp` | Pin tag in `06-lsp.yaml` |
 | `crates/cli` | Cut tag, `make install-cli` | None (local binary only) |
 | `crates/ktui` | Cut tag, `make install-ktui` | None (local binary only) |
 | `review-skills/**` | Run `make sync-skills` | None (uploads `skills/bundle.tar.zst` with `GLOBAL_RULES.md` to RustFS; workers refresh by ETag) |

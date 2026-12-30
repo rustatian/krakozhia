@@ -1798,7 +1798,7 @@ dependencies = [
 
 [[package]]
 name = "krakozhia"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -1816,7 +1816,7 @@ dependencies = [
 
 [[package]]
 name = "krakozhia-artifacts"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "bytes",
  "futures",
@@ -1834,7 +1834,7 @@ dependencies = [
 
 [[package]]
 name = "krakozhia-kb"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -1861,7 +1861,7 @@ dependencies = [
 
 [[package]]
 name = "krakozhia-lsp"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -1887,7 +1887,7 @@ dependencies = [
 
 [[package]]
 name = "krakozhia-protocol"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "chrono",
  "futures",
@@ -1905,7 +1905,7 @@ dependencies = [
 
 [[package]]
 name = "krakozhia-worker"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1932,7 +1932,7 @@ dependencies = [
 
 [[package]]
 name = "krakozhia-workflow"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1952,7 +1952,7 @@ dependencies = [
 
 [[package]]
 name = "ktui"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
