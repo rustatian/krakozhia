@@ -98,4 +98,4 @@ await withTaskGroup(of: (URL, Result<Data, Error>).self) { group in
 
 ## Inferring the type of task groups
 
-Swift is usually able to infer the type of task groups, but not always. Simple types like `String`, `URL`, `Data`, etc, usually work fine, but the example above uses `withTaskGroup(of: (URL, Result<Data, Error>).self)` and that is an example of the specific type being required – Swift would not be able to infer that.
+Swift is usually able to infer the type of task groups, but not always. Simple types like `String`, `URL`, `Data`, etc. usually work fine, but the example above uses `withTaskGroup(of: (URL, Result<Data, Error>).self)` where the specific type is required because Swift cannot infer it.

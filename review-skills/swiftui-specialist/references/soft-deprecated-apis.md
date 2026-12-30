@@ -9,7 +9,7 @@ Generated from: iOS 27.0, macOS 27.0, tvOS 27.0, watchOS 27.0, visionOS 27.0
 - `struct MenuButton<Label, Content> : View where Label : View, Content : View` (iOS, macOS, tvOS, watchOS, visionOS)
   - Use `Menu` instead.
 - `struct ActionSheet` (iOS, macOS, tvOS, watchOS, visionOS)
-  - use `View.confirmationDialog(title:isPresented:titleVisibility:presenting::actions:)`instead.
+  - Use `View.confirmationDialog(title:isPresented:titleVisibility:presenting:actions:)` instead.
 - `struct ColumnNavigationViewStyle : NavigationViewStyle` (iOS, macOS, tvOS, watchOS, visionOS)
   - replace styled NavigationView with NavigationSplitView
 - `struct Alert` (iOS, macOS, tvOS, watchOS, visionOS)
@@ -171,13 +171,13 @@ Generated from: iOS 27.0, macOS 27.0, tvOS 27.0, watchOS 27.0, visionOS 27.0
 - `ModifiedContent.accessibility(value: Text) -> ModifiedContent<Content, Modifier>` (iOS, macOS, tvOS, watchOS, visionOS)
   - Renamed to accessibilityValue(_:)
 - `View.actionSheet<T>(item: Binding<T?>, content: (T) -> ActionSheet) -> some View where T : Identifiable` (iOS, macOS, tvOS, watchOS, visionOS)
-  - use `confirmationDialog(title:isPresented:titleVisibility:presenting::actions:)`instead.
+  - Use `confirmationDialog(title:isPresented:titleVisibility:presenting:actions:)` instead.
 - `View.actionSheet(isPresented: Binding<Bool>, content: () -> ActionSheet) -> some View` (iOS, macOS, tvOS, watchOS, visionOS)
-  - use `confirmationDialog(title:isPresented:titleVisibility:presenting::actions:)`instead.
+  - Use `confirmationDialog(title:isPresented:titleVisibility:presenting:actions:)` instead.
 - `View.alert<Item>(item: Binding<Item?>, content: (Item) -> Alert) -> some View where Item : Identifiable` (iOS, macOS, tvOS, watchOS, visionOS)
-  - use `alert(title:isPresented:presenting::actions:) instead.
+  - Use `alert(title:isPresented:presenting:actions:)` instead.
 - `View.alert(isPresented: Binding<Bool>, content: () -> Alert) -> some View` (iOS, macOS, tvOS, watchOS, visionOS)
-  - use `alert(title:isPresented:presenting::actions:) instead.
+  - Use `alert(title:isPresented:presenting:actions:)` instead.
 - `View.onContinuousHover(coordinateSpace: CoordinateSpace = .local, perform action: @escaping (HoverPhase) -> Void) -> some View` (iOS, macOS, tvOS, watchOS, visionOS)
   - use overload that accepts a CoordinateSpaceProtocol instead
 - `View.listRowPlatterColor(_ color: Color?) -> some View` (iOS, macOS, tvOS, watchOS, visionOS)
@@ -188,7 +188,7 @@ Generated from: iOS 27.0, macOS 27.0, tvOS 27.0, watchOS 27.0, visionOS 27.0
   - Provide `UTType`s as the `types` instead.
 - `View.statusBarHidden(_ hidden: Bool = true) -> some View` (iOS, macOS, tvOS, watchOS, visionOS)
   - Use .toolbarVisibility(_, for: .statusBar) instead
-  - Note: `ToolbarPlacement.statusBar` is iOS-only. On visionOS the modifier has no effect (visionOS has no status bar) — remove the call instead of suggesting a replacement.
+  - Note: `ToolbarPlacement.statusBar` is iOS-only. On visionOS the modifier has no effect (visionOS has no status bar); remove the call instead of suggesting a replacement.
 - `View.statusBar(hidden: Bool) -> some View` (iOS, macOS, tvOS, watchOS, visionOS)
   - Renamed to statusBarHidden(_:)
 - `View.autocapitalization(_ style: UITextAutocapitalizationType) -> some View` (iOS, tvOS, visionOS)
@@ -316,7 +316,7 @@ Generated from: iOS 27.0, macOS 27.0, tvOS 27.0, watchOS 27.0, visionOS 27.0
 - `View.colorScheme(_ colorScheme: ColorScheme) -> some View` (iOS, macOS, tvOS, watchOS, visionOS)
   - Renamed to preferredColorScheme(_:)
 - `Section.collapsible(_ collapsible: Bool) -> some View` (macOS, tvOS, watchOS)
-  - Use a standard Section initializer which does not allow for collapsibility\nby default after macOS 14.0.
+  - Use a standard Section initializer which does not allow for collapsibility by default after macOS 14.0.
 
 ## Properties
 

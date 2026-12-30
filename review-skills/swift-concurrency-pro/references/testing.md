@@ -11,7 +11,7 @@ Swift Testing supports async test functions natively. No special setup required:
 }
 ```
 
-Do not wrap async work in `Task {}` or use expectations/semaphores inside Swift Testing tests – just make the test function `async`.
+Do not wrap async work in `Task {}` or use expectations/semaphores inside Swift Testing tests; make the test function `async` instead.
 
 
 ## Testing actor state
@@ -206,7 +206,7 @@ If the code under test is a `for await` loop, you can cancel the consuming task 
 
 It’s a good idea to enable Thread Sanitizer (TSan) in your test scheme to catch data races at runtime. TSan finds races that the compiler's static checks often miss, particularly in code using `@unchecked Sendable` or unsafe pointers.
 
-In Xcode: Product → Scheme Edit Scheme → Diagnostics → Thread Sanitizer.
+In Xcode: Product -> Scheme Edit Scheme -> Diagnostics -> Thread Sanitizer.
 
 TSan adds overhead, so consider enabling it for a dedicated CI job rather than every local run.
 

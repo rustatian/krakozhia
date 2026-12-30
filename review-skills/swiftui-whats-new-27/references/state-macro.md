@@ -5,7 +5,7 @@
 
 ## Init Assignment Errors
 **Issue:**
-Projects that provide an initial value for a `@State` variable decleration and try to assign its value again in a initializer, before all stored properties are assigned, will encounter errors like:
+Projects that provide an initial value for a `@State` variable declaration and try to assign its value again in an initializer, before all stored properties are assigned, will encounter errors like:
 
 ```
 error: Variable 'self.name' used before being initialized
@@ -29,7 +29,7 @@ struct ContentView: View {
 ```
 
 **Fix:**
- Drop the initial value expression at `@State` decleration, only assign it in the init. This ensures the value is correctly initialized.
+Drop the initial value expression at the `@State` declaration. Assign it only in the initializer. This ensures the value is initialized correctly.
 
 **Reason:**
 The `@State` macro synthesizes real backing storage properties. If your `init` assigns to `@State` properties before other stored properties are set, the compiler catches this as premature `self` usage.
@@ -57,7 +57,7 @@ error: invalid redeclaration of synthesized property '_counter'
 ```
 
 **Fix:**
-Refactor the property wrapper composition: remove the redundant wrapper or restructure so backing storage names don't collide. If unsure, ask the user how they prefer to proceed.
+Refactor the property wrapper composition: remove the redundant wrapper or restructure so backing storage names do not collide.
 
 **Reason:**
 Both the composed property wrapper and the `@State` macro try to synthesize a backing storage property with the same name.
@@ -84,4 +84,4 @@ extension Foo {
 Explicitly define the memberwise initializer instead of relying on the compiler-synthesized one.
 
 **Reason:**
-The `@State` macro generates two `init` accessors targeting the same backing property (`__y`) – one on the original property and one on the synthesized `_y` peer – which, per SE-0400, makes the compiler skip memberwise `init` synthesis when multiple `init` accessors target the same stored property.
+The `@State` macro generates two `init` accessors targeting the same backing property (`__y`), one on the original property and one on the synthesized `_y` peer. Per SE-0400, this makes the compiler skip memberwise `init` synthesis when multiple `init` accessors target the same stored property.

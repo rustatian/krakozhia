@@ -64,4 +64,4 @@ Choose from:
 
 ## `for await` and cancellation
 
-A `for await` loop automatically stops when the task is cancelled or the stream finishes. You do not need to manually check cancellation inside the loop – but code *after* the loop does run, so handle cleanup there if needed.
+A `for await` loop automatically stops when the task is cancelled or the stream finishes. You do not need to manually check cancellation inside the loop, but code *after* the loop does run, so handle cleanup there if needed.

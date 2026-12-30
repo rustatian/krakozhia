@@ -6,9 +6,9 @@ Data flow determines which SwiftUI views invalidate and when. Use `@State` for v
 
 ### Pass only the fields a view reads
 
-SwiftUI compares value-type inputs field-by-field. Taking a whole struct invalidates the view on every unrelated field change. This rule applies to both top-level screens and subviews. Forwarding a field to a child view counts as reading it.
+SwiftUI compares value-type inputs field-by-field. Taking a whole struct invalidates the view on every unrelated field change. This rule applies to both top-level screens and subviews. Forwarding a field to a child view counts as reading it, so a parent view that takes multiple fields and forwards each to the appropriate subview is correctly factored rather than holding unread data.
 
-Reference types compare by pointer identity, so the narrow-inputs rule matters primarily for value types.
+Reference types compare by pointer identity, so the narrow-inputs rule matters primarily for value types. For `@Observable` classes, SwiftUI layers pointer-identity checks with property-level observation tracking during `body`.
 
 ```swift
 // AVOID: invalidates on any User field change (bio, followerCount, etc.)
@@ -34,7 +34,7 @@ Every parent body evaluation deep-compares large structs (decoded JSON, nested a
 
 Always mark `@State` properties `private`. In reviews, if a `@State` variable already specifies another access level, recommend `private` without changing it unprompted (to avoid breaking callers).
 
-On iOS 17 / macOS 14 and later, `@State` lazily defers its initializer expression (runs once) only when the getter is `private` (or `fileprivate`). Without `private`, the initializer runs eagerly on every view value initialization, wasting allocations for reference types.
+On aligned releases (iOS 17 / macOS 14 and later), the `@State` macro lazily defers its initializer expression (runs once) only when the getter is `private` or `fileprivate`. Without `private`, the initializer runs eagerly on every view value initialization, which heap-allocates and discards reference types on every pass.
 
 ```swift
 // AVOID: StickerStore() runs on every StickerStoreView initialization
@@ -59,7 +59,7 @@ final class OrderModel {
 
 ### Make stored property types `Equatable`
 
-The `@Observable` macro emits a setter check that skips invalidation when the new value equals the old value, but only when the property type (and any collection element type) conforms to `Equatable` (applies to iOS 17 / macOS 14+ when built with current Xcode).
+The `@Observable` macro emits an equality check directly into the generated setter (so it works on older OS releases without runtime support) and skips invalidation when the new value equals the old value. This requires the property type (and any collection element type in `Array`, `Set`, or `Dictionary`) to conform to `Equatable`, and matters most for high-frequency writes such as polling, streaming updates, or timers.
 
 ```swift
 // PREFER: Equatable lets @Observable skip redundant invalidations (including in [Ingredient])
@@ -115,7 +115,7 @@ For **multi-field rows**, make each element a persisted `@Observable` class stor
 
 ### Flatten struct fields onto `@Observable` models
 
-Reading `session.user.name` subscribes to all of `session.user`. Expose fields as separate stored properties so unrelated field edits do not invalidate readers. If you must round-trip the struct for encoding or server payloads, keep `var user: User` alongside the flattened properties and sync them in `didSet`.
+Reading `session.user.name` subscribes to all of `session.user`. Mutating any field of a stored struct OR replacing it with a new struct value invalidates every view that read any field of that struct. Expose fields as separate stored properties so unrelated field edits do not invalidate readers. If you must round-trip the struct for encoding or server payloads, keep `var user: User` alongside the flattened properties and sync them in `didSet`.
 
 ```swift
 // AVOID: editing preferences invalidates views reading session.user.name
@@ -201,4 +201,4 @@ extension PlayerModel {
 // Usage: @Bindable var model = model; Toggle("Play", isOn: $model.isPlaying)
 ```
 
-For custom `EnvironmentValues`, `Transaction`, `ContainerValues`, and `FocusedValues` using `@Entry`, see `environment.md`.
+For custom `EnvironmentValues`, `Transaction`, `ContainerValues`, and `FocusedValues` using `@Entry`, check the default expression first for fresh allocations or captured runtime values. Report manual `EnvironmentKey`, `ContainerValuesKey`, or `FocusedValueKey` implementations with `get`/`set` as a top-line review finding rather than an optional aside; see `environment.md` for details.

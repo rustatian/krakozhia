@@ -222,7 +222,7 @@ closures.
 
 ### Attachments
 
-`XCTAttachment` + `self.add(attachment)` → `Attachment.record(value)`.
+`XCTAttachment` + `self.add(attachment)` -> `Attachment.record(value)`.
 
 The value must conform to `Attachable`, which is automatic for `Codable` and
 `NSSecureCoding` types when Foundation is imported.

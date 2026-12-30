@@ -1,5 +1,7 @@
 //! Review skill DTOs, limits, frontmatter parsing, validation, and content hashing.
 
+use std::collections::BTreeSet;
+
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -63,6 +65,49 @@ pub struct ReviewSkillFileDigest {
     pub rel_path: String,
     pub executable: bool,
     pub sha256: String,
+}
+
+/// Source manifest JSON (`review-skills/manifest.json`) read by `krakozhia skills upload` and tests.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BundleManifestFile {
+    #[serde(default)]
+    pub global_rules: Option<String>,
+    pub skills: Vec<ManifestSkillEntry>,
+}
+
+/// One skill entry inside `BundleManifestFile`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManifestSkillEntry {
+    pub name: String,
+    #[serde(default)]
+    pub repo_patterns: Vec<String>,
+    #[serde(default)]
+    pub languages: Vec<String>,
+    #[serde(default)]
+    pub path_patterns: Vec<String>,
+    #[serde(default)]
+    pub lenses: Vec<String>,
+}
+
+impl ManifestSkillEntry {
+    /// Validates and normalizes this source manifest entry into a bundle manifest entry.
+    pub fn to_bundle_entry(
+        &self,
+        description: String,
+        content_hash: String,
+    ) -> Result<SkillsBundleEntry, ApiError> {
+        Ok(SkillsBundleEntry {
+            name: validate_skill_name(&self.name)?,
+            description,
+            repo_patterns: normalize_repo_patterns(&self.repo_patterns)?,
+            languages: crate::lang::normalize_languages(&self.languages)?,
+            path_patterns: normalize_path_patterns(&self.path_patterns)?,
+            lenses: normalize_skill_lenses(&self.lenses)?,
+            content_hash,
+        })
+    }
 }
 
 /// Metadata for one skill packaged inside `skills/bundle.tar.zst`.
@@ -157,6 +202,15 @@ pub fn validate_skill_lens(lens: &str) -> Result<String, ApiError> {
         return Err(ApiError::invalid_argument("invalid skill lens name"));
     }
     Ok(normalized)
+}
+
+/// Validates, lowercases, deduplicates, and sorts specialist lens identifiers.
+pub fn normalize_skill_lenses(raw: &[String]) -> Result<Vec<String>, ApiError> {
+    let set = raw
+        .iter()
+        .map(|entry| validate_skill_lens(entry))
+        .collect::<Result<BTreeSet<_>, _>>()?;
+    Ok(set.into_iter().collect())
 }
 
 /// Computes the deterministic `review-skill-v1` SHA-256 hex digest for a skill.

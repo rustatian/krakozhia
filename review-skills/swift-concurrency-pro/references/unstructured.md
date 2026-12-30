@@ -19,14 +19,14 @@ func example() {
 }
 ```
 
-However, what you are less likely to know is this: `Task.detached` is rarely the right choice. 
+However, what you are less likely to know is this: `Task.detached` is rarely the right choice.
 
 Prefer `Task {}` with explicit isolation changes, or structured concurrency. Only use `Task.detached` when you specifically need to shed the caller's actor context and priority, and even then only if there are no better choices.
 
 
 ## Cancellation is cooperative
 
-Always remember that cancelling a task does not stop its code – the task's body must check for cancellation explicitly.
+Always remember that cancelling a task does not stop its code; the task's body must check for cancellation explicitly.
 
 ```swift
 func processItems(_ items: [Item]) async throws {
@@ -40,7 +40,7 @@ func processItems(_ items: [Item]) async throws {
 
 - `Task.checkCancellation()` throws `CancellationError` if cancelled.
 - `Task.isCancelled` returns a Bool for non-throwing contexts.
-- `task.cancel()` only sets the flag – it does not interrupt execution.
+- `task.cancel()` only sets the flag; it does not interrupt execution.
 
 This means it’s important to ensure complex tasks regularly check for cancellation at safe intervals.
 
@@ -57,5 +57,5 @@ For `Task.immediate` details, see `new-features.md`. For most cases, regular `Ta
 Creating a `Task {}` to call an async function from a synchronous context is sometimes necessary (e.g., in a button action). But watch for these anti-patterns:
 
 - **Task inside `onAppear()`**: Never create a `Task` inside a SwiftUI `onAppear()`. Use the `.task()` modifier instead, because it handles cancellation on disappear automatically.
-- **Task to bridge sync → async in a function that could itself be async**: If the caller can be made async, do that instead of wrapping in `Task {}`.
+- **Task to bridge sync -> async in a function that could itself be async**: If the caller can be made async, do that instead of wrapping in `Task {}`.
 - **Ignoring the return value of a throwing task**: The error is silently lost. At minimum, handle errors inside the task closure.

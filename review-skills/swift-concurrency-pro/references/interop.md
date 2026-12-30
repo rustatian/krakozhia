@@ -2,7 +2,7 @@
 
 Approved patterns for migrating legacy concurrency mechanisms to Swift concurrency.
 
-## Completion handlers → `async`/`await`
+## Completion handlers -> `async`/`await`
 
 Unless the user requested you to modernize their code, it’s better to leave existing completion handler code alone because it’s understood, tested, and mature.
 
@@ -21,14 +21,14 @@ func loadUser(id: String) async throws -> User {
 If the SDK already provides an async overload, use it directly instead of wrapping.
 
 
-## Delegates → `AsyncStream`
+## Delegates -> `AsyncStream`
 
 Delegates that deliver multiple values over time map well to `AsyncStream`. Use `makeStream(of:)` and yield from delegate callbacks. See `bridging.md` for the full pattern.
 
 Single-shot delegates (one callback, then done) can use `withCheckedContinuation` instead.
 
 
-## `DispatchQueue.main.async` → `@MainActor`
+## `DispatchQueue.main.async` -> `@MainActor`
 
 ```swift
 // Before
@@ -36,7 +36,7 @@ DispatchQueue.main.async {
     self.label.text = "Done"
 }
 
-// After – make the enclosing function or type @MainActor
+// After: make the enclosing function or type @MainActor
 @MainActor
 func updateLabel() {
     label.text = "Done"
@@ -50,7 +50,7 @@ await updateLabel()
 ```
 
 
-## `DispatchQueue.global().async` → `@concurrent` or Task Group
+## `DispatchQueue.global().async` -> `@concurrent` or Task Group
 
 For one-off background work:
 
@@ -74,7 +74,7 @@ A plain `async` helper does not offload CPU work by itself. If the goal is to le
 For parallel batch work, use `withTaskGroup`. See `structured.md`.
 
 
-## Serial `DispatchQueue` → `actor`
+## Serial `DispatchQueue` -> `actor`
 
 A serial dispatch queue protecting mutable state maps directly to an `actor`:
 
@@ -122,7 +122,7 @@ If the API must stay synchronous, prefer a lock over introducing actor isolation
 | `publisher.filter { }` | `stream.filter { }` |
 | `PassthroughSubject` | `AsyncStream` via `makeStream(of:)` |
 | `CurrentValueSubject` | No direct equivalent (use an actor or `@Observable` state property) |
-| `publisher.values` | Already an `AsyncSequence` – use directly |
+| `publisher.values` | Already an `AsyncSequence`; use directly |
 
 If a Combine publisher already exposes a `.values` property, consume that directly rather than wrapping it in a new `AsyncStream`.
 

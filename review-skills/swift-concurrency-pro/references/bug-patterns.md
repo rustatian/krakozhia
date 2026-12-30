@@ -47,9 +47,9 @@ actor Cache {
 
 ## Swallowed errors in Task closures
 
-**Failure:** `Task { try await riskyWork() }` – if `riskyWork` throws, the error is silently lost. The user sees nothing; the operation just doesn't happen.
+**Failure:** `Task { try await riskyWork() }`: if `riskyWork` throws, the error is silently lost. The user sees nothing and the operation does not happen.
 
-**Fix:** Handle the error inside the closure – show an alert, log to a visible surface, or propagate via a `@State` error property.
+**Fix:** Handle the error inside the closure: show an alert, log to a visible surface, or propagate via a `@State` error property.
 
 ```swift
 Task {
@@ -86,7 +86,7 @@ Task {
 do {
     try await loadData()
 } catch is CancellationError {
-    // Normal – view disappeared or task was cancelled. Do nothing.
+    // Normal: view disappeared or task was cancelled. Do nothing.
 } catch {
     self.errorMessage = error.localizedDescription
 }

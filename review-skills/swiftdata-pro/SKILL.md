@@ -1,6 +1,6 @@
 ---
 name: swiftdata-pro
-description: Writes, reviews, and improves SwiftData code using modern APIs and best practices. Use when reading, writing, or reviewing projects that use SwiftData.
+description: Static review rules for SwiftData models, predicates, relationships, indexing, and migrations. Use when reviewing projects that use SwiftData.
 license: MIT
 metadata:
   author: Paul Hudson
@@ -11,7 +11,7 @@ metadata:
 
 - Target Swift 6.2 or later with modern Swift concurrency.
 - Use SwiftData instead of Core Data unless a feature requires Core Data.
-- Do not introduce third-party frameworks without asking.
+- Flag newly introduced third-party persistence frameworks unless the repository already depends on them.
 
 ## References
 

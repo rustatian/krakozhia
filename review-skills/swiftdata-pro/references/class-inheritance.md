@@ -42,7 +42,7 @@ Notice how both the parent and child classes must use the `@Model` macro.
 
 **Important:** When using a 26 release or later as minimum deployment target, we must still mark subclassed models with `@available`. However, we do *not* need to do the same with code using that model, because Xcode can match the deployment target and the model availability.
 
-When providing the schemas as part of model container creation, make sure to list both the parent class and its child classes – SwiftData is *not* able to infer the connection by itself.
+When providing the schemas as part of model container creation, make sure to list both the parent class and its child classes because SwiftData cannot infer the connection by itself.
 
 If you create a relationship to a model that has subclasses, the relationship might contain the parent class or any of its subclasses.
 
@@ -58,7 +58,7 @@ For example, the `articles` array here might contain `Article`, `Tutorial`, or `
 }
 ```
 
-If only one subclass is supported, it should be written specifically. If several subclasses but not all should be in the relationship, you might have no choice but to add another level of subclasses: BaseClass -> Subclass -> Subsubclass. However, this is not a good idea – deep subclassing is generally frowned upon, and will increase complexity in migrations.
+If only one subclass is supported, it should be written specifically. If several subclasses but not all should be in the relationship, you might need another level of subclasses: BaseClass -> Subclass -> Subsubclass. Avoid deep subclassing because it increases migration complexity.
 
 
 ## Filtering with subclasses

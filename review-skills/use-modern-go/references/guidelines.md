@@ -19,7 +19,7 @@ Since: Go 1.27
 
   Before:
     type Set[T comparable] map[T]struct{}
-    
+
     func Map[T comparable, U any](s Set[T], f func(T) U) []U {
       out := make([]U, 0, len(s))
       for value := range s {
@@ -27,14 +27,14 @@ Since: Go 1.27
       }
       return out
     }
-    
+
     names := Map(users, func(user User) string {
       return user.Name
     })
 
   After:
     type Set[T comparable] map[T]struct{}
-    
+
     func (s Set[T]) Map[U any](f func(T) U) []U {
       out := make([]U, 0, len(s))
       for value := range s {
@@ -42,7 +42,7 @@ Since: Go 1.27
       }
       return out
     }
-    
+
     names := users.Map(func(user User) string {
       return user.Name
     })
@@ -65,23 +65,23 @@ Since: Go 1.27
 
   Before:
     import "encoding/json"
-    
+
     type Pet struct {
       Name      string
       Nicknames []string
     }
-    
+
     body, err := json.Marshal(Pet{Name: "Remi"})
     // body is {"Name":"Remi","Nicknames":null}
 
   After:
     import "encoding/json/v2"
-    
+
     type Pet struct {
       Name      string
       Nicknames []string
     }
-    
+
     // New code uses v2's stricter defaults.
     body, err := json.Marshal(Pet{Name: "Remi"})
     // body is {"Name":"Remi","Nicknames":[]}
@@ -90,12 +90,12 @@ Since: Go 1.27
 
   Before:
     import "encoding/json"
-    
+
     type Pet struct {
       Name      string
       Nicknames []string
     }
-    
+
     // Leave existing v1 code unchanged unless migration is requested.
     body, err := json.Marshal(Pet{Name: "Remi"})
     // Existing consumers receive {"Name":"Remi","Nicknames":null}.
@@ -105,12 +105,12 @@ Since: Go 1.27
       jsonv1 "encoding/json"
       json "encoding/json/v2"
     )
-    
+
     type Pet struct {
       Name      string
       Nicknames []string
     }
-    
+
     // For an explicit migration, retain existing wire behavior first.
     body, err := json.Marshal(
       Pet{Name: "Remi"},
@@ -125,12 +125,12 @@ Since: Go 1.27
       jsonv1 "encoding/json"
       json "encoding/json/v2"
     )
-    
+
     type Pet struct {
       Name      string
       Nicknames []string
     }
-    
+
     body, err := json.Marshal(
       Pet{Name: "Remi"},
       jsonv1.DefaultOptionsV1(),
@@ -142,12 +142,12 @@ Since: Go 1.27
       jsonv1 "encoding/json"
       json "encoding/json/v2"
     )
-    
+
     type Pet struct {
       Name      string
       Nicknames []string
     }
-    
+
     // Then adopt v2 behavior only after verifying consumers.
     body, err := json.Marshal(
       Pet{Name: "Remi"},
@@ -175,13 +175,13 @@ Since: Go 1.27
       CreatedBy string
       UpdatedBy string
     }
-    
+
     type Document struct {
       AuditInfo
       Name string
       Path string
     }
-    
+
     doc := Document{
       AuditInfo: AuditInfo{
         CreatedBy: "alice",
@@ -196,13 +196,13 @@ Since: Go 1.27
       CreatedBy string
       UpdatedBy string
     }
-    
+
     type Document struct {
       AuditInfo
       Name string
       Path string
     }
-    
+
     doc := Document{
       CreatedBy: "alice",
       UpdatedBy: "alice",
@@ -266,13 +266,13 @@ Since: Go 1.27
 
   Before:
     import googleuuid "github.com/google/uuid"
-    
+
     id := googleuuid.New()
     text := id.String()
 
   After:
     import "uuid"
-    
+
     id := uuid.New()
     text := id.String()
 
@@ -354,7 +354,7 @@ Since: Go 1.26
     func Pointer[T any](value T) *T {
       return &value
     }
-    
+
     cfg := Config{
       Timeout: Pointer(30),
       Debug:   Pointer(true),

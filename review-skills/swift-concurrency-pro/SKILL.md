@@ -1,6 +1,6 @@
 ---
 name: swift-concurrency-pro
-description: Reviews and writes Swift concurrency code for correctness, modern Swift 6.2 APIs, and async/await pitfalls. Use when reading, writing, or reviewing Swift concurrency code.
+description: Static review rules for Swift concurrency correctness, modern Swift 6.2 APIs, and async/await pitfalls. Use when reviewing Swift concurrency code.
 license: MIT
 metadata:
   author: Paul Hudson
@@ -16,7 +16,7 @@ metadata:
 - Prefer structured concurrency (`withTaskGroup`) over unstructured (`Task {}`).
 - Prefer Swift concurrency over GCD for new code (GCD remains acceptable in low-level, framework interop, or synchronous lock/queue paths).
 - Prefer `async`/`await` over closure-based variants when an API offers both.
-- Do not introduce third-party concurrency frameworks without asking.
+- Flag newly introduced third-party concurrency frameworks unless the repository already depends on them.
 - Do not silence compiler errors with `@unchecked Sendable`. Prefer actors, value types, or `sending` parameters; restrict `@unchecked Sendable` to provably thread-safe internally locked types.
 
 ## References

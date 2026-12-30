@@ -12,15 +12,12 @@ use clap::{Args, Subcommand};
 use krakozhia_artifacts::{
     ArtifactKey, ArtifactStore, SkillBundleInput, pack_skills_bundle_tar_zst,
 };
-use krakozhia_protocol::lang::normalize_languages;
 use krakozhia_protocol::skill::{
-    MAX_GLOBAL_RULES_BYTES, MAX_SKILL_FILE_BYTES, MAX_SKILL_FILES, MAX_SKILL_TOTAL_BYTES,
-    ReviewSkillFileDigest, ReviewSkillFilePayload, SKILL_MAIN_FILE, SkillFrontmatter,
-    SkillsBundleEntry, compute_skill_content_hash, normalize_path_patterns,
-    normalize_repo_patterns, parse_skill_frontmatter, validate_global_rules, validate_skill_lens,
+    BundleManifestFile, MAX_GLOBAL_RULES_BYTES, MAX_SKILL_FILE_BYTES, MAX_SKILL_FILES,
+    MAX_SKILL_TOTAL_BYTES, ReviewSkillFileDigest, ReviewSkillFilePayload, SKILL_MAIN_FILE,
+    SkillFrontmatter, compute_skill_content_hash, parse_skill_frontmatter, validate_global_rules,
     validate_skill_name,
 };
-use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 #[derive(Debug, Subcommand)]
@@ -37,28 +34,6 @@ pub(crate) struct UploadArgs {
     /// Validate and pack the bundle locally without uploading to RustFS.
     #[arg(long = "dry-run")]
     pub(crate) dry_run: bool,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct BundleManifestFile {
-    #[serde(default)]
-    global_rules: Option<String>,
-    skills: Vec<ManifestSkillEntry>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ManifestSkillEntry {
-    name: String,
-    #[serde(default)]
-    repo_patterns: Vec<String>,
-    #[serde(default)]
-    languages: Vec<String>,
-    #[serde(default)]
-    path_patterns: Vec<String>,
-    #[serde(default)]
-    lenses: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -137,11 +112,6 @@ fn build_bundle(manifest_path: &Path, dry_run: bool) -> Result<BuiltSkillsBundle
         let fm = validate_skill_frontmatter(&name, &walk.files[skill_md_idx].content)?;
         walk.files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
 
-        let repo_patterns = normalize_repo_patterns(&entry.repo_patterns)?;
-        let languages = normalize_languages(&entry.languages)?;
-        let path_patterns = normalize_path_patterns(&entry.path_patterns)?;
-        let lenses = normalize_lenses(&entry.lenses)?;
-
         let digests: Vec<ReviewSkillFileDigest> = walk
             .files
             .iter()
@@ -152,17 +122,10 @@ fn build_bundle(manifest_path: &Path, dry_run: bool) -> Result<BuiltSkillsBundle
             })
             .collect();
         let content_hash = compute_skill_content_hash(&digests);
+        let meta = entry.to_bundle_entry(fm.description, content_hash)?;
 
         inputs.push(SkillBundleInput {
-            meta: SkillsBundleEntry {
-                name,
-                description: fm.description,
-                repo_patterns,
-                languages,
-                path_patterns,
-                lenses,
-                content_hash,
-            },
+            meta,
             files: walk.files,
         });
     }
@@ -344,14 +307,6 @@ fn validate_skill_frontmatter(expected_name: &str, raw: &[u8]) -> Result<SkillFr
         bail!("SKILL.md frontmatter must set a non-empty description");
     }
     Ok(fm)
-}
-
-fn normalize_lenses(raw: &[String]) -> Result<Vec<String>> {
-    let set = raw
-        .iter()
-        .map(|entry| validate_skill_lens(entry))
-        .collect::<Result<BTreeSet<_>, _>>()?;
-    Ok(set.into_iter().collect())
 }
 
 #[cfg(test)]

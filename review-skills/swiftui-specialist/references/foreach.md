@@ -4,7 +4,7 @@
 
 ## Scope
 
-These rules apply to every data-driven initializer that behaves like `ForEach`:
+These rules apply to any API taking a `RandomAccessCollection` plus an `id:` key path (or `Identifiable` elements) that behaves like `ForEach`:
 
 - `List(_:id:rowContent:)`, `List(_:rowContent:)`, `List(_:id:selection:rowContent:)`
 - `Table(_:)`, `Table(_:selection:)`, and `id:` overloads
@@ -27,7 +27,7 @@ ForEach(items.enumerated(), id: \.element.id) { index, item in
 }
 ```
 
-On Swift 6.1+, `enumerated()` conditionally conforms to `Collection`, `BidirectionalCollection`, and `RandomAccessCollection`, so pass `items.enumerated()` directly without `Array(...)` (older toolchains still require `Array(...)`).
+On Swift 6.1+, `enumerated()` conditionally conforms to `Collection`, `BidirectionalCollection`, and `RandomAccessCollection`, so pass `items.enumerated()` directly without `Array(...)` to avoid an eager copy on every body evaluation (older toolchains still require `Array(...)`).
 
 ## Do Not Create New IDs in `body`
 
@@ -96,7 +96,7 @@ ForEach(items.filter { $0.title.localizedCaseInsensitiveContains(searchText) }.s
 
 A view is **unary** when `body` produces exactly one top-level view (wrapped in `VStack`, `HStack`, `ZStack`, or a custom container). It is **multi** when `body` produces multiple top-level views or branches between top-level shapes (`switch`, `if`/`else`). `Group` and `ForEach` are passthroughs, not containers, and do not make content unary.
 
-`List` materializes all row ids up front. Unary rows have constant structural identity, so SwiftUI templates row ids from `ForEach` ids without running every row's `body`. Multi rows defeat this fast path and force SwiftUI to evaluate every row body to compute ids.
+`List` materializes all row ids up front. Unary rows have constant structural identity, so SwiftUI templates row ids from `ForEach` ids without running every row's `body`. Multi rows combine the explicit `ForEach` id with a structural identity marker for the branch that ran, so SwiftUI cannot template from row 1 and must evaluate every row body to compute ids.
 
 ```swift
 // AVOID (multi): top-level switch varies structural identity per row

@@ -49,7 +49,7 @@ struct ProfileFooter: View {
 
 ## Keep View `init` Cheap
 
-`init` runs on every parent `body` evaluation (many times per second in `List`, `LazyVStack`, scroll containers, or animations). Keep `init` as constant-time copies of inputs into stored properties. Do not decode JSON, touch the file system, allocate `DateFormatter`, or build large structures in `init`.
+`init` is not a one-time setup hook; it runs on every parent `body` evaluation (many times per second in `List`, `LazyVStack`, scroll containers, or animations). Keep `init` as constant-time copies of inputs into stored properties. Do not decode JSON, touch the file system, allocate `DateFormatter`, or build large structures in `init`.
 
 Move decoding and preparation into the model layer or `.task`, use `Text(date, format: ...)` for cached locale-aware formatting, and store one-time lifetime caches on an `@State`-owned `@Observable` model.
 
@@ -76,7 +76,7 @@ struct WeatherCard: View {
 
 ## Avoid Single-Child `Group`
 
-`Group { SomeView() }` adds a `Group<SomeView>` wrapper with no visual effect, causing extra type-checking overhead on every chained modifier. Drop `Group` for one concrete view and apply modifiers directly. Keep `Group` for multiple siblings (`TupleView`), `ForEach`, or `if`/`else` (`_ConditionalContent`) so shared modifiers apply uniformly without changing layout.
+`Group { SomeView() }` adds a `Group<SomeView>` wrapper with no visual effect, causing extra type-checking overhead on every chained modifier (especially long chains such as `.onChange`, `.background`, and `.frame`). Drop `Group` for one concrete view and apply modifiers directly. Keep `Group` for multiple siblings (`TupleView`), `ForEach`, or `if`/`else` (`_ConditionalContent`) so shared modifiers apply uniformly without changing layout.
 
 ```swift
 // AVOID: single concrete child

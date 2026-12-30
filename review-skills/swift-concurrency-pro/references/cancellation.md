@@ -6,7 +6,7 @@ Cancellation in Swift concurrency is cooperative. Setting the cancelled flag doe
 
 - Cancelling a parent task cancels all its children (structured concurrency).
 - Cancelling a task group cancels all child tasks in that group.
-- `Task {}` and `Task.detached {}` are unstructured – they must be cancelled explicitly by storing and calling `.cancel()` on the task handle.
+- `Task {}` and `Task.detached {}` are unstructured; they must be cancelled explicitly by storing and calling `.cancel()` on the task handle.
 - SwiftUI's `.task()` modifier cancels its task automatically when the view disappears. This is the primary reason to prefer `.task()` over `onAppear()` or loose `Task {}` in views.
 
 
@@ -14,8 +14,8 @@ Cancellation in Swift concurrency is cooperative. Setting the cancelled flag doe
 
 It’s important to use these inside long-running or looping async work, but only when it’s safe to actually exit:
 
-- `try Task.checkCancellation()` – throws `CancellationError` if cancelled. Preferred in throwing contexts.
-- `Task.isCancelled` – returns `Bool`. Use in non-throwing contexts or when you need cleanup before exiting.
+- `try Task.checkCancellation()` throws `CancellationError` if cancelled. Preferred in throwing contexts.
+- `Task.isCancelled` returns `Bool`. Use in non-throwing contexts or when you need cleanup before exiting.
 
 ```swift
 func processAll(_ items: [Item]) async throws {
@@ -26,12 +26,12 @@ func processAll(_ items: [Item]) async throws {
 }
 ```
 
-Functions that call other async functions get implicit cancellation checks at each `await` suspension point – but only if the called function itself checks. CPU-bound loops with no `await` will never see cancellation unless you check explicitly.
+Functions that call other async functions get implicit cancellation checks at each `await` suspension point, but only if the called function itself checks. CPU-bound loops with no `await` never see cancellation unless checked explicitly.
 
 
 ## `withTaskCancellationHandler`
 
-Bridges Swift cancellation to legacy APIs that have their own cancel mechanism. The `onCancel` closure fires immediately when cancellation is requested – even while the async body is suspended – and may run on any thread.
+Bridges Swift cancellation to legacy APIs that have their own cancel mechanism. The `onCancel` closure fires immediately when cancellation is requested (even while the async body is suspended) and may run on any thread.
 
 ```swift
 func fetchImage(_ url: URL) async throws -> Data {
@@ -40,7 +40,7 @@ func fetchImage(_ url: URL) async throws -> Data {
         let (data, _) = try await URLSession.shared.data(for: request)
         return data
     } onCancel: {
-        // No direct handle to cancel here – URLSession.data(for:) already
+        // No direct handle to cancel here; URLSession.data(for:) already
         // checks for task cancellation internally. This pattern is most
         // useful when wrapping APIs that return a cancellable handle.
     }
