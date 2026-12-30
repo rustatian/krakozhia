@@ -195,28 +195,40 @@ struct GolangciReportOutcome {
     warning: Option<String>,
 }
 
+struct GoCheckBins<'a> {
+    golangci_bin: &'a str,
+    go_bin: &'a str,
+    temp_root: &'a Path,
+}
+
 pub(super) async fn run_go_checks(
     ctx: &RunnerContext<'_>,
     project_root: &Path,
     out: &mut Vec<StaticDiagnostic>,
     warnings: &mut Vec<String>,
 ) {
-    run_go_checks_with_bins(ctx, project_root, "golangci-lint", "go", out, warnings).await;
+    let temp_root = std::env::temp_dir();
+    let bins = GoCheckBins {
+        golangci_bin: "golangci-lint",
+        go_bin: "go",
+        temp_root: &temp_root,
+    };
+    run_go_checks_with_bins(ctx, project_root, &bins, out, warnings).await;
 }
 
 async fn run_go_checks_with_bins(
     ctx: &RunnerContext<'_>,
     project_root: &Path,
-    golangci_bin: &str,
-    go_bin: &str,
+    bins: &GoCheckBins<'_>,
     out: &mut Vec<StaticDiagnostic>,
     warnings: &mut Vec<String>,
 ) {
     let envs = ctx.cfg.go_env();
-    let mut report_dir = match tokio::task::spawn_blocking(|| {
+    let temp_root = bins.temp_root.to_path_buf();
+    let mut report_dir = match tokio::task::spawn_blocking(move || {
         tempfile::Builder::new()
             .prefix("krakozhia-golangci-")
-            .tempdir()
+            .tempdir_in(&temp_root)
     })
     .await
     {
@@ -243,7 +255,7 @@ async fn run_go_checks_with_bins(
         "--show-stats=false".to_string(),
     ];
     match exec_optional(
-        golangci_bin,
+        bins.golangci_bin,
         &lint_args,
         project_root,
         &envs,
@@ -287,7 +299,7 @@ async fn run_go_checks_with_bins(
             report_dir.cleanup().await;
             let vet_args = vec!["vet".to_string(), "-json".to_string(), "./...".to_string()];
             if let ExecResult::Ran(output) = exec_optional(
-                go_bin,
+                bins.go_bin,
                 &vet_args,
                 project_root,
                 &envs,
@@ -633,7 +645,6 @@ fn push_safe_rel_paths(args: &mut Vec<String>, files: &[String]) {
 mod tests {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
-    use std::path::PathBuf;
     use std::time::Duration;
 
     use tempfile::TempDir;
@@ -855,16 +866,6 @@ mod tests {
         path.to_str().unwrap().to_string()
     }
 
-    fn extract_output_json_path(recorded_args: &str) -> PathBuf {
-        let mut lines = recorded_args.lines();
-        while let Some(arg) = lines.next() {
-            if arg == "--output.json.path" {
-                return PathBuf::from(lines.next().expect("missing path after --output.json.path"));
-            }
-        }
-        panic!("missing --output.json.path in args: {recorded_args}");
-    }
-
     #[tokio::test]
     async fn run_go_checks_with_bins_isolates_report_and_warns_on_failures() {
         struct GoCheckCase<'a> {
@@ -879,7 +880,9 @@ mod tests {
 
         let tmp = TempDir::new().unwrap();
         let repo = tmp.path().join("repo");
+        let report_temp_root = tmp.path().join("report-tmp");
         fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&report_temp_root).unwrap();
         let cfg = LspConfig::from_lookup(|_| None).unwrap();
         let ctx = RunnerContext {
             cfg: &cfg,
@@ -939,23 +942,18 @@ mod tests {
 
         let mut diags = Vec::new();
         let mut warnings = Vec::new();
-        run_go_checks_with_bins(
-            &ctx,
-            &repo,
-            &valid_gl,
-            missing_bin,
-            &mut diags,
-            &mut warnings,
-        )
-        .await;
+        let valid_bins = GoCheckBins {
+            golangci_bin: &valid_gl,
+            go_bin: missing_bin,
+            temp_root: &report_temp_root,
+        };
+        run_go_checks_with_bins(&ctx, &repo, &valid_bins, &mut diags, &mut warnings).await;
         let recorded_args = fs::read_to_string(&valid_args_file).unwrap();
         assert!(recorded_args.contains("--output.text.path=\n"));
         assert!(recorded_args.contains("--output.json.path\n"));
-        let valid_report_path = extract_output_json_path(&recorded_args);
         assert!(
-            !valid_report_path.parent().unwrap().exists(),
-            "temp report dir was not removed: {:?}",
-            valid_report_path.parent()
+            fs::read_dir(&report_temp_root).unwrap().next().is_none(),
+            "temp report dir was not removed after valid run"
         );
         assert_eq!(diags.len(), 1);
         assert_eq!(diags[0].tool, "golangci-lint");
@@ -997,15 +995,17 @@ mod tests {
         for case in cases {
             let mut diags = Vec::new();
             let mut warnings = Vec::new();
-            run_go_checks_with_bins(
-                &ctx,
-                &repo,
-                case.gl_bin,
-                case.go_bin,
-                &mut diags,
-                &mut warnings,
-            )
-            .await;
+            let bins = GoCheckBins {
+                golangci_bin: case.gl_bin,
+                go_bin: case.go_bin,
+                temp_root: &report_temp_root,
+            };
+            run_go_checks_with_bins(&ctx, &repo, &bins, &mut diags, &mut warnings).await;
+            assert!(
+                fs::read_dir(&report_temp_root).unwrap().next().is_none(),
+                "case {}: temp report dir was not removed",
+                case.name
+            );
             assert_eq!(
                 diags.len(),
                 case.expected_len,
@@ -1031,18 +1031,8 @@ mod tests {
             }
         }
 
-        // Verify timeout cleanup removes the temp directory on OtherFailure.
-        let timeout_args_file = tmp.path().join("timeout-args.txt");
-        let slow_gl = write_exec_script(
-            tmp.path(),
-            "gl-slow.sh",
-            &format!(
-                "#!/bin/sh\n\
-                 printf '%s\\n' \"$@\" > '{}'\n\
-                 sleep 5\n",
-                timeout_args_file.display()
-            ),
-        );
+        // Verify timeout cleanup removes the temp directory on OtherFailure without startup races.
+        let slow_gl = write_exec_script(tmp.path(), "gl-slow.sh", "#!/bin/sh\nsleep 5\n");
         let mut short_cfg = LspConfig::from_lookup(|_| None).unwrap();
         short_cfg.diagnostic_timeout = Duration::from_millis(200);
         let short_ctx = RunnerContext {
@@ -1052,27 +1042,50 @@ mod tests {
         };
         let mut diags = Vec::new();
         let mut warnings = Vec::new();
-        run_go_checks_with_bins(
-            &short_ctx,
-            &repo,
-            &slow_gl,
-            missing_bin,
-            &mut diags,
-            &mut warnings,
-        )
-        .await;
+        let timeout_bins = GoCheckBins {
+            golangci_bin: &slow_gl,
+            go_bin: missing_bin,
+            temp_root: &report_temp_root,
+        };
+        run_go_checks_with_bins(&short_ctx, &repo, &timeout_bins, &mut diags, &mut warnings).await;
         assert!(diags.is_empty());
         assert!(
             warnings.iter().any(|w| w.contains("timed out")),
             "expected timeout warning, got {warnings:?}"
         );
-        let timeout_args = fs::read_to_string(&timeout_args_file).unwrap();
-        let timeout_report_path = extract_output_json_path(&timeout_args);
         assert!(
-            !timeout_report_path.parent().unwrap().exists(),
-            "timeout temp report dir was not removed: {:?}",
-            timeout_report_path.parent()
+            fs::read_dir(&report_temp_root).unwrap().next().is_none(),
+            "timeout temp report dir was not removed"
         );
+    }
+
+    #[test]
+    fn async_temp_dir_drop_removes_dir_inside_and_outside_tokio_runtime() {
+        let outside_dir = tempfile::Builder::new()
+            .prefix("krakozhia-drop-sync-")
+            .tempdir()
+            .unwrap();
+        let outside_path = outside_dir.path().to_path_buf();
+        assert!(outside_path.exists());
+        drop(AsyncTempDir(Some(outside_dir)));
+        assert!(!outside_path.exists());
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let inside_path = rt.block_on(async {
+            let inside_dir = tempfile::Builder::new()
+                .prefix("krakozhia-drop-async-")
+                .tempdir()
+                .unwrap();
+            let path = inside_dir.path().to_path_buf();
+            assert!(path.exists());
+            drop(AsyncTempDir(Some(inside_dir)));
+            path
+        });
+        rt.shutdown_timeout(Duration::from_secs(5));
+        assert!(!inside_path.exists());
     }
 
     #[test]
@@ -1093,11 +1106,9 @@ mod tests {
         fs::write(&overflow_path, format!("{valid_json} ")).unwrap();
 
         let long_utf8_stderr = "é".repeat(210);
-        let expected_detail = krakozhia_protocol::sanitize_inline(&long_utf8_stderr, Some(200));
-        assert!(expected_detail.len() <= 200);
-        assert!(expected_detail.ends_with("..."));
         let expected_long_warn = format!(
-            "golangci-lint exited with status 3 without writing JSON report: {expected_detail}"
+            "golangci-lint exited with status 3 without writing JSON report: {}...",
+            "é".repeat(98)
         );
 
         let make_output = |exit_code: Option<i32>, stderr: &str| CommandOutput {
