@@ -5,7 +5,7 @@ SwiftUI now supports drag-to-reorder in *any* container (`List`, `LazyVStack`, `
 
 **Availability:** iOS 27, macOS 27, watchOS 27, visionOS 27. **tvOS: unavailable.**
 
-If the user's deployment target is below iOS 27 / macOS 27 / watchOS 27 / visionOS 27, do not use these APIs unconditionally.
+If the project's deployment target is below iOS 27 / macOS 27 / watchOS 27 / visionOS 27, do not use these APIs unconditionally.
 
 ## Basic usage
 

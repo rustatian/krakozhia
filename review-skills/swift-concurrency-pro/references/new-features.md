@@ -18,7 +18,7 @@ Review implications:
 - This sits inside the larger approachability push for data-race safety rather than standing alone.
 - If a target is mostly UI and lifecycle code, this mode is a serious option rather than an edge case.
 
-**Important:** Some users believe that making their app target `@MainActor` means that networking will also run on the main actor, which is not true – that’s an external module, so it runs elsewhere like it always has.
+**Important:** Some users believe that making their app target `@MainActor` means that networking will also run on the main actor, which is not true because networking is an external module and runs elsewhere as before.
 
 
 ## Global-actor isolated conformances

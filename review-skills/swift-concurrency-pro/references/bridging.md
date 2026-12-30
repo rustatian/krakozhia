@@ -36,7 +36,7 @@ Callback-based APIs are a common place for actor assumptions to fail at runtime.
 
 ## `@unchecked Sendable`
 
-This silences the compiler's Sendable checks entirely. It is a promise to the compiler that you have verified thread safety yourself, which is a high bar to clear – evaluate such code very carefully.
+This silences the compiler's Sendable checks entirely. It is a promise to the compiler that you have verified thread safety yourself, which is a high bar to clear; evaluate such code carefully.
 
 Legitimate uses:
 
@@ -49,4 +49,4 @@ Red flags:
 - Applying it to a class with mutable `var` properties and no synchronization.
 - Using it as a workaround or shortcut instead of restructuring the code to use value types or actors as appropriate.
 
-Before reaching for `@unchecked Sendable`, check whether Swift 6's region-based isolation already solves the problem – many cases that previously required it now compile cleanly.
+Before reaching for `@unchecked Sendable`, check whether Swift 6's region-based isolation already solves the problem; many cases that previously required it now compile cleanly.

@@ -7,4 +7,4 @@
 - All relationships must be marked optional.
 - Indexes and subclasses are supported in CloudKit, as long as the correct OS release is used.
 
-Keep in mind that CloudKit is designed for *eventual consistency* – any SwiftData code written with CloudKit support must be able to function if data has yet to synchronize.
+Keep in mind that CloudKit is designed for *eventual consistency*: any SwiftData code with CloudKit support must function when data has not yet synchronized.

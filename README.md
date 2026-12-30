@@ -31,7 +31,7 @@ Self-hosted Temporal code review system and hybrid knowledge base written in Rus
 
 `krakozhia-kb` serves 11 stateless MCP tools at `/mcp` for projects, documents, hybrid search, benchmarks, and review history (`kb_get_review`, `kb_search_reviews`, `kb_review_stats`), plus `/internal/reviews/sync`, `/healthz`, and `/metrics`. Hybrid search combines `pgvector` embeddings (`gemini-embedding-2`), PostgreSQL full-text search, and `pg_trgm`. When `GEMINI_API_KEY` is unset, search uses lexical matching only.
 
-The `review-skills/` directory stores the self-contained remote review skills bundle (`review-skills/manifest.json`, `review-skills/GLOBAL_RULES.md`, and 20 static review skills). Run `make sync-skills` to upload `skills/bundle.tar.zst` to RustFS. Workers extract `GLOBAL_RULES.md` to `$HOME/.gemini/AGENTS.md` on refresh so `agy` loads it as global rules. Personal workstation `AGENTS.md`, rules, hooks, and host skills live in `rustatian/dotfiles` under `ai/`.
+The `review-skills/` directory stores the self-contained remote review skills bundle (`review-skills/manifest.json`, `review-skills/GLOBAL_RULES.md`, and static review skills). Run `make sync-skills` to upload `skills/bundle.tar.zst` to RustFS. Workers extract `GLOBAL_RULES.md` to `$HOME/.gemini/AGENTS.md` on refresh so `agy` loads it as global rules. Personal workstation `AGENTS.md`, rules, hooks, and host skills live in `rustatian/dotfiles` under `ai/`.
 
 ## Usage
 

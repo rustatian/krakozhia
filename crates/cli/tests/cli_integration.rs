@@ -306,4 +306,43 @@ async fn skills_upload_dry_run_packs_manifest() {
         "unexpected repo stdout: {}",
         repo_out.stdout
     );
+
+    let mut md_files = Vec::new();
+    collect_markdown_files(repo_skills_dir, &mut md_files);
+    assert!(!md_files.is_empty(), "review-skills must contain markdown");
+    let mut hygiene_errors = Vec::new();
+    for path in md_files {
+        let raw = fs::read_to_string(&path).expect("read skill markdown");
+        let rel = path
+            .strip_prefix(repo_skills_dir)
+            .unwrap_or(&path)
+            .display()
+            .to_string();
+        if !raw.ends_with('\n') {
+            hygiene_errors.push(format!("{rel}: missing trailing newline"));
+        }
+        if raw.contains('\u{2014}') {
+            hygiene_errors.push(format!("{rel}: contains em-dash"));
+        }
+        if raw.contains('\u{2013}') {
+            hygiene_errors.push(format!("{rel}: contains en-dash"));
+        }
+    }
+    assert!(
+        hygiene_errors.is_empty(),
+        "review-skills markdown hygiene violations:\n{}",
+        hygiene_errors.join("\n")
+    );
+}
+
+fn collect_markdown_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+    for entry in fs::read_dir(dir).expect("read skills dir") {
+        let entry = entry.expect("read skills entry");
+        let path = entry.path();
+        if path.is_dir() {
+            collect_markdown_files(&path, out);
+        } else if path.extension().and_then(|ext| ext.to_str()) == Some("md") {
+            out.push(path);
+        }
+    }
 }

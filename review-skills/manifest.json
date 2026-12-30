@@ -31,11 +31,6 @@
       "languages": [
         "swift"
       ],
-      "path_patterns": [
-        "**/*.swift",
-        "**/*.xcconfig",
-        "**/*.pbxproj"
-      ],
       "lenses": [
         "correctness-security",
         "standards-simplification",
@@ -61,6 +56,9 @@
         "**/*.svg",
         ".github/**",
         "**/*.sh",
+        "**/*.bash",
+        "**/*.zsh",
+        "**/*.fish",
         "**/Makefile",
         "**/GNUmakefile",
         "**/Makefile.*"
@@ -102,11 +100,6 @@
       "languages": [
         "go"
       ],
-      "path_patterns": [
-        "**/*.go",
-        "**/go.mod",
-        "**/go.work"
-      ],
       "lenses": [
         "correctness-security",
         "standards-simplification",
@@ -117,14 +110,23 @@
       "name": "postgres-best-practices",
       "languages": [
         "go",
+        "javascript",
+        "python",
         "rust",
-        "sql"
+        "sql",
+        "typescript"
       ],
       "path_patterns": [
         "**/*.sql",
         "**/migrations/**",
-        "**/*postgres*",
+        "**/db/**",
+        "**/queries/**",
+        "**/sql/**",
+        "**/store/**",
+        "**/*database*",
         "**/*pg_*",
+        "**/*postgres*",
+        "**/*storage*",
         "**/pg/**"
       ],
       "lenses": [
@@ -144,7 +146,9 @@
         "**/*temporal*/**",
         "**/workflow/**",
         "**/workflows/**",
-        "**/*workflow*"
+        "**/*workflow*",
+        "**/activities/**",
+        "**/*activit*"
       ],
       "lenses": [
         "correctness-security",
@@ -155,6 +159,7 @@
       "name": "temporal-observability",
       "languages": [
         "go",
+        "json",
         "rust",
         "yaml"
       ],
@@ -202,11 +207,14 @@
     {
       "name": "github-actions-hardening",
       "languages": [
+        "shell",
         "yaml"
       ],
       "path_patterns": [
         ".github/workflows/**",
-        ".github/actions/**"
+        ".github/actions/**",
+        ".github/dependabot.yml",
+        ".github/dependabot.yaml"
       ],
       "lenses": [
         "correctness-security",
@@ -219,16 +227,38 @@
         "yaml"
       ],
       "path_patterns": [
-        "**/deployment*.yaml",
-        "**/deployment*.yml",
-        "**/service*.yaml",
-        "**/service*.yml",
-        "**/statefulset*.yaml",
-        "**/statefulset*.yml",
-        "**/deploy/k8s/**",
-        "**/k8s/**",
+        "**/*configmap*.yaml",
+        "**/*configmap*.yml",
+        "**/*cronjob*.yaml",
+        "**/*cronjob*.yml",
+        "**/*daemonset*.yaml",
+        "**/*daemonset*.yml",
+        "**/*deployment*.yaml",
+        "**/*deployment*.yml",
+        "**/*ingress*.yaml",
+        "**/*ingress*.yml",
+        "**/*networkpolicy*.yaml",
+        "**/*networkpolicy*.yml",
+        "**/*pdb*.yaml",
+        "**/*pdb*.yml",
+        "**/*service*.yaml",
+        "**/*service*.yml",
+        "**/*statefulset*.yaml",
+        "**/*statefulset*.yml",
+        "**/*worker*.yaml",
+        "**/*worker*.yml",
+        "**/*workflow*.yaml",
+        "**/*workflow*.yml",
         "**/argocd/**",
-        "**/manifests/**"
+        "**/charts/**",
+        "**/deploy/k8s/**",
+        "**/helm/**",
+        "**/k8s/**",
+        "**/kustomization.yaml",
+        "**/kustomization.yml",
+        "**/manifests/**",
+        "**/templates/**/*.yaml",
+        "**/templates/**/*.yml"
       ],
       "lenses": [
         "correctness-security",
@@ -318,6 +348,144 @@
       ],
       "lenses": [
         "tests-verification"
+      ]
+    },
+    {
+      "name": "typescript-web-rules",
+      "languages": [
+        "javascript",
+        "typescript"
+      ],
+      "lenses": [
+        "correctness-security",
+        "standards-simplification",
+        "tests-verification"
+      ]
+    },
+    {
+      "name": "terraform-rules",
+      "languages": [
+        "terraform"
+      ],
+      "path_patterns": [
+        "**/*.tf",
+        "**/*.tfvars",
+        "**/*.hcl"
+      ],
+      "lenses": [
+        "correctness-security",
+        "infra-ops",
+        "standards-simplification"
+      ]
+    },
+    {
+      "name": "terraform-test",
+      "languages": [
+        "json",
+        "terraform"
+      ],
+      "path_patterns": [
+        "**/*.tftest.hcl",
+        "**/*.tftest.json"
+      ],
+      "lenses": [
+        "tests-verification",
+        "infra-ops"
+      ]
+    },
+    {
+      "name": "dockerfile-rules",
+      "path_patterns": [
+        "**/[Dd]ockerfile",
+        "**/[Dd]ockerfile.*",
+        "**/*.Dockerfile",
+        "**/*.dockerfile",
+        "**/.dockerignore"
+      ],
+      "lenses": [
+        "correctness-security",
+        "infra-ops",
+        "standards-simplification"
+      ]
+    },
+    {
+      "name": "siderolabs",
+      "path_patterns": [
+        "**/*omni*",
+        "**/*omni*/**",
+        "**/*talos*",
+        "**/*talos*/**",
+        "**/sidero*/**"
+      ],
+      "lenses": [
+        "correctness-security",
+        "infra-ops"
+      ]
+    },
+    {
+      "name": "dashboarding",
+      "languages": [
+        "json",
+        "yaml"
+      ],
+      "path_patterns": [
+        "**/*dashboard*",
+        "**/*dashboard*/**",
+        "**/*grafana*",
+        "**/*grafana*/**"
+      ],
+      "lenses": [
+        "infra-ops",
+        "standards-simplification"
+      ]
+    },
+    {
+      "name": "aws-iam",
+      "languages": [
+        "go",
+        "javascript",
+        "json",
+        "python",
+        "rust",
+        "terraform",
+        "typescript",
+        "yaml"
+      ],
+      "path_patterns": [
+        "**/*aws*",
+        "**/*aws*/**",
+        "**/*iam*",
+        "**/*iam*/**",
+        "**/*policies*/**/*.json",
+        "**/*policy*.json",
+        "**/*trust*policy*"
+      ],
+      "lenses": [
+        "correctness-security",
+        "infra-ops"
+      ]
+    },
+    {
+      "name": "securing-s3-buckets",
+      "languages": [
+        "go",
+        "javascript",
+        "json",
+        "python",
+        "rust",
+        "shell",
+        "terraform",
+        "typescript",
+        "yaml"
+      ],
+      "path_patterns": [
+        "**/*aws*bucket*",
+        "**/*s3*",
+        "**/*s3*/**"
+      ],
+      "lenses": [
+        "correctness-security",
+        "infra-ops"
       ]
     }
   ]

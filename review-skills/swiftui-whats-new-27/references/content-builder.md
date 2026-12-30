@@ -269,7 +269,7 @@ When your project's minimum deployment target is lower than any Apple OS 27.0, d
 error: the compiler is unable to type-check this expression in reasonable time
 ```
 
-This only occurs when back-deploying — projects that target OS 27.0 or later are not affected. It typically manifests when the branching logic has many cases (roughly 10+).
+This only occurs when back-deploying. Projects that target OS 27.0 or later are not affected. It typically manifests when the branching logic has many cases (roughly 10+).
 
 For example, this code will fail to compile:
 ```swift

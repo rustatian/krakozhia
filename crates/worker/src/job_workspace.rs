@@ -529,4 +529,261 @@ mod tests {
         .collect();
         assert_eq!(delta_matched, vec!["roadrunner-only"]);
     }
+
+    #[test]
+    fn repo_manifest_routes_active_stacks_accurately() {
+        #[derive(serde::Deserialize)]
+        struct TestManifest {
+            skills: Vec<TestSkillEntry>,
+        }
+
+        #[derive(serde::Deserialize)]
+        struct TestSkillEntry {
+            name: String,
+            #[serde(default)]
+            repo_patterns: Vec<String>,
+            #[serde(default)]
+            languages: Vec<String>,
+            #[serde(default)]
+            path_patterns: Vec<String>,
+            #[serde(default)]
+            lenses: Vec<String>,
+        }
+
+        struct RouteCase {
+            name: &'static str,
+            repo: &'static str,
+            paths: &'static [&'static str],
+            gate_langs: &'static [&'static str],
+            lens: Option<&'static str>,
+            must_include: &'static [&'static str],
+            must_exclude: &'static [&'static str],
+        }
+
+        let manifest_path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../review-skills/manifest.json");
+        let raw = fs::read_to_string(&manifest_path).expect("read review-skills manifest");
+        let parsed: TestManifest = serde_json::from_str(&raw).expect("parse manifest");
+        let manifest = SkillsBundleManifest {
+            skills: parsed
+                .skills
+                .into_iter()
+                .map(|entry| SkillsBundleEntry {
+                    name: entry.name,
+                    description: String::new(),
+                    repo_patterns: krakozhia_protocol::skill::normalize_repo_patterns(
+                        &entry.repo_patterns,
+                    )
+                    .expect("normalize repo_patterns"),
+                    languages: krakozhia_protocol::lang::normalize_languages(&entry.languages)
+                        .expect("normalize languages"),
+                    path_patterns: krakozhia_protocol::skill::normalize_path_patterns(
+                        &entry.path_patterns,
+                    )
+                    .expect("normalize path_patterns"),
+                    lenses: entry.lenses,
+                    content_hash: String::new(),
+                })
+                .collect(),
+        };
+
+        let cases = [
+            RouteCase {
+                name: "krakozhia_rust_store",
+                repo: "rustatian/krakozhia",
+                paths: &["crates/kb/src/store/kb/search.rs"],
+                gate_langs: &[],
+                lens: None,
+                must_include: &["postgres-best-practices", "rust-c-rules"],
+                must_exclude: &["typescript-web-rules", "aws-iam", "securing-s3-buckets"],
+            },
+            RouteCase {
+                name: "krakozhia_temporal_activities",
+                repo: "rustatian/krakozhia",
+                paths: &["crates/worker/src/activities/planner.rs"],
+                gate_langs: &[],
+                lens: None,
+                must_include: &["temporal-developer", "rust-c-rules"],
+                must_exclude: &[],
+            },
+            RouteCase {
+                name: "infra_numbered_k8s_manifests",
+                repo: "rustatian/infrastructure",
+                paths: &[
+                    "k8s/applications/krakozhia/manifests/02-deployment.yaml",
+                    "05-worker.yaml",
+                ],
+                gate_langs: &[],
+                lens: Some("infra-ops"),
+                must_include: &["kubernetes-skill"],
+                must_exclude: &[],
+            },
+            RouteCase {
+                name: "root_numbered_deployment_yaml",
+                repo: "rustatian/infrastructure",
+                paths: &["02-deployment.yaml"],
+                gate_langs: &[],
+                lens: Some("infra-ops"),
+                must_include: &["kubernetes-skill"],
+                must_exclude: &[],
+            },
+            RouteCase {
+                name: "gha_composite_action_shell",
+                repo: "rustatian/krakozhia",
+                paths: &[".github/actions/setup/run.sh"],
+                gate_langs: &[],
+                lens: Some("correctness-security"),
+                must_include: &["github-actions-hardening"],
+                must_exclude: &[],
+            },
+            RouteCase {
+                name: "gha_dependabot_yaml",
+                repo: "rustatian/krakozhia",
+                paths: &[".github/dependabot.yml"],
+                gate_langs: &[],
+                lens: Some("infra-ops"),
+                must_include: &["github-actions-hardening"],
+                must_exclude: &[],
+            },
+            RouteCase {
+                name: "fish_shell_script",
+                repo: "rustatian/dotfiles",
+                paths: &["scripts/deploy.fish"],
+                gate_langs: &[],
+                lens: Some("standards-simplification"),
+                must_include: &["docs-and-pr-rules"],
+                must_exclude: &[],
+            },
+            RouteCase {
+                name: "temporal_dashboard_json",
+                repo: "rustatian/infrastructure",
+                paths: &["dashboards/temporal-worker.json"],
+                gate_langs: &[],
+                lens: Some("infra-ops"),
+                must_include: &["temporal-observability", "dashboarding"],
+                must_exclude: &[],
+            },
+            RouteCase {
+                name: "non_temporal_dashboard_json",
+                repo: "rustatian/infrastructure",
+                paths: &["dashboards/postgres-overview.json"],
+                gate_langs: &[],
+                lens: Some("infra-ops"),
+                must_include: &["dashboarding"],
+                must_exclude: &["temporal-observability"],
+            },
+            RouteCase {
+                name: "redlamp_tsx",
+                repo: "rustatian/redlamp.me",
+                paths: &["web/src/App.tsx"],
+                gate_langs: &[],
+                lens: None,
+                must_include: &["typescript-web-rules"],
+                must_exclude: &["rust-c-rules", "go-rules", "swift-rules"],
+            },
+            RouteCase {
+                name: "redlamp_ts_db",
+                repo: "rustatian/redlamp.me",
+                paths: &["server/src/db/queries.ts"],
+                gate_langs: &[],
+                lens: None,
+                must_include: &["typescript-web-rules", "postgres-best-practices"],
+                must_exclude: &[],
+            },
+            RouteCase {
+                name: "gcp_terraform_no_aws_false_positive",
+                repo: "rustatian/redlamp.me",
+                paths: &["infra/main.tf"],
+                gate_langs: &[],
+                lens: Some("infra-ops"),
+                must_include: &["terraform-rules"],
+                must_exclude: &["terraform-test", "aws-iam", "securing-s3-buckets"],
+            },
+            RouteCase {
+                name: "terraform_unit_test",
+                repo: "rustatian/reflection_read",
+                paths: &["infra/tests/cloudrun_unit_test.tftest.hcl"],
+                gate_langs: &[],
+                lens: Some("tests-verification"),
+                must_include: &["terraform-test"],
+                must_exclude: &[],
+            },
+            RouteCase {
+                name: "aws_iam_terraform",
+                repo: "roadrunner-server/aws-lambda",
+                paths: &["infra/aws_iam_roles.tf"],
+                gate_langs: &[],
+                lens: Some("correctness-security"),
+                must_include: &["terraform-rules", "aws-iam", "roadrunner-rules"],
+                must_exclude: &[],
+            },
+            RouteCase {
+                name: "aws_s3_terraform",
+                repo: "rustatian/infrastructure",
+                paths: &["infra/s3_backup_bucket.tf"],
+                gate_langs: &[],
+                lens: Some("correctness-security"),
+                must_include: &["terraform-rules", "securing-s3-buckets"],
+                must_exclude: &[],
+            },
+            RouteCase {
+                name: "dockerfiles_both_naming_styles",
+                repo: "rapira-rs/benchmarks",
+                paths: &["tests/box.Dockerfile", "deploy/docker/Dockerfile.worker"],
+                gate_langs: &[],
+                lens: Some("infra-ops"),
+                must_include: &["dockerfile-rules"],
+                must_exclude: &[],
+            },
+            RouteCase {
+                name: "talos_config",
+                repo: "rustatian/infrastructure",
+                paths: &["talos/controlplane.yaml"],
+                gate_langs: &[],
+                lens: Some("infra-ops"),
+                must_include: &["siderolabs"],
+                must_exclude: &[],
+            },
+            RouteCase {
+                name: "empty_paths_language_fallback",
+                repo: "rustatian/reflection_read",
+                paths: &[],
+                gate_langs: &["go", "swift"],
+                lens: None,
+                must_include: &["go-rules", "use-modern-go", "swift-rules"],
+                must_exclude: &[],
+            },
+        ];
+
+        for case in cases {
+            let ctx = ReviewActivityContext {
+                repo_full_name: case.repo.to_string(),
+                gate: AuditManifestGate {
+                    languages: case.gate_langs.iter().map(|s| (*s).to_string()).collect(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let touched_paths: Vec<String> = case.paths.iter().map(|s| (*s).to_string()).collect();
+            let matched: Vec<String> =
+                filter_bundle_skills(&manifest, &ctx, &touched_paths, None, case.lens)
+                    .into_iter()
+                    .map(|s| s.name)
+                    .collect();
+            for expected in case.must_include {
+                assert!(
+                    matched.iter().any(|name| name == expected),
+                    "case {}: expected {expected:?} in {matched:?}",
+                    case.name
+                );
+            }
+            for forbidden in case.must_exclude {
+                assert!(
+                    !matched.iter().any(|name| name == forbidden),
+                    "case {}: unexpected {forbidden:?} in {matched:?}",
+                    case.name
+                );
+            }
+        }
+    }
 }

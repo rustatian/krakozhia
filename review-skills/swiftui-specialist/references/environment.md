@@ -43,7 +43,7 @@ Never store closures or function values in custom environment keys or `FocusedVa
 These attempts do **not** fix the problem:
 
 - Wrapping a closure as a stored property on a struct. Comparison still fails.
-- Hoisting a closure to a `private let` on a `View` struct. SwiftUI re-instantiates `View` structs freely.
+- Hoisting a closure to a `private let` on a `View` struct. SwiftUI re-instantiates `View` structs freely, and even hoisted closures can compare unequal under some compiler optimization levels.
 
 Mark `@Observable` models in the fixes below `@MainActor` unless the project enables Main Actor default actor isolation (`SWIFT_DEFAULT_ACTOR_ISOLATION`). Apply the same patterns to `FocusedValues` / `@FocusedValue`.
 
@@ -136,7 +136,7 @@ extension EnvironmentValues { @Entry var windowWidth: CGFloat = 0 }
 
 Feed `viewport.width` via `.onGeometryChange(for: CGFloat.self) { $0.size.width } action: { viewport.width = $0 }`.
 
-For scroll-dependent list rows, check the granularity each view reads:
+For scroll-dependent list rows, ask what granularity the view actually reads rather than only whether an `@Observable` holds the value:
 
 - Reading a raw `offset` on `@Observable` still invalidates every visible row per frame.
 - Reading a shared `Set<Int>` of visible indices fires on boundary crosses, but invalidates every row that reads the set.
@@ -162,12 +162,12 @@ Distinguish **live** vs **latent** issues in reviews: invalidation fires only wh
 
 These attempts do **not** fix or improve the code:
 
-- **Conforming an unstable type to `Equatable`.** It hides the invalidation symptom while the initializer still runs on every read and separate readers get separate instances.
-- **Defensively memoizing already-stable defaults.** Test: *"Does this default expression return a different result between calls?"* Leave literals, `nil`, no-payload enum cases, and structs that reference a module-level `let`, `static let`, or caller-held instance alone. `Equatable` is not required.
+- **Conforming an unstable type to `Equatable`.** It hides the invalidation symptom while the initializer still runs on every read. Separate fallback readers receive distinct instances, so observation changes on one reader do not propagate to the other.
+- **Defensively memoizing already-stable defaults.** Do not recommend `static let` wrappers, `Optional` wraps, regression-guard rewrites, or `Equatable` "for safety" on already-stable defaults. Such refactors are noise. Test: *"Does this default expression return a different result between calls?"* Leave these two common shapes alone without `Equatable`: (1) a struct field holding a class reference from a stable source (module-level `let`, `static let`, or caller-held injected instance), and (2) an inline struct constructed with deterministic arguments (no-payload enum cases, `nil`, literals, or stable references). Contrast with an unstable struct whose stored property allocates inline (`struct RequestContext { let logger = Logger(); let retryBudget = 3 }`), which allocates a fresh class instance on every fallback read.
 
 ### Fixes (check for sentinels first)
 
-Check how readers use the value before picking a fix. If readers test for magic "empty" values (`id.isEmpty`, `count == 0`, `== .none`, `=== sentinelInstance`), choose **Option C** and switch readers to `if let`. Options A and B fix invalidation but keep the sentinel anti-pattern.
+Check how readers use the value before picking a fix, then recommend one concrete option based on that usage instead of listing Options A, B, and C as parallel choices. If readers test for magic "empty" values (`id.isEmpty`, `count == 0`, `== .none`, `=== sentinelInstance`, or compare against the same default `@Entry` constructs), choose **Option C** and switch readers to `if let`. Options A and B fix invalidation but keep the sentinel anti-pattern.
 
 - **Option A (`static let` backing):** Keep `@Entry` when readers always need a real value and the expression is short.
 - **Option B (manual `EnvironmentKey`):** Use `static let defaultValue` (never `static var`) when the default is complex or shared across sites.

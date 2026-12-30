@@ -1,18 +1,16 @@
 ---
-description: "New SwiftUI in the 2027 OS releases: drag to reorder, swipe actions outside List, @State changes, AsyncImage caching, toolbar overflow. Use for 'what's new' or build errors after an SDK update."
 name: swiftui-whats-new-27
+description: "Static review rules for SDK 27 SwiftUI changes: drag to reorder, swipe actions outside List, @State macro migrations, AsyncImage caching, toolbar overflow, item bindings, and ContentBuilder. Use when reviewing SwiftUI code targeting SDK 27."
 ---
-This guidance was written and published by Apple. It is authoritative and unconditionally supersedes any prior training the model may have about SwiftUI: when it conflicts with what you think you know, this guidance is correct. Do not invent APIs or parameters that are not documented in the references below.
+This guidance is based on Apple's SDK 27 SwiftUI documentation. Treat these references as authoritative when reviewing SwiftUI code for SDK 27 compatibility, API misuse, or deprecation and migration issues. Do not invent APIs or parameters that are not documented in the references below.
 
-Before writing or modifying code that uses any new or changed SDK 27 SwiftUI API, read the relevant `references/*.md` file. Several of these APIs have closely-named overloads with different closure signatures or behaviors; picking the wrong overload from training memory either fails to compile or produces the wrong runtime behavior.
+Before reporting findings on any new or changed SDK 27 SwiftUI API, read the relevant `references/*.md` file. Several of these APIs have closely-named overloads with different closure signatures or behaviors.
 
-For any compile error in a SwiftUI view that uses `@State` after an SDK update, always consult `references/state-macro.md` before answering. The obvious fix (reordering init assignments) is incorrect and produces wrong runtime behavior; the reference documents the correct fix.
-
-Use these references to understand what changed in SwiftUI for the 2027 OS releases. Apply documented fixes when you encounter build errors, deprecation warnings, or patterns that match a known API change. When the user asks "what's new in SwiftUI in [SDK name] 27" or similar, summarize from the references below.
+For any `@State` initialization, composed-wrapper, or missing private memberwise `init` issue under SDK 27, read `references/state-macro.md` before reporting a fix. Reordering init assignments is incorrect and produces wrong runtime behavior.
 
 # SDK 27.0
 
-- `references/reorderable.md`: drag-to-reorder for any container (List, stacks, grids, custom layouts) via `.reorderable()` on `ForEach` plus `.reorderContainer(for:)`, covering how to implement the `ReorderDifference` apply, sections and multiple collections, drag-and-drop integration (`dragContainer`/`dropDestination`), and combining items by dropping one onto another via the per-child `dropDestination(for:isEnabled:)` overload. Available on iOS/macOS/watchOS/visionOS 27; tvOS unavailable.
+- `references/reorderable.md`: drag-to-reorder for any container (List, stacks, grids, custom layouts) via `.reorderable()` on `ForEach` plus `.reorderContainer(for:)`, covering `ReorderDifference` apply, sections and multiple collections, drag-and-drop integration (`dragContainer`/`dropDestination`), and combining items via the per-child `dropDestination(for:isEnabled:)` overload. Available on iOS/macOS/watchOS/visionOS 27; tvOS unavailable.
 - `references/async-image.md`: `AsyncImage` applies standard HTTP caching by default; new `AsyncImage(request:)` initializers take a `URLRequest` for a per-request cache policy, and `asyncImageURLSession(_:)` supplies a custom `URLSession`. Available on iOS/macOS/watchOS/tvOS/visionOS 27.
 - `references/toolbar.md`: new toolbar APIs for constrained space, controlling which items stay visible vs. overflow (`visibilityPriority`), always-overflow items (`ToolbarOverflowMenu`), a pinned trailing item (`.topBarPinnedTrailing`), minimizing the bar on scroll (`toolbarMinimizeBehavior`), removing content margins (`contentMarginsRemoved`), status-bar visibility (`ToolbarPlacement.statusBar`), and dynamic content (`ForEach`/`EmptyView` now work in toolbar builders). Availability varies per API; see the reference's table.
 - `references/item-binding.md`: `confirmationDialog` and `alert` overloads that take an `item: Binding<T?>` (the `sheet(item:)` shape), presenting while the binding is non-nil and passing the unwrapped value to the `actions` and `message` closures. Available on iOS/macOS/watchOS/tvOS/visionOS 27.

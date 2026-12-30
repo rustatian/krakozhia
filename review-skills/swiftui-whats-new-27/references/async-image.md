@@ -3,7 +3,7 @@
 
 `AsyncImage` loads an image from a URL and displays it as it arrives. In the 2027 OS releases it applies standard HTTP caching by default: responses are cached according to the server's cache headers, so an image that already loaded can be served from the cache instead of downloaded again, with no code change and no API to enable. Two new entry points add control on top of that default: an initializer that takes a `URLRequest` in place of a `URL` (to set the cache policy or any other request property per image), and the `asyncImageURLSession(_:)` modifier (to supply a `URLSession` with its own `URLCache`).
 
-If the user's deployment target is below iOS 27 / macOS 27 / watchOS 27 / tvOS 27 / visionOS 27, the new `AsyncImage(request:)` initializers and the `asyncImageURLSession(_:)` modifier require availability gating. The default HTTP caching described in the next section is different: it is runtime behavior, not an API call, and applies whenever the app runs on a 2027 OS release regardless of the build SDK or deployment target. A generic "I want caching" ask on a deployment target below SDK 27 needs no code change; the existing `AsyncImage(url:)` already gets the cache on iOS 27+ devices.
+If the project's deployment target is below iOS 27 / macOS 27 / watchOS 27 / tvOS 27 / visionOS 27, the new `AsyncImage(request:)` initializers and the `asyncImageURLSession(_:)` modifier require availability gating. The default HTTP caching described in the next section is different: it is runtime behavior, not an API call, and applies whenever the app runs on a 2027 OS release regardless of the build SDK or deployment target. Code targeting OS 27+ devices gets default HTTP caching automatically with existing `AsyncImage(url:)`.
 
 ## Default HTTP caching
 

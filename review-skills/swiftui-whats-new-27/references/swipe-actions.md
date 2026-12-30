@@ -3,7 +3,7 @@
 
 The `swipeActions(edge:allowsFullSwipe:content:)` row modifier previously took effect only inside a `List`. The 2027 SDKs let it work in any scrollable container (a `ScrollView` containing a `LazyVStack`, `LazyVGrid`, or a stack) once that container is marked with the new `swipeActionsContainer()` modifier, which coordinates the swipe across the items in the container. A new overload of the row modifier adds an `onPresentationChanged` callback that reports when a row's actions are revealed or hidden.
 
-If the user's deployment target is below iOS 27 / macOS 27 / watchOS 27 / visionOS 27, the new `swipeActionsContainer()` modifier and the `swipeActions(…onPresentationChanged:)` overload require availability gating. The original `swipeActions(edge:allowsFullSwipe:content:)` row modifier on a `List` row has been available since iOS 15 / macOS 12 / watchOS 8 / visionOS 1 and does not need gating.
+If the project's deployment target is below iOS 27 / macOS 27 / watchOS 27 / visionOS 27, the new `swipeActionsContainer()` modifier and the `swipeActions(…onPresentationChanged:)` overload require availability gating. The original `swipeActions(edge:allowsFullSwipe:content:)` row modifier on a `List` row has been available since iOS 15 / macOS 12 / watchOS 8 / visionOS 1 and does not need gating.
 
 ## Swipe actions in a scrollable container
 

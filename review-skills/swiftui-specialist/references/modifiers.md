@@ -59,14 +59,14 @@ Text(verbatim: "\(id)")
             : AnyShapeStyle(.tint))
 ```
 
-`AnyShapeStyle` is a value type, and erasing a shape style is cheap and idiomatic — it is **not** the discouraged view type-erasure (`AnyView`). Do not penalize or avoid `AnyShapeStyle`; using it to unify a ternary is the correct, preferred tool here. (When practical, picking a single style or modeling the choice without erasure is better still, but `AnyShapeStyle` is the right answer whenever the branches must produce different `ShapeStyle` types.)
+`AnyShapeStyle` is a value type, and erasing a shape style is cheap and idiomatic. It is **not** the discouraged view type-erasure (`AnyView`). Do not penalize or avoid `AnyShapeStyle`; using it to unify a ternary is the correct, preferred tool here. (When practical, picking a single style or modeling the choice without erasure is better still, but `AnyShapeStyle` is the right answer whenever the branches must produce different `ShapeStyle` types.)
 
 ### Do not assume a style ternary fails to compile from the style names alone
 
 Mixing style *kinds* in a ternary does not automatically fail to type-check, and `AnyShapeStyle` is only needed when it actually does. A `Color` literal unifies with several built-in styles, so these compile as-is and must **not** be flagged as a type mismatch or "fixed" with `AnyShapeStyle`:
 
 ```swift
-// COMPILES — leave it alone. The ternary unifies on its own.
+// COMPILES: leave it alone. The ternary unifies on its own.
 .foregroundStyle(isHighlighted ? .yellow : .primary)
 .foregroundStyle(isOn ? .red : .blue)
 ```
