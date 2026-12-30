@@ -310,38 +310,32 @@ async fn read_stream_capped<R: AsyncRead + Unpin>(
         match reader.read(&mut chunk).await {
             Ok(0) | Err(_) => break,
             Ok(n) => {
-                if captured < cap {
-                    let take = n.min(cap - captured);
-                    let overflow = n - take;
-                    {
-                        let mut guard = buffer.lock().unwrap_or_else(PoisonError::into_inner);
-                        guard.bytes.extend_from_slice(&chunk[..take]);
-                        if overflow > 0 {
-                            guard.truncated = true;
-                        }
-                    }
-                    captured += take;
-                    if overflow > 0 {
-                        truncated = true;
-                        discarded = discarded.saturating_add(overflow);
-                        if discarded >= max_discard {
-                            let mut guard = buffer.lock().unwrap_or_else(PoisonError::into_inner);
-                            guard.discard_limit_hit = true;
-                            break;
-                        }
-                    }
+                let take = n.min(cap - captured);
+                let overflow = n - take;
+                let hit_discard_limit = if overflow > 0 {
+                    discarded = discarded.saturating_add(overflow);
+                    discarded >= max_discard
                 } else {
-                    if !truncated {
-                        let mut guard = buffer.lock().unwrap_or_else(PoisonError::into_inner);
+                    false
+                };
+                if take > 0 || (overflow > 0 && !truncated) || hit_discard_limit {
+                    let mut guard = buffer.lock().unwrap_or_else(PoisonError::into_inner);
+                    if take > 0 {
+                        guard.bytes.extend_from_slice(&chunk[..take]);
+                    }
+                    if overflow > 0 {
                         guard.truncated = true;
-                        truncated = true;
                     }
-                    discarded = discarded.saturating_add(n);
-                    if discarded >= max_discard {
-                        let mut guard = buffer.lock().unwrap_or_else(PoisonError::into_inner);
+                    if hit_discard_limit {
                         guard.discard_limit_hit = true;
-                        break;
                     }
+                }
+                captured += take;
+                if overflow > 0 {
+                    truncated = true;
+                }
+                if hit_discard_limit {
+                    break;
                 }
             }
         }
@@ -412,7 +406,8 @@ mod tests {
             "sh",
             &[
                 "-c".to_string(),
-                "printf 'noisy-out'; printf 'noisy-err' >&2".to_string(),
+                "[ ! -p /dev/stdout ] && [ ! -p /dev/stderr ] && printf 'noisy-out' && printf 'noisy-err' >&2"
+                    .to_string(),
             ],
             tmp.path(),
             &[],
@@ -425,6 +420,8 @@ mod tests {
         assert_eq!(discarded.exit_code, Some(0));
         assert!(discarded.stdout.is_empty());
         assert!(discarded.stderr.is_empty());
+        assert!(!discarded.stdout_truncated);
+        assert!(!discarded.stderr_truncated);
         assert!(!discarded.stdout_discard_limit_hit);
         assert!(!discarded.stderr_discard_limit_hit);
     }

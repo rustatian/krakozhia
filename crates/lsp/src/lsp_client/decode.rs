@@ -154,6 +154,7 @@ pub(super) fn normalize_locations_value(
     };
 
     let mut uri_cache: HashMap<&str, Option<NormalizedPath>> = HashMap::new();
+    let mut probed_unresolved = false;
     let mut pending = Vec::new();
     let mut filtered_outside_allowlist = 0usize;
     let mut total = 0usize;
@@ -168,7 +169,7 @@ pub(super) fn normalize_locations_value(
         };
         let norm_opt = uri_cache
             .entry(uri_str)
-            .or_insert_with(|| roots.normalize_lsp_uri(uri_str));
+            .or_insert_with(|| roots.normalize_lsp_uri(uri_str, &mut probed_unresolved));
         let Some(norm) = norm_opt.clone() else {
             filtered_outside_allowlist += 1;
             continue;
@@ -246,6 +247,7 @@ pub(super) fn normalize_incoming_calls(
     limit: usize,
 ) -> IncomingCallsResult {
     let mut uri_cache: HashMap<&str, Option<NormalizedPath>> = HashMap::new();
+    let mut probed_unresolved = false;
     let mut pending = Vec::new();
     let mut truncated = false;
 
@@ -259,7 +261,7 @@ pub(super) fn normalize_incoming_calls(
             };
             let norm_opt = uri_cache
                 .entry(uri_str)
-                .or_insert_with(|| roots.normalize_lsp_uri(uri_str));
+                .or_insert_with(|| roots.normalize_lsp_uri(uri_str, &mut probed_unresolved));
             let Some(norm) = norm_opt.clone() else {
                 continue;
             };

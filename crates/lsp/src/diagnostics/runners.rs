@@ -25,6 +25,14 @@ enum ExecResult {
     OtherFailure,
 }
 
+#[derive(Clone, Copy)]
+enum OutputCapture {
+    None,
+    Stdout,
+    Stderr,
+    Both,
+}
+
 type FileLinterParser = fn(&str, &Path, Option<&Path>) -> Vec<StaticDiagnostic>;
 type ProjectLinterParser = fn(&str, &Path, &Path, Option<&Path>) -> Vec<StaticDiagnostic>;
 
@@ -78,13 +86,18 @@ pub(super) async fn run_file_linter(
 ) {
     let mut args = spec.prefix_args;
     push_safe_rel_paths(&mut args, spec.files);
+    let capture = if spec.parse_stderr {
+        OutputCapture::Stderr
+    } else {
+        OutputCapture::Stdout
+    };
     if let ExecResult::Ran(output) = exec_optional(
         spec.program,
         &args,
         ctx.repo_dir,
         &[],
         ctx.cfg.diagnostic_timeout,
-        true,
+        capture,
         warnings,
     )
     .await
@@ -129,7 +142,7 @@ pub(super) async fn run_cargo_clippy(
         project_root,
         &envs,
         ctx.cfg.diagnostic_timeout,
-        true,
+        OutputCapture::Stdout,
         warnings,
     )
     .await
@@ -166,7 +179,7 @@ pub(super) async fn run_go_checks(
         project_root,
         &envs,
         ctx.cfg.diagnostic_timeout,
-        true,
+        OutputCapture::Stdout,
         warnings,
     )
     .await
@@ -191,7 +204,7 @@ pub(super) async fn run_go_checks(
                 project_root,
                 &envs,
                 ctx.cfg.diagnostic_timeout,
-                true,
+                OutputCapture::Stdout,
                 warnings,
             )
             .await
@@ -271,7 +284,7 @@ pub(super) async fn run_node_install(
         project_root,
         &envs,
         ctx.cfg.diagnostic_timeout,
-        false,
+        OutputCapture::None,
         warnings,
     )
     .await
@@ -301,7 +314,7 @@ pub(super) async fn run_tsc(
         project_root,
         &[],
         ctx.cfg.diagnostic_timeout,
-        true,
+        OutputCapture::Stdout,
         warnings,
     )
     .await
@@ -334,7 +347,7 @@ pub(super) async fn run_clang_tidy(
         ctx.repo_dir,
         &[],
         ctx.cfg.diagnostic_timeout,
-        true,
+        OutputCapture::Both,
         warnings,
     )
     .await
@@ -395,13 +408,14 @@ async fn exec_optional(
     cwd: &Path,
     envs: &[(String, String)],
     wall_timeout: std::time::Duration,
-    capture_output: bool,
+    capture: OutputCapture,
     warnings: &mut Vec<String>,
 ) -> ExecResult {
-    let (max_stdout, max_stderr) = if capture_output {
-        (MAX_DIAG_STDOUT_BYTES, MAX_DIAG_STDERR_BYTES)
-    } else {
-        (0, 0)
+    let (max_stdout, max_stderr) = match capture {
+        OutputCapture::None => (0, 0),
+        OutputCapture::Stdout => (MAX_DIAG_STDOUT_BYTES, 0),
+        OutputCapture::Stderr => (0, MAX_DIAG_STDERR_BYTES),
+        OutputCapture::Both => (MAX_DIAG_STDOUT_BYTES, MAX_DIAG_STDERR_BYTES),
     };
     match run_command_bounded(
         program,
@@ -419,15 +433,7 @@ async fn exec_optional(
             ExecResult::OtherFailure
         }
         Ok(output) => {
-            if output.exit_code.is_none() {
-                warnings.push(format!("{program} terminated by signal"));
-            }
-            if output.stdout_discard_limit_hit {
-                warnings.push(format!("{program} stdout exceeded discard limit"));
-            }
-            if output.stderr_discard_limit_hit {
-                warnings.push(format!("{program} stderr exceeded discard limit"));
-            }
+            record_output_warnings(program, &output, warnings);
             ExecResult::Ran(output)
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -438,6 +444,18 @@ async fn exec_optional(
             warnings.push(format!("{program} failed to start: {err}"));
             ExecResult::OtherFailure
         }
+    }
+}
+
+fn record_output_warnings(program: &str, output: &CommandOutput, warnings: &mut Vec<String>) {
+    if output.exit_code.is_none() {
+        warnings.push(format!("{program} terminated by signal"));
+    }
+    if output.stdout_discard_limit_hit {
+        warnings.push(format!("{program} stdout exceeded discard limit"));
+    }
+    if output.stderr_discard_limit_hit {
+        warnings.push(format!("{program} stderr exceeded discard limit"));
     }
 }
 
@@ -555,7 +573,7 @@ mod tests {
             tmp.path(),
             &[],
             Duration::from_secs(5),
-            true,
+            OutputCapture::Stdout,
             &mut warnings,
         )
         .await;
@@ -564,5 +582,94 @@ mod tests {
             warnings.iter().any(|w| w.contains("terminated by signal")),
             "expected signal warning, got: {warnings:?}"
         );
+    }
+
+    #[test]
+    fn record_output_warnings_reports_signal_and_discard_limits() {
+        let cases = [
+            (Some(0), false, false, Vec::<&str>::new()),
+            (None, false, false, vec!["tool terminated by signal"]),
+            (
+                Some(0),
+                true,
+                false,
+                vec!["tool stdout exceeded discard limit"],
+            ),
+            (
+                Some(0),
+                false,
+                true,
+                vec!["tool stderr exceeded discard limit"],
+            ),
+            (
+                None,
+                true,
+                true,
+                vec![
+                    "tool terminated by signal",
+                    "tool stdout exceeded discard limit",
+                    "tool stderr exceeded discard limit",
+                ],
+            ),
+        ];
+        for (exit_code, out_hit, err_hit, expected) in cases {
+            let output = CommandOutput {
+                exit_code,
+                timed_out: false,
+                stdout: Vec::new(),
+                stdout_truncated: out_hit,
+                stdout_discard_limit_hit: out_hit,
+                stderr: Vec::new(),
+                stderr_truncated: err_hit,
+                stderr_discard_limit_hit: err_hit,
+            };
+            let mut warnings = Vec::new();
+            record_output_warnings("tool", &output, &mut warnings);
+            let actual: Vec<&str> = warnings.iter().map(String::as_str).collect();
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn exec_optional_redirects_unused_streams_to_null() {
+        let tmp = TempDir::new().unwrap();
+        let cases = [
+            (
+                OutputCapture::None,
+                "[ ! -p /dev/stdout ] && [ ! -p /dev/stderr ] && printf 'x' && printf 'y' >&2",
+            ),
+            (
+                OutputCapture::Stdout,
+                "[ -p /dev/stdout ] && [ ! -p /dev/stderr ] && printf 'x' && printf 'y' >&2",
+            ),
+            (
+                OutputCapture::Stderr,
+                "[ ! -p /dev/stdout ] && [ -p /dev/stderr ] && printf 'x' && printf 'y' >&2",
+            ),
+        ];
+        for (capture, script) in cases {
+            let mut warnings = Vec::new();
+            let res = exec_optional(
+                "sh",
+                &["-c".to_string(), script.to_string()],
+                tmp.path(),
+                &[],
+                Duration::from_secs(5),
+                capture,
+                &mut warnings,
+            )
+            .await;
+            let ExecResult::Ran(output) = res else {
+                panic!("expected Ran result");
+            };
+            assert_eq!(output.exit_code, Some(0), "script failed: {script}");
+            assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+            if matches!(capture, OutputCapture::None) {
+                assert!(output.stdout.is_empty());
+                assert!(output.stderr.is_empty());
+                assert!(!output.stdout_truncated);
+                assert!(!output.stderr_truncated);
+            }
+        }
     }
 }

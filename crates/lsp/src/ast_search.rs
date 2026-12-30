@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
-use std::process::Stdio;
+use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
 use krakozhia_protocol::lang::normalize_language;
@@ -14,7 +14,7 @@ use tokio::time::{Instant, timeout_at};
 
 use crate::error::LspServiceError;
 use crate::process::{
-    CappedPipeTask, PIPE_DRAIN_TIMEOUT, ProcessGroupGuard, spawn_in_process_group,
+    CappedBuffer, CappedPipeTask, PIPE_DRAIN_TIMEOUT, ProcessGroupGuard, spawn_in_process_group,
     terminate_and_wait,
 };
 use crate::workspace::paths::to_repo_relative_posix_with_canon;
@@ -175,10 +175,10 @@ pub(crate) async fn run_ast_search(
         return Ok(AstSearchOutput { matches, truncated });
     }
 
-    let exit_code = match timeout_at(deadline, child.wait()).await {
+    let status = match timeout_at(deadline, child.wait()).await {
         Ok(Ok(status)) => {
             pg_guard.disarm();
-            status.code()
+            status
         }
         Ok(Err(err)) => {
             stop_ast_grep(&mut child, &mut pg_guard, stderr_task).await;
@@ -192,27 +192,61 @@ pub(crate) async fn run_ast_search(
         }
     };
     let stderr_buf = stderr_task.drain(PIPE_DRAIN_TIMEOUT).await;
+    classify_ast_grep_exit(
+        status.code(),
+        exit_signal(&status),
+        matches,
+        truncated,
+        &stderr_buf,
+    )
+}
 
+#[cfg(unix)]
+fn exit_signal(status: &ExitStatus) -> Option<i32> {
+    use std::os::unix::process::ExitStatusExt as _;
+    status.signal()
+}
+
+#[cfg(not(unix))]
+fn exit_signal(_status: &ExitStatus) -> Option<i32> {
+    None
+}
+
+#[cfg(unix)]
+fn is_sigpipe(signal: Option<i32>) -> bool {
+    signal == Some(libc::SIGPIPE)
+}
+
+#[cfg(not(unix))]
+fn is_sigpipe(_signal: Option<i32>) -> bool {
+    false
+}
+
+fn classify_ast_grep_exit(
+    exit_code: Option<i32>,
+    signal: Option<i32>,
+    matches: Vec<AstSearchMatch>,
+    truncated: bool,
+    stderr_buf: &CappedBuffer,
+) -> Result<AstSearchOutput, LspServiceError> {
     // ast-grep exits with code 1 when zero matches are found.
-    if !matches!(exit_code, Some(0 | 1)) {
-        if exit_code.is_none() && stderr_buf.discard_limit_hit {
-            return Ok(AstSearchOutput {
-                matches,
-                truncated: true,
-            });
+    match exit_code {
+        Some(0 | 1) => Ok(AstSearchOutput { matches, truncated }),
+        None if stderr_buf.discard_limit_hit && is_sigpipe(signal) => Ok(AstSearchOutput {
+            matches,
+            truncated: true,
+        }),
+        None => Err(LspServiceError::Internal(
+            "ast-grep terminated by signal".to_string(),
+        )),
+        Some(_) => {
+            let stderr_text = String::from_utf8_lossy(&stderr_buf.bytes);
+            let detail = krakozhia_protocol::sanitize_inline(stderr_text.trim(), Some(300));
+            Err(LspServiceError::InvalidArgument(format!(
+                "ast-grep failed: {detail}"
+            )))
         }
-        if exit_code.is_none() {
-            return Err(LspServiceError::Internal(
-                "ast-grep terminated by signal".to_string(),
-            ));
-        }
-        let stderr_text = String::from_utf8_lossy(&stderr_buf.bytes);
-        let detail = krakozhia_protocol::sanitize_inline(stderr_text.trim(), Some(300));
-        return Err(LspServiceError::InvalidArgument(format!(
-            "ast-grep failed: {detail}"
-        )));
     }
-    Ok(AstSearchOutput { matches, truncated })
 }
 
 async fn stop_ast_grep(
@@ -507,6 +541,73 @@ mod tests {
                 );
             }
             other => panic!("expected InvalidArgument, got {other:?}"),
+        }
+
+        let signal_bin = write_script(tmp.path(), "signal.sh", "#!/bin/sh\nkill -KILL $$\n");
+        let signal_res = run_ast_search(
+            &signal_bin,
+            &repo,
+            &test_query(Some(10)),
+            Duration::from_secs(2),
+        )
+        .await;
+        match signal_res {
+            Err(LspServiceError::Internal(msg)) => {
+                assert!(
+                    msg.contains("terminated by signal"),
+                    "unexpected error: {msg}"
+                );
+            }
+            other => panic!("expected Internal signal error, got {other:?}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn classify_ast_grep_exit_handles_codes_sigpipe_and_crashes() {
+        let sample = vec![AstSearchMatch {
+            path: "src/lib.rs".to_string(),
+            line: 1,
+            column: 1,
+            end_line: 1,
+            end_column: 5,
+            text: "foo()".to_string(),
+        }];
+        let cases = [
+            (Some(0), None, false, b"".as_slice(), "ok_false"),
+            (Some(1), None, false, b"".as_slice(), "ok_false"),
+            (Some(2), None, false, b"bad syntax".as_slice(), "invalid"),
+            (None, Some(libc::SIGPIPE), true, b"".as_slice(), "ok_true"),
+            (None, Some(libc::SIGPIPE), false, b"".as_slice(), "internal"),
+            (None, Some(libc::SIGKILL), true, b"".as_slice(), "internal"),
+        ];
+        for (code, sig, discard_hit, stderr, expected) in cases {
+            let buf = CappedBuffer {
+                bytes: stderr.to_vec(),
+                truncated: discard_hit,
+                discard_limit_hit: discard_hit,
+            };
+            let res = classify_ast_grep_exit(code, sig, sample.clone(), false, &buf);
+            match (expected, res) {
+                ("ok_false", Ok(out)) => {
+                    assert_eq!(out.matches.len(), 1);
+                    assert!(!out.truncated);
+                }
+                ("ok_true", Ok(out)) => {
+                    assert_eq!(out.matches.len(), 1);
+                    assert!(out.truncated);
+                }
+                ("invalid", Err(LspServiceError::InvalidArgument(msg))) => {
+                    assert!(msg.contains("bad syntax"), "unexpected error: {msg}");
+                }
+                ("internal", Err(LspServiceError::Internal(msg))) => {
+                    assert!(
+                        msg.contains("terminated by signal"),
+                        "unexpected error: {msg}"
+                    );
+                }
+                (_, other) => panic!("case ({code:?}, {sig:?}, {discard_hit}) got {other:?}"),
+            }
         }
     }
 }

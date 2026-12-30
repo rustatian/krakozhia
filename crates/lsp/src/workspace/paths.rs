@@ -25,6 +25,7 @@ pub(crate) enum MarkerSearchMode {
     Highest,
 }
 
+#[derive(Debug)]
 struct AllowRootState {
     resolved: Vec<PathBuf>,
     unresolved: Vec<PathBuf>,
@@ -35,15 +36,6 @@ struct AllowRootState {
 pub(crate) struct CanonicalRoots {
     pub repo_root: PathBuf,
     allow_state: RwLock<AllowRootState>,
-}
-
-impl std::fmt::Debug for AllowRootState {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("AllowRootState")
-            .field("resolved", &self.resolved)
-            .field("unresolved", &self.unresolved)
-            .finish()
-    }
 }
 
 impl CanonicalRoots {
@@ -88,7 +80,11 @@ impl CanonicalRoots {
     }
 
     /// Converts an LSP `file://` URI into a repo-relative or allowlisted dependency path.
-    pub(crate) fn normalize_lsp_uri(&self, uri: &str) -> Option<NormalizedPath> {
+    pub(crate) fn normalize_lsp_uri(
+        &self,
+        uri: &str,
+        probed_unresolved: &mut bool,
+    ) -> Option<NormalizedPath> {
         let parsed = Url::parse(uri).ok()?;
         if parsed.scheme() != "file" {
             return None;
@@ -106,53 +102,15 @@ impl CanonicalRoots {
                 in_workspace: true,
             });
         }
-        let needs_promote = {
-            let state = self
-                .allow_state
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if state
-                .resolved
-                .iter()
-                .any(|allow| canon_file.starts_with(allow))
-            {
-                return Some(NormalizedPath {
-                    path: canon_file.to_string_lossy().into_owned(),
-                    in_workspace: false,
-                });
-            }
-            !state.unresolved.is_empty()
-        };
-        if needs_promote {
-            let mut state = self
-                .allow_state
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if state
-                .resolved
-                .iter()
-                .any(|allow| canon_file.starts_with(allow))
-            {
-                return Some(NormalizedPath {
-                    path: canon_file.to_string_lossy().into_owned(),
-                    in_workspace: false,
-                });
-            }
-            let unresolved = std::mem::take(&mut state.unresolved);
-            let mut still_unresolved = Vec::new();
-            let mut matched = false;
-            for root in unresolved {
-                if let Ok(canon_allow) = fs::canonicalize(&root) {
-                    if canon_file.starts_with(&canon_allow) {
-                        matched = true;
-                    }
-                    state.resolved.push(canon_allow);
-                } else {
-                    still_unresolved.push(root);
-                }
-            }
-            state.unresolved = still_unresolved;
-            if matched {
+        if self.matches_resolved_root(&canon_file) {
+            return Some(NormalizedPath {
+                path: canon_file.to_string_lossy().into_owned(),
+                in_workspace: false,
+            });
+        }
+        if !*probed_unresolved {
+            *probed_unresolved = true;
+            if self.refresh_unresolved_roots() && self.matches_resolved_root(&canon_file) {
                 return Some(NormalizedPath {
                     path: canon_file.to_string_lossy().into_owned(),
                     in_workspace: false,
@@ -160,6 +118,51 @@ impl CanonicalRoots {
             }
         }
         None
+    }
+
+    fn matches_resolved_root(&self, canon_file: &Path) -> bool {
+        let state = self
+            .allow_state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state
+            .resolved
+            .iter()
+            .any(|allow| canon_file.starts_with(allow))
+    }
+
+    /// Probes unresolved roots outside any lock and acquires the write lock only when one resolves.
+    fn refresh_unresolved_roots(&self) -> bool {
+        let candidates = {
+            let state = self
+                .allow_state
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.unresolved.is_empty() {
+                return false;
+            }
+            state.unresolved.clone()
+        };
+        let mut newly_resolved = Vec::new();
+        for raw in candidates {
+            if let Ok(canon) = fs::canonicalize(&raw) {
+                newly_resolved.push((raw, canon));
+            }
+        }
+        if newly_resolved.is_empty() {
+            return false;
+        }
+        let mut state = self
+            .allow_state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (raw, canon) in newly_resolved {
+            if !state.resolved.contains(&canon) {
+                state.resolved.push(canon);
+            }
+            state.unresolved.retain(|entry| entry != &raw);
+        }
+        true
     }
 }
 
@@ -489,8 +492,9 @@ mod tests {
         let dep_uri = Url::from_file_path(&dep_file).unwrap().to_string();
         let ws_uri = Url::from_file_path(&ws_file).unwrap().to_string();
         let sib_uri = Url::from_file_path(&sib_file).unwrap().to_string();
+        let mut probed = false;
         assert_eq!(
-            roots.normalize_lsp_uri(&ws_uri),
+            roots.normalize_lsp_uri(&ws_uri, &mut probed),
             Some(NormalizedPath {
                 path: "src/lib.rs".to_string(),
                 in_workspace: true,
@@ -498,23 +502,29 @@ mod tests {
         );
         assert!(
             roots
-                .normalize_lsp_uri(&dep_uri)
+                .normalize_lsp_uri(&dep_uri, &mut probed)
                 .is_some_and(|p| !p.in_workspace && p.path.ends_with("crate-1/lib.rs"))
         );
-        assert_eq!(roots.normalize_lsp_uri(&sib_uri), None);
+        assert_eq!(roots.normalize_lsp_uri(&sib_uri, &mut probed), None);
+        assert!(probed);
         let root_uri = Url::from_file_path(&repo).unwrap().to_string();
-        assert_eq!(roots.normalize_lsp_uri(&root_uri), None);
+        assert_eq!(roots.normalize_lsp_uri(&root_uri, &mut probed), None);
 
-        // Allowlist root created after CanonicalRoots::new is promoted lazily on URI lookup.
+        // Once probed in a batch, a newly created root is skipped until the next batch.
         let later_file = later_root.join("crate-2/lib.rs");
         fs::create_dir_all(later_file.parent().unwrap()).unwrap();
         fs::write(&later_file, "package main\n").unwrap();
         let later_uri = Url::from_file_path(&later_file).unwrap().to_string();
+        assert_eq!(roots.normalize_lsp_uri(&later_uri, &mut probed), None);
+
+        // Next batch probes unresolved roots, promotes later_root, and clears unresolved.
+        let mut next_batch_probed = false;
         assert!(
             roots
-                .normalize_lsp_uri(&later_uri)
+                .normalize_lsp_uri(&later_uri, &mut next_batch_probed)
                 .is_some_and(|p| !p.in_workspace && p.path.ends_with("crate-2/lib.rs"))
         );
+        assert!(next_batch_probed);
         assert!(roots.allow_state.read().unwrap().unresolved.is_empty());
 
         assert_eq!(

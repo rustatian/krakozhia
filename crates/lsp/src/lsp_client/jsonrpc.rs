@@ -753,6 +753,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn server_request_replies_succeed_while_client_queue_is_full() {
+        let tmp = TempDir::new().unwrap();
+        let go_file = tmp.path().join("go");
+        let py_path = tmp.path().join("stall_stdin_emit_reply.py");
+        std::fs::write(
+            &py_path,
+            r#"import json, os, sys, time
+go_file = sys.argv[1]
+def send(obj):
+    raw = json.dumps(obj).encode("utf-8")
+    sys.stdout.buffer.write(f"Content-Length: {len(raw)}\r\n\r\n".encode("ascii") + raw)
+    sys.stdout.buffer.flush()
+while not os.path.exists(go_file):
+    time.sleep(0.01)
+send({"jsonrpc": "2.0", "id": 77, "method": "workspace/configuration", "params": {"items": [{}]}})
+send({"jsonrpc": "2.0", "method": "$/progress", "params": {"token": "sync", "value": {"kind": "end"}}})
+time.sleep(30)
+"#,
+        )
+        .unwrap();
+
+        let client = JsonRpcClient::spawn(
+            "python3",
+            &[
+                py_path.to_string_lossy().into_owned(),
+                go_file.to_string_lossy().into_owned(),
+            ],
+            tmp.path(),
+            &[],
+        )
+        .unwrap();
+        let payload = json!({ "blob": "x".repeat(32 * 1024) });
+        let mut filled = false;
+        for _ in 0..200 {
+            if matches!(
+                client
+                    .notify("custom/pad", payload.clone(), Duration::from_millis(20))
+                    .await,
+                Err(LspServiceError::Timeout(_))
+            ) {
+                filled = true;
+                break;
+            }
+        }
+        assert!(filled, "expected stalled child stdin to fill writer queue");
+
+        std::fs::write(&go_file, b"go").unwrap();
+        assert!(client.wait_quiescent(Duration::from_secs(2), false).await);
+        assert!(client.is_alive());
+
+        client.alive.store(false, Ordering::Release);
+        client.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn progress_notifications_mark_non_rust_quiescent_and_wake_waiter() {
         let tmp = TempDir::new().unwrap();
         let client = JsonRpcClient::spawn(
