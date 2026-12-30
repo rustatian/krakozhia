@@ -154,6 +154,42 @@ async fn gitdiff_handles_rename_from_source_to_lockfile() {
 }
 
 #[tokio::test]
+async fn gitdiff_keeps_files_inside_lockfile_named_dir() {
+    let repo = init_test_repo();
+    let base_sha = run_git(repo.path(), &["rev-parse", "HEAD"]);
+
+    run_git(repo.path(), &["checkout", "-b", "feat/dir-named-lockfile"]);
+    fs::create_dir_all(repo.path().join("Cargo.lock")).expect("create Cargo.lock dir");
+    fs::write(repo.path().join("Cargo.lock/main.rs"), "fn main() {}\n")
+        .expect("write Cargo.lock/main.rs");
+    run_git(repo.path(), &["add", "Cargo.lock/main.rs"]);
+    run_git(repo.path(), &["commit", "-m", "feat: add file in dir"]);
+
+    let repo_ctx = resolve_repo_context(Some(repo.path()))
+        .await
+        .expect("resolve repo context");
+    let snap = collect_review_snapshot(
+        repo_ctx,
+        &ReviewOptions {
+            base: Some(base_sha),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("file inside lockfile-named directory must remain reviewable");
+    assert_eq!(snap.snapshot_input.meta.changed_files.len(), 1);
+    assert_eq!(
+        snap.snapshot_input.meta.changed_files[0].path,
+        "Cargo.lock/main.rs"
+    );
+    assert!(
+        snap.snapshot_input
+            .diff_patch
+            .contains("+++ b/Cargo.lock/main.rs")
+    );
+}
+
+#[tokio::test]
 async fn gitdiff_collects_full_repo_before_diff_and_skips_ignored_and_oversized() {
     let repo = init_test_repo();
     fs::write(repo.path().join("Cargo.lock"), "version = 3\n").expect("write base Cargo.lock");

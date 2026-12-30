@@ -146,12 +146,11 @@ pub(super) async fn collect_before_files(
     })
 }
 
-/// Appends `-- .` and `:(exclude)` pathspecs so Git omits all `REVIEW_LOCKFILES` consistently.
+/// Appends `-- .` and `:(exclude,glob)` pathspecs so Git omits all `REVIEW_LOCKFILES` consistently.
 pub(super) fn push_lockfile_exclude_pathspecs(args: &mut Vec<String>) {
     args.push("--".to_string());
     args.push(".".to_string());
     for name in REVIEW_LOCKFILES {
-        args.push(format!(":(exclude){name}"));
         args.push(format!(":(exclude,glob)**/{name}"));
     }
 }
