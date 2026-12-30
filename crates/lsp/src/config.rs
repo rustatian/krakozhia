@@ -18,6 +18,22 @@ const DEFAULT_MAX_WORKSPACES: usize = 16;
 const DEFAULT_PHP_CONFIG_BIN: &str = "/opt/php-zts/bin/php-config";
 const DEFAULT_PHP_INCLUDE_DIR: &str = "/opt/php-zts/include";
 const DEFAULT_AST_GREP_BIN: &str = "ast-grep";
+const CACHE_SUBDIRS: &[&str] = &[
+    "home",
+    "xdg-cache",
+    "xdg-config",
+    "xdg-data",
+    "npm",
+    "golangci-lint",
+    "ruff",
+    "cargo",
+    "gomod",
+    "gobuild",
+    "go",
+    "pnpm",
+    "kubeconform",
+    "workspaces",
+];
 
 /// Binary paths or executable names for supported LSP servers.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,7 +50,7 @@ impl Default for LspBinaries {
         Self {
             rust_analyzer: "rust-analyzer".to_string(),
             gopls: "gopls".to_string(),
-            typescript_server: "typescript-language-server".to_string(),
+            typescript_server: "tsc".to_string(),
             clangd: "clangd".to_string(),
             sourcekit_lsp: "sourcekit-lsp".to_string(),
         }
@@ -186,6 +202,15 @@ impl LspConfig {
         self.cache_dir.join("kubeconform")
     }
 
+    /// Creates the runtime cache subdirectories with private permissions.
+    pub fn ensure_cache_dirs(&self) -> Result<(), LspServiceError> {
+        krakozhia_artifacts::create_dir_all_private(&self.cache_dir)?;
+        for rel in CACHE_SUBDIRS {
+            krakozhia_artifacts::create_dir_all_private(&self.cache_dir.join(rel))?;
+        }
+        Ok(())
+    }
+
     /// Returns shared Cargo cache and job-cap environment variables for `ws_dir`.
     pub(crate) fn cargo_env(&self, ws_dir: &Path) -> Vec<(String, String)> {
         vec![
@@ -274,6 +299,7 @@ mod tests {
         assert_eq!(default_cfg.max_workspaces, 16);
         assert_eq!(default_cfg.ast_grep_bin, "ast-grep");
         assert_eq!(default_cfg.binaries.rust_analyzer, "rust-analyzer");
+        assert_eq!(default_cfg.binaries.typescript_server, "tsc");
         assert_eq!(default_cfg.allow_dependency_roots.len(), 3);
 
         let overrides = HashMap::from([
@@ -311,5 +337,42 @@ mod tests {
             LspConfig::from_lookup(|k| invalid.get(k).map(|v| (*v).to_string())),
             Err(LspServiceError::InvalidArgument(_))
         ));
+    }
+
+    #[test]
+    fn ensure_cache_dirs_creates_private_runtime_subdirs() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let cache_dir = tmp.path().join("cache");
+        let overrides = HashMap::from([("KRAKOZHIA_LSP_CACHE_DIR", cache_dir.to_str().unwrap())]);
+        let cfg = LspConfig::from_lookup(|k| overrides.get(k).map(|v| (*v).to_string())).unwrap();
+
+        cfg.ensure_cache_dirs().unwrap();
+
+        let expected = [
+            "home",
+            "xdg-cache",
+            "xdg-config",
+            "xdg-data",
+            "npm",
+            "golangci-lint",
+            "ruff",
+            "cargo",
+            "gomod",
+            "gobuild",
+            "go",
+            "pnpm",
+            "kubeconform",
+            "workspaces",
+        ];
+        for rel in expected {
+            let dir = cache_dir.join(rel);
+            assert!(dir.is_dir(), "expected dir {}", dir.display());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o700, "expected 0700 on {}", dir.display());
+            }
+        }
     }
 }

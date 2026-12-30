@@ -27,6 +27,16 @@ async fn main() -> Result<()> {
     let shutdown = CancellationToken::new();
     let version = env!("CARGO_PKG_VERSION").to_string();
     let metrics = Arc::new(MetricsRegistry::new());
+    let cfg_init = cfg.clone();
+    match tokio::task::spawn_blocking(move || cfg_init.ensure_cache_dirs()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            tracing::warn!(error = %err, "failed to create krakozhia-lsp cache subdirectories");
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "cache directory setup task failed");
+        }
+    }
     let manager = WorkspaceManager::new(artifacts, cfg.clone(), Arc::clone(&metrics));
     manager.load_existing_workspaces().await;
 
