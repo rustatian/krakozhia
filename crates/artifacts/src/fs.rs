@@ -46,7 +46,7 @@ pub fn validate_relative_path(raw: &str) -> Result<String, ArtifactError> {
 }
 
 /// Resolves `rel_path` strictly inside `root`, rejecting traversal and symlink escapes.
-fn contained_target(root: &Path, rel_path: &str) -> Result<PathBuf, ArtifactError> {
+pub(crate) fn contained_target(root: &Path, rel_path: &str) -> Result<PathBuf, ArtifactError> {
     let clean = validate_relative_path(rel_path)?;
     let abs_root = absolutize(root)?;
     let mut current = abs_root.clone();
@@ -68,7 +68,7 @@ fn contained_target(root: &Path, rel_path: &str) -> Result<PathBuf, ArtifactErro
     Ok(current)
 }
 
-fn absolutize(path: &Path) -> io::Result<PathBuf> {
+pub(crate) fn absolutize(path: &Path) -> io::Result<PathBuf> {
     let joined = if path.is_absolute() {
         path.to_path_buf()
     } else {

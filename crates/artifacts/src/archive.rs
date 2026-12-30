@@ -1,6 +1,7 @@
 //! Safe `tar.zst` packing and extraction for full-repo snapshots and the single skills bundle.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
 use std::io::{self, Read as _};
 use std::path::Path;
 
@@ -14,7 +15,10 @@ use krakozhia_protocol::skill::{
 use tar::{Archive, Builder, EntryType, Header};
 
 use crate::error::ArtifactError;
-use crate::fs::{FastExtractor, validate_relative_path};
+use crate::fs::{
+    FastExtractor, absolutize, contained_target, create_dir_all_private, validate_relative_path,
+    write_file_atomic,
+};
 
 /// Maximum byte size for a repository or `before/` file inside a snapshot (256 KiB).
 pub const MAX_SNAPSHOT_FILE_BYTES: usize = 256 * 1024;
@@ -271,12 +275,202 @@ fn extract_repo_snapshot_with_limits(
     meta.ok_or_else(|| ArtifactError::InvalidPath("snapshot is missing meta.json".to_string()))
 }
 
+/// Result of incrementally syncing a snapshot's `repo/` tree into a writable directory.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SyncedRepoSnapshot {
+    /// Snapshot metadata loaded from `meta.json`.
+    pub meta: RevisionSnapshotMeta,
+    /// Full set of repository-relative files managed by the synced snapshot.
+    pub managed_files: BTreeSet<String>,
+    /// Files newly created during this sync.
+    pub created_paths: Vec<String>,
+    /// Existing files whose contents changed and were rewritten during this sync.
+    pub modified_paths: Vec<String>,
+    /// Previously managed files deleted because they are absent from the new snapshot.
+    pub deleted_paths: Vec<String>,
+}
+
 /// Extracts a repository `.tar.zst` archive into `dest_dir` on a blocking worker thread.
 pub async fn extract_repo_snapshot_async(
     archive: Bytes,
     dest_dir: std::path::PathBuf,
 ) -> Result<RevisionSnapshotMeta, ArtifactError> {
     tokio::task::spawn_blocking(move || extract_repo_snapshot(&archive, &dest_dir)).await?
+}
+
+/// Incrementally syncs only the `repo/` entries of a validated snapshot into writable `repo_dir`.
+///
+/// The full archive is validated before any filesystem mutation so corrupt snapshots leave `repo_dir` intact.
+pub async fn sync_repo_snapshot_async(
+    archive: Bytes,
+    repo_dir: std::path::PathBuf,
+    previous_managed_files: BTreeSet<String>,
+) -> Result<SyncedRepoSnapshot, ArtifactError> {
+    let limits = ArchiveLimits {
+        max_entry_bytes: MAX_SNAPSHOT_METADATA_BYTES,
+        max_total_bytes: MAX_SNAPSHOT_TOTAL_BYTES,
+        max_entries: MAX_SNAPSHOT_ENTRIES,
+    };
+    tokio::task::spawn_blocking(move || {
+        sync_repo_snapshot_with_limits(
+            &archive,
+            &repo_dir,
+            &previous_managed_files,
+            &limits,
+            MAX_SNAPSHOT_FILE_BYTES,
+            MAX_SNAPSHOT_LOCKFILE_BYTES,
+        )
+    })
+    .await?
+}
+
+fn sync_repo_snapshot_with_limits(
+    archive: &[u8],
+    repo_dir: &Path,
+    previous_managed_files: &BTreeSet<String>,
+    limits: &ArchiveLimits,
+    max_file_bytes: usize,
+    max_lockfile_bytes: usize,
+) -> Result<SyncedRepoSnapshot, ArtifactError> {
+    let mut meta: Option<RevisionSnapshotMeta> = None;
+    let mut seen = BTreeSet::new();
+    let mut repo_files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+
+    visit_archive_entries(archive, limits, |entry| {
+        if seen.contains(&entry.rel_path) {
+            return Err(ArtifactError::InvalidPath(format!(
+                "duplicate archive entry {:?}",
+                entry.rel_path
+            )));
+        }
+        match entry.rel_path.as_str() {
+            "meta.json" => {
+                let parsed: RevisionSnapshotMeta = serde_json::from_slice(&entry.bytes)?;
+                meta = Some(parsed);
+            }
+            "diff.patch" | "delta.patch" => {}
+            path if path.starts_with("repo/") => {
+                let inner = path.strip_prefix("repo/").unwrap_or(path);
+                validate_snapshot_file_entry(
+                    path,
+                    inner,
+                    true,
+                    entry.bytes.len(),
+                    max_file_bytes,
+                    max_lockfile_bytes,
+                )?;
+                repo_files.insert(inner.to_string(), entry.bytes);
+            }
+            path if path.starts_with("before/") => {
+                let inner = path.strip_prefix("before/").unwrap_or(path);
+                validate_snapshot_file_entry(
+                    path,
+                    inner,
+                    false,
+                    entry.bytes.len(),
+                    max_file_bytes,
+                    max_lockfile_bytes,
+                )?;
+            }
+            _ => {
+                return Err(ArtifactError::InvalidPath(format!(
+                    "unexpected snapshot entry {:?}",
+                    entry.rel_path
+                )));
+            }
+        }
+        seen.insert(entry.rel_path);
+        Ok(())
+    })?;
+
+    let meta = meta
+        .ok_or_else(|| ArtifactError::InvalidPath("snapshot is missing meta.json".to_string()))?;
+
+    create_dir_all_private(repo_dir)?;
+    let abs_root = absolutize(repo_dir)?;
+
+    // Validate all deletion and write targets before mutating repo_dir.
+    let mut delete_targets = Vec::new();
+    for old_rel in previous_managed_files {
+        if repo_files.contains_key(old_rel) {
+            continue;
+        }
+        let target = contained_target(&abs_root, old_rel)?;
+        delete_targets.push((old_rel.clone(), target));
+    }
+
+    let mut pending_writes = Vec::new();
+    let mut managed_files = BTreeSet::new();
+    for (rel_path, content) in repo_files {
+        let target = contained_target(&abs_root, &rel_path)?;
+        let existed = match fs::symlink_metadata(&target) {
+            Ok(metadata) => {
+                if !metadata.file_type().is_file() {
+                    return Err(ArtifactError::InvalidPath(format!(
+                        "snapshot target {rel_path:?} is not a regular file"
+                    )));
+                }
+                if metadata.len() == content.len() as u64
+                    && fs::read(&target).is_ok_and(|existing| existing == content)
+                {
+                    managed_files.insert(rel_path);
+                    continue;
+                }
+                true
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+            Err(err) => return Err(err.into()),
+        };
+        pending_writes.push((rel_path, target, content, existed));
+    }
+
+    let mut deleted_paths = Vec::new();
+    for (old_rel, target) in delete_targets {
+        match fs::remove_file(&target) {
+            Ok(()) => {
+                deleted_paths.push(old_rel);
+                prune_empty_parents(&target, &abs_root);
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+
+    let mut created_paths = Vec::new();
+    let mut modified_paths = Vec::new();
+    for (rel_path, target, content, existed) in pending_writes {
+        if let Some(parent) = target.parent() {
+            create_dir_all_private(parent)?;
+        }
+        write_file_atomic(&target, &content, 0o600, true)?;
+        if existed {
+            modified_paths.push(rel_path.clone());
+        } else {
+            created_paths.push(rel_path.clone());
+        }
+        managed_files.insert(rel_path);
+    }
+
+    Ok(SyncedRepoSnapshot {
+        meta,
+        managed_files,
+        created_paths,
+        modified_paths,
+        deleted_paths,
+    })
+}
+
+fn prune_empty_parents(file_path: &Path, stop_root: &Path) {
+    let mut current = file_path.parent();
+    while let Some(dir) = current {
+        if dir == stop_root {
+            break;
+        }
+        match fs::remove_dir(dir) {
+            Ok(()) => current = dir.parent(),
+            Err(_) => break,
+        }
+    }
 }
 
 /// Packs all review skills, `manifest.json`, and optional `GLOBAL_RULES.md` into a `.tar.zst` bundle.
@@ -1166,5 +1360,263 @@ mod tests {
                 "extract should reject {tar_path}"
             );
         }
+    }
+
+    #[test]
+    fn sync_repo_snapshot_applies_incremental_diff_and_preserves_untracked() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let limits = ArchiveLimits {
+            max_entry_bytes: 1024,
+            max_total_bytes: 4096,
+            max_entries: 20,
+        };
+        let rev1 = RepoSnapshotInput {
+            meta: RevisionSnapshotMeta {
+                head_sha: "aaa".to_string(),
+                ..Default::default()
+            },
+            repo_files: vec![
+                SnapshotFileEntry {
+                    rel_path: "src/keep.rs".to_string(),
+                    content: b"pub fn keep() {}\n".to_vec(),
+                },
+                SnapshotFileEntry {
+                    rel_path: "src/mod.rs".to_string(),
+                    content: b"pub fn v1() {}\n".to_vec(),
+                },
+                SnapshotFileEntry {
+                    rel_path: "old/gone.rs".to_string(),
+                    content: b"pub fn gone() {}\n".to_vec(),
+                },
+                SnapshotFileEntry {
+                    rel_path: "Cargo.lock".to_string(),
+                    content: vec![b'l'; 80],
+                },
+            ],
+            ..Default::default()
+        };
+        let rev1_bytes = pack_repo_snapshot_tar_zst_with_limits(&rev1, 64, 100).unwrap();
+        let tmp = TempDir::new().unwrap();
+        let repo_dir = tmp.path().join("repo");
+
+        let synced1 = sync_repo_snapshot_with_limits(
+            &rev1_bytes,
+            &repo_dir,
+            &BTreeSet::new(),
+            &limits,
+            64,
+            100,
+        )
+        .unwrap();
+        assert_eq!(synced1.meta.head_sha, "aaa");
+        assert_eq!(
+            synced1.created_paths,
+            vec!["Cargo.lock", "old/gone.rs", "src/keep.rs", "src/mod.rs"]
+        );
+        assert!(synced1.modified_paths.is_empty());
+        assert!(synced1.deleted_paths.is_empty());
+        assert_eq!(
+            fs::metadata(repo_dir.join("src/keep.rs"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+
+        let keep_mtime_before = fs::metadata(repo_dir.join("src/keep.rs"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        let untracked = repo_dir.join("node_modules/pkg/index.js");
+        fs::create_dir_all(untracked.parent().unwrap()).unwrap();
+        fs::write(&untracked, b"module.exports = 1;\n").unwrap();
+
+        let rev2 = RepoSnapshotInput {
+            meta: RevisionSnapshotMeta {
+                head_sha: "bbb".to_string(),
+                ..Default::default()
+            },
+            repo_files: vec![
+                SnapshotFileEntry {
+                    rel_path: "src/keep.rs".to_string(),
+                    content: b"pub fn keep() {}\n".to_vec(),
+                },
+                SnapshotFileEntry {
+                    rel_path: "src/mod.rs".to_string(),
+                    content: b"pub fn v2() {}\n".to_vec(),
+                },
+                SnapshotFileEntry {
+                    rel_path: "src/new.rs".to_string(),
+                    content: b"pub fn added() {}\n".to_vec(),
+                },
+                SnapshotFileEntry {
+                    rel_path: "Cargo.lock".to_string(),
+                    content: vec![b'l'; 80],
+                },
+            ],
+            ..Default::default()
+        };
+        let rev2_bytes = pack_repo_snapshot_tar_zst_with_limits(&rev2, 64, 100).unwrap();
+        let synced2 = sync_repo_snapshot_with_limits(
+            &rev2_bytes,
+            &repo_dir,
+            &synced1.managed_files,
+            &limits,
+            64,
+            100,
+        )
+        .unwrap();
+        assert_eq!(synced2.created_paths, vec!["src/new.rs"]);
+        assert_eq!(synced2.modified_paths, vec!["src/mod.rs"]);
+        assert_eq!(synced2.deleted_paths, vec!["old/gone.rs"]);
+        assert!(!repo_dir.join("old").exists());
+        assert_eq!(
+            fs::read_to_string(repo_dir.join("src/mod.rs")).unwrap(),
+            "pub fn v2() {}\n"
+        );
+        assert_eq!(
+            fs::metadata(repo_dir.join("src/keep.rs"))
+                .unwrap()
+                .modified()
+                .unwrap(),
+            keep_mtime_before
+        );
+        assert_eq!(
+            fs::read_to_string(&untracked).unwrap(),
+            "module.exports = 1;\n"
+        );
+
+        let valid_meta = serde_json::to_vec(&RevisionSnapshotMeta::default()).unwrap();
+        let bad_cases = [
+            (
+                "untrusted_mcp_config",
+                build_raw_tar_zst(&[
+                    RawTarEntry {
+                        path: "meta.json",
+                        kind: EntryType::Regular,
+                        data: &valid_meta,
+                    },
+                    RawTarEntry {
+                        path: "repo/.agents/mcp_config.json",
+                        kind: EntryType::Regular,
+                        data: b"{}",
+                    },
+                ]),
+            ),
+            (
+                "symlink",
+                build_raw_tar_zst(&[
+                    RawTarEntry {
+                        path: "meta.json",
+                        kind: EntryType::Regular,
+                        data: &valid_meta,
+                    },
+                    RawTarEntry {
+                        path: "repo/link",
+                        kind: EntryType::Symlink,
+                        data: b"",
+                    },
+                ]),
+            ),
+            (
+                "duplicate",
+                build_raw_tar_zst(&[
+                    RawTarEntry {
+                        path: "meta.json",
+                        kind: EntryType::Regular,
+                        data: &valid_meta,
+                    },
+                    RawTarEntry {
+                        path: "repo/a.rs",
+                        kind: EntryType::Regular,
+                        data: b"1",
+                    },
+                    RawTarEntry {
+                        path: "repo/a.rs",
+                        kind: EntryType::Regular,
+                        data: b"2",
+                    },
+                ]),
+            ),
+            (
+                "oversized_non_lockfile",
+                build_raw_tar_zst(&[
+                    RawTarEntry {
+                        path: "meta.json",
+                        kind: EntryType::Regular,
+                        data: &valid_meta,
+                    },
+                    RawTarEntry {
+                        path: "repo/big.rs",
+                        kind: EntryType::Regular,
+                        data: &[b'x'; 80],
+                    },
+                ]),
+            ),
+        ];
+        for (name, bad_bytes) in bad_cases {
+            let res = sync_repo_snapshot_with_limits(
+                &bad_bytes,
+                &repo_dir,
+                &synced2.managed_files,
+                &limits,
+                64,
+                100,
+            );
+            assert!(res.is_err(), "expected error for {name}");
+            assert_eq!(
+                fs::read_to_string(repo_dir.join("src/mod.rs")).unwrap(),
+                "pub fn v2() {}\n",
+                "bad snapshot {name} must not mutate repo_dir"
+            );
+        }
+
+        // A file/directory collision must fail before deleting prior managed files.
+        let collision_dir = repo_dir.join("src/new.rs");
+        fs::remove_file(&collision_dir).unwrap();
+        fs::create_dir_all(collision_dir.join("child")).unwrap();
+        let rev3 = RepoSnapshotInput {
+            repo_files: vec![
+                SnapshotFileEntry {
+                    rel_path: "src/keep.rs".to_string(),
+                    content: b"pub fn keep() {}\n".to_vec(),
+                },
+                SnapshotFileEntry {
+                    rel_path: "src/new.rs".to_string(),
+                    content: b"pub fn file() {}\n".to_vec(),
+                },
+            ],
+            ..Default::default()
+        };
+        let rev3_bytes = pack_repo_snapshot_tar_zst_with_limits(&rev3, 64, 100).unwrap();
+        assert!(
+            sync_repo_snapshot_with_limits(
+                &rev3_bytes,
+                &repo_dir,
+                &synced2.managed_files,
+                &limits,
+                64,
+                100,
+            )
+            .is_err()
+        );
+        assert!(
+            repo_dir.join("src/mod.rs").is_file(),
+            "collision must not delete prior managed files"
+        );
+
+        // Relative repo_dir must stop prune_empty_parents at repo_dir.
+        let rel_parent = tmp.path().join("rel-root");
+        let nested_file = rel_parent.join("sub/only.rs");
+        fs::create_dir_all(nested_file.parent().unwrap()).unwrap();
+        fs::write(&nested_file, b"fn x() {}\n").unwrap();
+        let abs_nested = absolutize(&nested_file).unwrap();
+        let abs_rel_parent = absolutize(&rel_parent).unwrap();
+        fs::remove_file(&abs_nested).unwrap();
+        prune_empty_parents(&abs_nested, &abs_rel_parent);
+        assert!(!rel_parent.join("sub").exists());
+        assert!(rel_parent.is_dir());
     }
 }

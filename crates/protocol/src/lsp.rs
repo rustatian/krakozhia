@@ -1,0 +1,228 @@
+//! Shared DTOs and route constants for the `krakozhia-lsp` service.
+
+use serde::{Deserialize, Serialize};
+
+use crate::is_zero_i32;
+
+/// Internal HTTP path on `krakozhia-lsp` for preparing or refreshing a workspace.
+pub const LSP_PREPARE_WORKSPACE_PATH: &str = "/internal/workspaces/prepare";
+/// Internal HTTP route pattern on `krakozhia-lsp` for deleting a workspace.
+pub const LSP_WORKSPACE_DELETE_ROUTE: &str = "/internal/workspaces/{review_id}";
+/// Streamable HTTP MCP route pattern on `krakozhia-lsp`.
+pub const LSP_MCP_ROUTE: &str = "/mcp/{workspace_id}";
+
+/// Severity level for a deterministic compiler or linter diagnostic.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum StaticDiagnosticSeverity {
+    /// Compiler or linter error.
+    Error,
+    /// Compiler or linter warning.
+    #[default]
+    Warning,
+    /// Informational diagnostic.
+    Info,
+}
+
+impl_str_enum!(StaticDiagnosticSeverity, "static diagnostic severity", {
+    Error => "error",
+    Warning => "warning",
+    Info => "info",
+});
+
+/// Single normalized compiler or linter diagnostic.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StaticDiagnostic {
+    pub tool: String,
+    pub severity: StaticDiagnosticSeverity,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub line: i32,
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub column: i32,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub code: String,
+    pub message: String,
+}
+
+/// Runtime state of one LSP server inside a workspace.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LspServerState {
+    /// Server initialized and completed initial indexing.
+    Ready,
+    /// Server started and is still indexing.
+    #[default]
+    Warming,
+    /// Server binary or project configuration is unavailable.
+    Unavailable,
+    /// Server failed to start or crashed.
+    Failed,
+}
+
+impl_str_enum!(LspServerState, "lsp server state", {
+    Ready => "ready",
+    Warming => "warming",
+    Unavailable => "unavailable",
+    Failed => "failed",
+});
+
+/// Status descriptor for one LSP server associated with a workspace.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LspServerStatus {
+    pub language: String,
+    pub server: String,
+    pub state: LspServerState,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub root_rel_path: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub detail: String,
+}
+
+/// Request payload posted to `LSP_PREPARE_WORKSPACE_PATH`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LspWorkspacePrepareRequest {
+    pub review_id: String,
+    pub revision: i32,
+    pub snapshot_key: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changed_files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub languages: Vec<String>,
+}
+
+/// Response returned after syncing a workspace, running diagnostics, and warming LSPs.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LspWorkspacePrepareResponse {
+    pub workspace_id: String,
+    pub revision: i32,
+    #[serde(default)]
+    pub active_lsps: Vec<LspServerStatus>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    #[serde(default)]
+    pub diagnostics: Vec<StaticDiagnostic>,
+    #[serde(default)]
+    pub total_diagnostics: usize,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub diagnostics_truncated: bool,
+}
+
+/// Response returned after deleting a workspace directory and stopping its LSP servers.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LspWorkspaceDeleteResponse {
+    pub workspace_id: String,
+    pub removed: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lsp_enums_round_trip_and_reject_invalid_values() {
+        let severities = [
+            (StaticDiagnosticSeverity::Error, "error"),
+            (StaticDiagnosticSeverity::Warning, "warning"),
+            (StaticDiagnosticSeverity::Info, "info"),
+        ];
+        for (value, label) in severities {
+            assert_eq!(value.as_str(), label);
+            assert_eq!(value.to_string(), label);
+            assert_eq!(label.parse::<StaticDiagnosticSeverity>().unwrap(), value);
+        }
+        assert!("fatal".parse::<StaticDiagnosticSeverity>().is_err());
+
+        let states = [
+            (LspServerState::Ready, "ready"),
+            (LspServerState::Warming, "warming"),
+            (LspServerState::Unavailable, "unavailable"),
+            (LspServerState::Failed, "failed"),
+        ];
+        for (value, label) in states {
+            assert_eq!(value.as_str(), label);
+            assert_eq!(value.to_string(), label);
+            assert_eq!(label.parse::<LspServerState>().unwrap(), value);
+        }
+        assert!("stopped".parse::<LspServerState>().is_err());
+    }
+
+    #[test]
+    fn lsp_dtos_omit_defaults_and_round_trip() {
+        let minimal_diag = StaticDiagnostic {
+            tool: "oxlint".to_string(),
+            severity: StaticDiagnosticSeverity::Warning,
+            path: "src/app.ts".to_string(),
+            message: "unused value".to_string(),
+            ..Default::default()
+        };
+        let encoded_diag = serde_json::to_string(&minimal_diag).unwrap();
+        for omitted in ["line", "column", "code"] {
+            assert!(!encoded_diag.contains(omitted), "{encoded_diag}");
+        }
+        let decoded_diag: StaticDiagnostic = serde_json::from_str(&encoded_diag).unwrap();
+        assert_eq!(decoded_diag, minimal_diag);
+
+        let minimal_status = LspServerStatus {
+            language: "rust".to_string(),
+            server: "rust-analyzer".to_string(),
+            state: LspServerState::Ready,
+            ..Default::default()
+        };
+        let encoded_status = serde_json::to_string(&minimal_status).unwrap();
+        for omitted in ["root_rel_path", "detail"] {
+            assert!(!encoded_status.contains(omitted), "{encoded_status}");
+        }
+
+        let req = LspWorkspacePrepareRequest {
+            review_id: "rev_123".to_string(),
+            revision: 1,
+            snapshot_key: "reviews/rev_123/rev-1-abc.tar.zst".to_string(),
+            ..Default::default()
+        };
+        let encoded_req = serde_json::to_string(&req).unwrap();
+        assert!(!encoded_req.contains("changed_files"));
+        assert!(!encoded_req.contains("languages"));
+        let decoded_req: LspWorkspacePrepareRequest = serde_json::from_str(&encoded_req).unwrap();
+        assert_eq!(decoded_req, req);
+
+        let resp = LspWorkspacePrepareResponse {
+            workspace_id: "rev_123".to_string(),
+            revision: 2,
+            active_lsps: vec![LspServerStatus {
+                language: "go".to_string(),
+                server: "gopls".to_string(),
+                state: LspServerState::Ready,
+                root_rel_path: "services/api".to_string(),
+                detail: "indexed".to_string(),
+            }],
+            warnings: vec!["clang-tidy not installed".to_string()],
+            diagnostics: vec![StaticDiagnostic {
+                tool: "cargo-clippy".to_string(),
+                severity: StaticDiagnosticSeverity::Error,
+                path: "src/lib.rs".to_string(),
+                line: 12,
+                column: 5,
+                code: "E0308".to_string(),
+                message: "mismatched types".to_string(),
+            }],
+            total_diagnostics: 1,
+            diagnostics_truncated: false,
+        };
+        let encoded_resp = serde_json::to_string(&resp).unwrap();
+        assert!(!encoded_resp.contains("diagnostics_truncated"));
+        let decoded_resp: LspWorkspacePrepareResponse =
+            serde_json::from_str(&encoded_resp).unwrap();
+        assert_eq!(decoded_resp, resp);
+
+        let delete_resp = LspWorkspaceDeleteResponse {
+            workspace_id: "rev_123".to_string(),
+            removed: true,
+        };
+        let encoded_del = serde_json::to_string(&delete_resp).unwrap();
+        let decoded_del: LspWorkspaceDeleteResponse = serde_json::from_str(&encoded_del).unwrap();
+        assert_eq!(decoded_del, delete_resp);
+    }
+}

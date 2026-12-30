@@ -42,6 +42,7 @@ pub mod error;
 pub mod finding;
 pub mod kb;
 pub mod lang;
+pub mod lsp;
 pub mod review;
 pub mod skill;
 pub mod temporal;

@@ -8,6 +8,7 @@ members = [
     "crates/worker",
     "crates/cli",
     "crates/ktui",
+    "crates/lsp",
 ]
 
 [workspace.package]
@@ -48,7 +49,9 @@ tokio-util = { version = "0.7.20", default-features = false }
 tower-http = { version = "0.7.1", features = ["compression-gzip", "decompression-gzip", "limit"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2.5.9"
 uuid = { version = "1", features = ["v4"] }
+walkdir = "2.5.1"
 zstd = "0.14.6"
 
 [workspace.lints.rust]
