@@ -146,27 +146,25 @@ pub fn is_review_lockfile(path: &str) -> bool {
 
 /// Reports whether `path` is an Antigravity harness configuration file forbidden in untrusted snapshots.
 pub fn is_untrusted_agent_config_path(path: &str) -> bool {
-    let normalized = path.trim().replace('\\', "/");
-    let segments: Vec<String> = normalized
-        .split('/')
-        .filter(|seg| !seg.is_empty())
-        .map(str::to_ascii_lowercase)
-        .collect();
-    if segments.len() < 2 {
-        return false;
-    }
-    let Some(last) = segments.last() else {
+    let mut segments = path.trim().split(['/', '\\']).filter(|seg| !seg.is_empty());
+    let Some(last) = segments.next_back() else {
         return false;
     };
-    if !matches!(
-        last.as_str(),
-        "mcp_config.json" | "hooks.json" | "plugins.json" | "plugin.json"
-    ) {
+    let is_config_file = last.eq_ignore_ascii_case("mcp_config.json")
+        || last.eq_ignore_ascii_case("hooks.json")
+        || last.eq_ignore_ascii_case("plugins.json")
+        || last.eq_ignore_ascii_case("plugin.json")
+        || last.eq_ignore_ascii_case("skills.json")
+        || last.eq_ignore_ascii_case("rules.json");
+    if !is_config_file {
         return false;
     }
-    segments[..segments.len() - 1]
-        .iter()
-        .any(|seg| matches!(seg.as_str(), ".agents" | ".agent" | "_agents" | "_agent"))
+    segments.any(|seg| {
+        seg.eq_ignore_ascii_case(".agents")
+            || seg.eq_ignore_ascii_case(".agent")
+            || seg.eq_ignore_ascii_case("_agents")
+            || seg.eq_ignore_ascii_case("_agent")
+    })
 }
 
 /// Validates that `GLOBAL_RULES.md` is valid UTF-8 and within `MAX_GLOBAL_RULES_BYTES`.
@@ -426,6 +424,9 @@ mod tests {
             (".agent/hooks.json", true),
             ("_agents/plugins.json", true),
             ("_agent/plugins/foo/plugin.json", true),
+            (".agents/skills.json", true),
+            (".agent/rules.json", true),
+            ("nested/_agents/skills.json", true),
             ("nested/dir/.agents/plugins/foo/mcp_config.json", true),
             ("UPPER/.AGENTS/MCP_CONFIG.JSON", true),
             (".agents\\hooks.json", true),
@@ -433,6 +434,8 @@ mod tests {
             (".agents/skills/demo/SKILL.md", false),
             (".agents/rules/style.md", false),
             ("hooks.json", false),
+            ("skills.json", false),
+            ("config/rules.json", false),
             ("src/mcp_config.json", false),
             ("config/plugin.json", false),
             (".agents", false),

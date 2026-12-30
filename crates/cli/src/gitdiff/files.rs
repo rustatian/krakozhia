@@ -108,7 +108,6 @@ pub(super) async fn collect_before_files(
             continue;
         }
         if is_review_lockfile(&entry.path) {
-            omitted_by_path.insert(entry.path.clone(), "lockfile".to_string());
             continue;
         }
         if is_untrusted_agent_config_path(&entry.path)

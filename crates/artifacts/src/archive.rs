@@ -18,8 +18,7 @@ use crate::fs::{FastExtractor, validate_relative_path};
 
 /// Maximum byte size for a repository or `before/` file inside a snapshot (256 KiB).
 pub const MAX_SNAPSHOT_FILE_BYTES: usize = 256 * 1024;
-/// Maximum byte size for a dependency lockfile inside `repo/` in a snapshot (8 MiB).
-pub const MAX_SNAPSHOT_LOCKFILE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_SNAPSHOT_LOCKFILE_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum byte size for `diff.patch` or `meta.json` inside a snapshot (16 MiB).
 pub const MAX_SNAPSHOT_METADATA_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum uncompressed total byte size for one repository snapshot (96 MiB).
@@ -88,8 +87,46 @@ struct ExtractedEntry {
     bytes: Vec<u8>,
 }
 
+fn validate_snapshot_file_entry(
+    tar_path: &str,
+    rel_path: &str,
+    allow_lockfile_cap: bool,
+    byte_len: usize,
+    max_file_bytes: usize,
+    max_lockfile_bytes: usize,
+) -> Result<(), ArtifactError> {
+    if is_untrusted_agent_config_path(rel_path) {
+        return Err(ArtifactError::InvalidPath(format!(
+            "untrusted agent config path {tar_path:?} is forbidden in snapshots"
+        )));
+    }
+    let limit = if allow_lockfile_cap && is_review_lockfile(rel_path) {
+        max_lockfile_bytes
+    } else {
+        max_file_bytes
+    };
+    if byte_len > limit {
+        return Err(ArtifactError::ArchiveLimit(format!(
+            "snapshot file {tar_path:?} exceeds {limit} bytes"
+        )));
+    }
+    Ok(())
+}
+
 /// Packs a full-repo snapshot (`meta.json`, `diff.patch`, optional `delta.patch`, `repo/`, `before/`) into `.tar.zst`.
 pub fn pack_repo_snapshot_tar_zst(input: &RepoSnapshotInput) -> Result<Bytes, ArtifactError> {
+    pack_repo_snapshot_tar_zst_with_limits(
+        input,
+        MAX_SNAPSHOT_FILE_BYTES,
+        MAX_SNAPSHOT_LOCKFILE_BYTES,
+    )
+}
+
+fn pack_repo_snapshot_tar_zst_with_limits(
+    input: &RepoSnapshotInput,
+    max_file_bytes: usize,
+    max_lockfile_bytes: usize,
+) -> Result<Bytes, ArtifactError> {
     let encoder = zstd::stream::Encoder::new(Vec::new(), ZSTD_LEVEL)?;
     let mut builder = Builder::new(encoder);
     let mut total_bytes = 0usize;
@@ -131,22 +168,15 @@ pub fn pack_repo_snapshot_tar_zst(input: &RepoSnapshotInput) -> Result<Bytes, Ar
     for (prefix, entries) in [("repo", &input.repo_files), ("before", &input.before_files)] {
         for entry in entries {
             let clean = validate_relative_path(&entry.rel_path)?;
-            if is_untrusted_agent_config_path(&clean) {
-                return Err(ArtifactError::InvalidPath(format!(
-                    "untrusted agent config path {prefix}/{clean:?} is forbidden in snapshots"
-                )));
-            }
-            let max_bytes = if prefix == "repo" {
-                snapshot_file_size_limit(&clean)
-            } else {
-                MAX_SNAPSHOT_FILE_BYTES
-            };
-            if entry.content.len() > max_bytes {
-                return Err(ArtifactError::ArchiveLimit(format!(
-                    "{prefix}/{clean} exceeds {max_bytes} bytes"
-                )));
-            }
             let tar_path = format!("{prefix}/{clean}");
+            validate_snapshot_file_entry(
+                &tar_path,
+                &clean,
+                prefix == "repo",
+                entry.content.len(),
+                max_file_bytes,
+                max_lockfile_bytes,
+            )?;
             if seen.contains(&tar_path) {
                 continue;
             }
@@ -212,38 +242,20 @@ fn extract_repo_snapshot_with_limits(
                 meta = Some(parsed);
             }
             "diff.patch" | "delta.patch" => {}
-            path if let Some(inner) = path.strip_prefix("repo/") => {
-                if is_untrusted_agent_config_path(inner) {
-                    return Err(ArtifactError::InvalidPath(format!(
-                        "untrusted agent config path {:?} is forbidden in snapshots",
-                        entry.rel_path
-                    )));
-                }
-                let entry_limit = if is_review_lockfile(inner) {
-                    max_lockfile_bytes
+            path if path.starts_with("repo/") || path.starts_with("before/") => {
+                let (inner, allow_lockfile_cap) = if let Some(inner) = path.strip_prefix("repo/") {
+                    (inner, true)
                 } else {
-                    max_file_bytes
+                    (path.strip_prefix("before/").unwrap_or(path), false)
                 };
-                if entry.bytes.len() > entry_limit {
-                    return Err(ArtifactError::ArchiveLimit(format!(
-                        "snapshot file {:?} exceeds {entry_limit} bytes",
-                        entry.rel_path
-                    )));
-                }
-            }
-            path if let Some(inner) = path.strip_prefix("before/") => {
-                if is_untrusted_agent_config_path(inner) {
-                    return Err(ArtifactError::InvalidPath(format!(
-                        "untrusted agent config path {:?} is forbidden in snapshots",
-                        entry.rel_path
-                    )));
-                }
-                if entry.bytes.len() > max_file_bytes {
-                    return Err(ArtifactError::ArchiveLimit(format!(
-                        "snapshot file {:?} exceeds {max_file_bytes} bytes",
-                        entry.rel_path
-                    )));
-                }
+                validate_snapshot_file_entry(
+                    path,
+                    inner,
+                    allow_lockfile_cap,
+                    entry.bytes.len(),
+                    max_file_bytes,
+                    max_lockfile_bytes,
+                )?;
             }
             _ => {
                 return Err(ArtifactError::InvalidPath(format!(
@@ -1011,12 +1023,21 @@ mod tests {
 
     #[test]
     fn snapshot_enforces_lockfile_cap_and_rejects_untrusted_agent_configs() {
-        let large_lockfile = vec![b'l'; MAX_SNAPSHOT_FILE_BYTES + 1024];
+        assert_eq!(
+            snapshot_file_size_limit("Cargo.lock"),
+            MAX_SNAPSHOT_LOCKFILE_BYTES
+        );
+        assert_eq!(
+            snapshot_file_size_limit("src/lib.rs"),
+            MAX_SNAPSHOT_FILE_BYTES
+        );
+
+        let lockfile_bytes = vec![b'l'; 100];
         let allowed_input = RepoSnapshotInput {
             repo_files: vec![
                 SnapshotFileEntry {
                     rel_path: "Cargo.lock".to_string(),
-                    content: large_lockfile.clone(),
+                    content: lockfile_bytes.clone(),
                 },
                 SnapshotFileEntry {
                     rel_path: ".agents/skills/demo/SKILL.md".to_string(),
@@ -1029,35 +1050,42 @@ mod tests {
             ],
             ..Default::default()
         };
-        let packed = pack_repo_snapshot_tar_zst(&allowed_input).expect("pack large lockfile");
+        let packed = pack_repo_snapshot_tar_zst_with_limits(&allowed_input, 50, 120)
+            .expect("pack lockfile within lockfile limit");
         let extracted = TempDir::new().unwrap();
-        extract_repo_snapshot(&packed, extracted.path()).expect("extract large lockfile");
+        let limits = ArchiveLimits {
+            max_entry_bytes: 1024,
+            max_total_bytes: 1024,
+            max_entries: 10,
+        };
+        extract_repo_snapshot_with_limits(&packed, extracted.path(), &limits, 50, 120)
+            .expect("extract lockfile within lockfile limit");
         assert_eq!(
             std::fs::read(extracted.path().join("repo/Cargo.lock")).unwrap(),
-            large_lockfile
+            lockfile_bytes
         );
 
         let before_large_lock = RepoSnapshotInput {
             before_files: vec![SnapshotFileEntry {
                 rel_path: "Cargo.lock".to_string(),
-                content: vec![b'l'; MAX_SNAPSHOT_FILE_BYTES + 1],
+                content: lockfile_bytes.clone(),
             }],
             ..Default::default()
         };
         assert!(matches!(
-            pack_repo_snapshot_tar_zst(&before_large_lock),
+            pack_repo_snapshot_tar_zst_with_limits(&before_large_lock, 50, 120),
             Err(ArtifactError::ArchiveLimit(_))
         ));
 
         let repo_huge_lock = RepoSnapshotInput {
             repo_files: vec![SnapshotFileEntry {
                 rel_path: "Cargo.lock".to_string(),
-                content: vec![b'l'; MAX_SNAPSHOT_LOCKFILE_BYTES + 1],
+                content: lockfile_bytes.clone(),
             }],
             ..Default::default()
         };
         assert!(matches!(
-            pack_repo_snapshot_tar_zst(&repo_huge_lock),
+            pack_repo_snapshot_tar_zst_with_limits(&repo_huge_lock, 50, 99),
             Err(ArtifactError::ArchiveLimit(_))
         ));
 
@@ -1071,22 +1099,17 @@ mod tests {
             RawTarEntry {
                 path: "repo/Cargo.lock",
                 kind: EntryType::Regular,
-                data: &[b'l'; 100],
+                data: &lockfile_bytes,
             },
         ]);
-        let lock_limits = ArchiveLimits {
-            max_entry_bytes: 1024,
-            max_total_bytes: 1024,
-            max_entries: 10,
-        };
         let tmp_lock_ok = TempDir::new().unwrap();
         assert!(
-            extract_repo_snapshot_with_limits(&lock_tar, tmp_lock_ok.path(), &lock_limits, 50, 120)
+            extract_repo_snapshot_with_limits(&lock_tar, tmp_lock_ok.path(), &limits, 50, 120)
                 .is_ok()
         );
         let tmp_lock_err = TempDir::new().unwrap();
         assert!(matches!(
-            extract_repo_snapshot_with_limits(&lock_tar, tmp_lock_err.path(), &lock_limits, 50, 99),
+            extract_repo_snapshot_with_limits(&lock_tar, tmp_lock_err.path(), &limits, 50, 99),
             Err(ArtifactError::ArchiveLimit(_))
         ));
 
@@ -1094,6 +1117,8 @@ mod tests {
             ("repo", ".agents/mcp_config.json"),
             ("repo", ".agent/hooks.json"),
             ("repo", "_agents/plugins/evil/plugin.json"),
+            ("repo", ".agents/skills.json"),
+            ("repo", ".agent/rules.json"),
             ("before", ".agents/mcp_config.json"),
         ];
         for (prefix, rel) in forbidden_paths {
