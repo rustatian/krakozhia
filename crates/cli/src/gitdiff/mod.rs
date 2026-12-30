@@ -7,7 +7,6 @@ use anyhow::{Context, Result, bail};
 use krakozhia_artifacts::{MAX_SNAPSHOT_ENTRIES, MAX_SNAPSHOT_TOTAL_BYTES, RepoSnapshotInput};
 use krakozhia_protocol::lang::infer_review_language;
 use krakozhia_protocol::review::{RevisionChangedFile, RevisionSnapshotMeta};
-use krakozhia_protocol::skill::is_review_lockfile;
 use krakozhia_protocol::temporal::{
     AuditManifestGate, MAX_GATE_TOUCHED_PATHS, is_infra_path, is_perf_systems_path,
 };
@@ -24,6 +23,7 @@ mod refs;
 
 use self::files::{
     BatchBudget, collect_before_files, collect_commit_repo_files, collect_diff_patch,
+    push_lockfile_exclude_pathspecs,
 };
 use self::parse::{GitDiffEntry, GitNumstatEntry, parse_git_numstat, parse_git_raw};
 use self::refs::{resolve_git_review_refs, resolve_workspace, run_git_bytes, run_git_trimmed};
@@ -121,6 +121,18 @@ pub async fn collect_review_snapshot(
         run_git_raw_and_numstat(&repo_ctx.repo_root, &refs.base_sha, &refs.head_sha).await?;
 
     if entries.is_empty() {
+        let has_unfiltered_changes = run_git_bytes(
+            &repo_ctx.repo_root,
+            &["diff", "--name-only", "-z", &refs.base_sha, &refs.head_sha],
+        )
+        .await
+        .is_ok_and(|out| !out.is_empty());
+        if has_unfiltered_changes {
+            bail!(
+                "no reviewable changes found against {} (only excluded lockfiles changed)",
+                refs.base_ref
+            );
+        }
         let dirty = run_git_trimmed(&repo_ctx.repo_root, &["status", "--porcelain"])
             .await
             .unwrap_or_default();
@@ -230,29 +242,35 @@ async fn run_git_raw_and_numstat(
     base_sha: &str,
     head_sha: &str,
 ) -> Result<GitRawAndNumstat> {
-    let raw_args = [
-        "-c",
-        "core.quotePath=false",
-        "diff",
-        "--no-ext-diff",
-        "--find-renames",
-        "-z",
-        "--raw",
-        "--no-abbrev",
-        base_sha,
-        head_sha,
+    let mut raw_owned = vec![
+        "-c".to_string(),
+        "core.quotePath=false".to_string(),
+        "diff".to_string(),
+        "--no-ext-diff".to_string(),
+        "--find-renames".to_string(),
+        "-z".to_string(),
+        "--raw".to_string(),
+        "--no-abbrev".to_string(),
+        base_sha.to_string(),
+        head_sha.to_string(),
     ];
-    let numstat_args = [
-        "-c",
-        "core.quotePath=false",
-        "diff",
-        "--no-ext-diff",
-        "--find-renames",
-        "-z",
-        "--numstat",
-        base_sha,
-        head_sha,
+    push_lockfile_exclude_pathspecs(&mut raw_owned);
+    let raw_args: Vec<&str> = raw_owned.iter().map(String::as_str).collect();
+
+    let mut numstat_owned = vec![
+        "-c".to_string(),
+        "core.quotePath=false".to_string(),
+        "diff".to_string(),
+        "--no-ext-diff".to_string(),
+        "--find-renames".to_string(),
+        "-z".to_string(),
+        "--numstat".to_string(),
+        base_sha.to_string(),
+        head_sha.to_string(),
     ];
+    push_lockfile_exclude_pathspecs(&mut numstat_owned);
+    let numstat_args: Vec<&str> = numstat_owned.iter().map(String::as_str).collect();
+
     let raw_diff = run_git_bytes(repo_root, &raw_args)
         .await
         .context("git diff --raw")?;
@@ -284,8 +302,6 @@ fn assemble_changed_files(
         let omitted_reason =
             if is_non_file_mode(&entry.old_mode) || is_non_file_mode(&entry.new_mode) {
                 "submodule".to_string()
-            } else if is_review_lockfile(&entry.path) {
-                "lockfile".to_string()
             } else if stat.binary {
                 "binary".to_string()
             } else {
@@ -376,15 +392,12 @@ async fn collect_delta_changes(inputs: &DeltaInputs<'_>) -> DeltaCollection {
 }
 
 fn is_omitted_for_gate(file: &RevisionChangedFile) -> bool {
-    matches!(
-        file.omitted_reason.trim(),
-        "lockfile" | "binary" | "submodule"
-    ) || is_review_lockfile(&file.path)
+    matches!(file.omitted_reason.trim(), "binary" | "submodule")
 }
 
 /// Evaluates tiny-diff, docs-only, touched paths, delta scope, and languages from changed files.
 ///
-/// Omits only `lockfile`, `binary`, and `submodule` entries so `too_large` source files still
+/// Omits only `binary` and `submodule` entries so `too_large` and `untrusted_config` files still
 /// count toward diff size thresholds, touched paths, and languages.
 pub(crate) fn evaluate_diff_gate(
     changed_files: &[RevisionChangedFile],
@@ -500,15 +513,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn evaluate_diff_gate_counts_too_large_skips_lockfiles_and_tracks_delta() {
+    fn evaluate_diff_gate_counts_too_large_and_untrusted_config_and_skips_binary_submodule() {
         let gate = evaluate_diff_gate(
             &[
                 RevisionChangedFile {
-                    path: "Cargo.lock".to_string(),
+                    path: "submod".to_string(),
                     change_type: FileChangeType::Modified,
                     added_lines: 500,
                     deleted_lines: 0,
-                    omitted_reason: "lockfile".to_string(),
+                    omitted_reason: "submodule".to_string(),
                     ..Default::default()
                 },
                 RevisionChangedFile {
@@ -527,6 +540,14 @@ mod tests {
                     omitted_reason: "too_large".to_string(),
                     ..Default::default()
                 },
+                RevisionChangedFile {
+                    path: ".agents/mcp_config.json".to_string(),
+                    change_type: FileChangeType::Modified,
+                    added_lines: 2,
+                    deleted_lines: 0,
+                    omitted_reason: "untrusted_config".to_string(),
+                    ..Default::default()
+                },
             ],
             &[RevisionChangedFile {
                 path: "src/fix.rs".to_string(),
@@ -536,13 +557,16 @@ mod tests {
                 ..Default::default()
             }],
         );
-        assert_eq!(gate.non_doc_files, 1);
-        assert_eq!(gate.changed_lines, 400);
+        assert_eq!(gate.non_doc_files, 2);
+        assert_eq!(gate.changed_lines, 402);
         assert!(!gate.tiny_diff);
         assert!(!gate.docs_only);
         assert!(gate.has_perf);
-        assert_eq!(gate.touched_paths, vec!["src/huge.rs"]);
-        assert_eq!(gate.languages, vec!["rust"]);
+        assert_eq!(
+            gate.touched_paths,
+            vec![".agents/mcp_config.json", "src/huge.rs"]
+        );
+        assert_eq!(gate.languages, vec!["json", "rust"]);
         assert!(gate.has_delta);
         assert_eq!(gate.delta_changed_lines, 10);
         assert_eq!(gate.delta_total_touched_paths, 1);
@@ -557,11 +581,11 @@ mod tests {
                 ..Default::default()
             }],
             &[RevisionChangedFile {
-                path: "Cargo.lock".to_string(),
+                path: "bin.dat".to_string(),
                 change_type: FileChangeType::Modified,
                 added_lines: 50,
                 deleted_lines: 0,
-                omitted_reason: "lockfile".to_string(),
+                omitted_reason: "binary".to_string(),
                 ..Default::default()
             }],
         );

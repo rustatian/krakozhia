@@ -10,7 +10,7 @@ pub use archive::{
     MAX_SNAPSHOT_ENTRIES, MAX_SNAPSHOT_FILE_BYTES, MAX_SNAPSHOT_METADATA_BYTES,
     MAX_SNAPSHOT_TOTAL_BYTES, RepoSnapshotInput, SkillBundleInput, SnapshotFileEntry,
     extract_repo_snapshot_async, extract_skills_bundle, pack_repo_snapshot_tar_zst,
-    pack_repo_snapshot_tar_zst_async, pack_skills_bundle_tar_zst,
+    pack_repo_snapshot_tar_zst_async, pack_skills_bundle_tar_zst, snapshot_file_size_limit,
 };
 pub use error::ArtifactError;
 pub use fs::{

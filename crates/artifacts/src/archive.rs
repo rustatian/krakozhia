@@ -9,7 +9,7 @@ use krakozhia_protocol::review::RevisionSnapshotMeta;
 use krakozhia_protocol::skill::{
     GLOBAL_RULES_FILE, MAX_GLOBAL_RULES_BYTES, MAX_SKILL_FILE_BYTES, MAX_SKILL_FILES,
     ReviewSkillFilePayload, SKILL_MAIN_FILE, SkillsBundleEntry, SkillsBundleManifest,
-    validate_global_rules, validate_skill_name,
+    is_review_lockfile, is_untrusted_agent_config_path, validate_global_rules, validate_skill_name,
 };
 use tar::{Archive, Builder, EntryType, Header};
 
@@ -18,12 +18,22 @@ use crate::fs::{FastExtractor, validate_relative_path};
 
 /// Maximum byte size for a repository or `before/` file inside a snapshot (256 KiB).
 pub const MAX_SNAPSHOT_FILE_BYTES: usize = 256 * 1024;
+const MAX_SNAPSHOT_LOCKFILE_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum byte size for `diff.patch` or `meta.json` inside a snapshot (16 MiB).
 pub const MAX_SNAPSHOT_METADATA_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum uncompressed total byte size for one repository snapshot (96 MiB).
 pub const MAX_SNAPSHOT_TOTAL_BYTES: usize = 96 * 1024 * 1024;
 /// Maximum entry count inside one repository snapshot.
 pub const MAX_SNAPSHOT_ENTRIES: usize = 30_000;
+
+/// Returns the maximum snapshot byte limit allowed for `repo/<rel_path>`.
+pub fn snapshot_file_size_limit(rel_path: &str) -> usize {
+    if is_review_lockfile(rel_path) {
+        MAX_SNAPSHOT_LOCKFILE_BYTES
+    } else {
+        MAX_SNAPSHOT_FILE_BYTES
+    }
+}
 
 const MAX_BUNDLE_TOTAL_BYTES: usize = 64 * 1024 * 1024;
 const MAX_BUNDLE_ENTRIES: usize = 10_000;
@@ -77,8 +87,46 @@ struct ExtractedEntry {
     bytes: Vec<u8>,
 }
 
+fn validate_snapshot_file_entry(
+    tar_path: &str,
+    rel_path: &str,
+    allow_lockfile_cap: bool,
+    byte_len: usize,
+    max_file_bytes: usize,
+    max_lockfile_bytes: usize,
+) -> Result<(), ArtifactError> {
+    if is_untrusted_agent_config_path(rel_path) {
+        return Err(ArtifactError::InvalidPath(format!(
+            "untrusted agent config path {tar_path:?} is forbidden in snapshots"
+        )));
+    }
+    let limit = if allow_lockfile_cap && is_review_lockfile(rel_path) {
+        max_lockfile_bytes
+    } else {
+        max_file_bytes
+    };
+    if byte_len > limit {
+        return Err(ArtifactError::ArchiveLimit(format!(
+            "snapshot file {tar_path:?} exceeds {limit} bytes"
+        )));
+    }
+    Ok(())
+}
+
 /// Packs a full-repo snapshot (`meta.json`, `diff.patch`, optional `delta.patch`, `repo/`, `before/`) into `.tar.zst`.
 pub fn pack_repo_snapshot_tar_zst(input: &RepoSnapshotInput) -> Result<Bytes, ArtifactError> {
+    pack_repo_snapshot_tar_zst_with_limits(
+        input,
+        MAX_SNAPSHOT_FILE_BYTES,
+        MAX_SNAPSHOT_LOCKFILE_BYTES,
+    )
+}
+
+fn pack_repo_snapshot_tar_zst_with_limits(
+    input: &RepoSnapshotInput,
+    max_file_bytes: usize,
+    max_lockfile_bytes: usize,
+) -> Result<Bytes, ArtifactError> {
     let encoder = zstd::stream::Encoder::new(Vec::new(), ZSTD_LEVEL)?;
     let mut builder = Builder::new(encoder);
     let mut total_bytes = 0usize;
@@ -120,12 +168,15 @@ pub fn pack_repo_snapshot_tar_zst(input: &RepoSnapshotInput) -> Result<Bytes, Ar
     for (prefix, entries) in [("repo", &input.repo_files), ("before", &input.before_files)] {
         for entry in entries {
             let clean = validate_relative_path(&entry.rel_path)?;
-            if entry.content.len() > MAX_SNAPSHOT_FILE_BYTES {
-                return Err(ArtifactError::ArchiveLimit(format!(
-                    "{prefix}/{clean} exceeds {MAX_SNAPSHOT_FILE_BYTES} bytes"
-                )));
-            }
             let tar_path = format!("{prefix}/{clean}");
+            validate_snapshot_file_entry(
+                &tar_path,
+                &clean,
+                prefix == "repo",
+                entry.content.len(),
+                max_file_bytes,
+                max_lockfile_bytes,
+            )?;
             if seen.contains(&tar_path) {
                 continue;
             }
@@ -164,6 +215,7 @@ fn extract_repo_snapshot(
             max_entries: MAX_SNAPSHOT_ENTRIES,
         },
         MAX_SNAPSHOT_FILE_BYTES,
+        MAX_SNAPSHOT_LOCKFILE_BYTES,
     )
 }
 
@@ -172,6 +224,7 @@ fn extract_repo_snapshot_with_limits(
     dest_dir: &Path,
     limits: &ArchiveLimits,
     max_file_bytes: usize,
+    max_lockfile_bytes: usize,
 ) -> Result<RevisionSnapshotMeta, ArtifactError> {
     let mut extractor = FastExtractor::new(dest_dir)?;
     let mut meta: Option<RevisionSnapshotMeta> = None;
@@ -190,12 +243,19 @@ fn extract_repo_snapshot_with_limits(
             }
             "diff.patch" | "delta.patch" => {}
             path if path.starts_with("repo/") || path.starts_with("before/") => {
-                if entry.bytes.len() > max_file_bytes {
-                    return Err(ArtifactError::ArchiveLimit(format!(
-                        "snapshot file {:?} exceeds {max_file_bytes} bytes",
-                        entry.rel_path
-                    )));
-                }
+                let (inner, allow_lockfile_cap) = if let Some(inner) = path.strip_prefix("repo/") {
+                    (inner, true)
+                } else {
+                    (path.strip_prefix("before/").unwrap_or(path), false)
+                };
+                validate_snapshot_file_entry(
+                    path,
+                    inner,
+                    allow_lockfile_cap,
+                    entry.bytes.len(),
+                    max_file_bytes,
+                    max_lockfile_bytes,
+                )?;
             }
             _ => {
                 return Err(ArtifactError::InvalidPath(format!(
@@ -856,7 +916,7 @@ mod tests {
         };
         let tmp2 = TempDir::new().unwrap();
         assert!(matches!(
-            extract_repo_snapshot_with_limits(&big_entry, tmp2.path(), &tight, 4),
+            extract_repo_snapshot_with_limits(&big_entry, tmp2.path(), &tight, 4, 4),
             Err(ArtifactError::ArchiveLimit(_))
         ));
 
@@ -880,7 +940,13 @@ mod tests {
         };
         let tmp_entry_cap = TempDir::new().unwrap();
         assert!(matches!(
-            extract_repo_snapshot_with_limits(&big_diff, tmp_entry_cap.path(), &entry_cap, 1024),
+            extract_repo_snapshot_with_limits(
+                &big_diff,
+                tmp_entry_cap.path(),
+                &entry_cap,
+                1024,
+                1024
+            ),
             Err(ArtifactError::ArchiveLimit(_))
         ));
 
@@ -898,7 +964,13 @@ mod tests {
         ]);
         let tmp_delta_cap = TempDir::new().unwrap();
         assert!(matches!(
-            extract_repo_snapshot_with_limits(&big_delta, tmp_delta_cap.path(), &entry_cap, 1024),
+            extract_repo_snapshot_with_limits(
+                &big_delta,
+                tmp_delta_cap.path(),
+                &entry_cap,
+                1024,
+                1024
+            ),
             Err(ArtifactError::ArchiveLimit(_))
         ));
 
@@ -931,6 +1003,7 @@ mod tests {
                 &multi_entries,
                 tmp_total_cap.path(),
                 &total_cap,
+                256,
                 256
             ),
             Err(ArtifactError::ArchiveLimit(_))
@@ -943,8 +1016,155 @@ mod tests {
         };
         let tmp3 = TempDir::new().unwrap();
         assert!(matches!(
-            extract_repo_snapshot_with_limits(&big_entry, tmp3.path(), &too_many, 64),
+            extract_repo_snapshot_with_limits(&big_entry, tmp3.path(), &too_many, 64, 64),
             Err(ArtifactError::ArchiveLimit(_))
         ));
+    }
+
+    #[test]
+    fn snapshot_enforces_lockfile_cap_and_rejects_untrusted_agent_configs() {
+        assert_eq!(
+            snapshot_file_size_limit("Cargo.lock"),
+            MAX_SNAPSHOT_LOCKFILE_BYTES
+        );
+        assert_eq!(
+            snapshot_file_size_limit("src/lib.rs"),
+            MAX_SNAPSHOT_FILE_BYTES
+        );
+
+        let lockfile_bytes = vec![b'l'; 100];
+        let allowed_input = RepoSnapshotInput {
+            repo_files: vec![
+                SnapshotFileEntry {
+                    rel_path: "Cargo.lock".to_string(),
+                    content: lockfile_bytes.clone(),
+                },
+                SnapshotFileEntry {
+                    rel_path: ".agents/skills/demo/SKILL.md".to_string(),
+                    content: b"# ok\n".to_vec(),
+                },
+                SnapshotFileEntry {
+                    rel_path: "AGENTS.md".to_string(),
+                    content: b"# rules\n".to_vec(),
+                },
+            ],
+            ..Default::default()
+        };
+        let packed = pack_repo_snapshot_tar_zst_with_limits(&allowed_input, 50, 120)
+            .expect("pack lockfile within lockfile limit");
+        let extracted = TempDir::new().unwrap();
+        let limits = ArchiveLimits {
+            max_entry_bytes: 1024,
+            max_total_bytes: 1024,
+            max_entries: 10,
+        };
+        extract_repo_snapshot_with_limits(&packed, extracted.path(), &limits, 50, 120)
+            .expect("extract lockfile within lockfile limit");
+        assert_eq!(
+            std::fs::read(extracted.path().join("repo/Cargo.lock")).unwrap(),
+            lockfile_bytes
+        );
+
+        let before_large_lock = RepoSnapshotInput {
+            before_files: vec![SnapshotFileEntry {
+                rel_path: "Cargo.lock".to_string(),
+                content: lockfile_bytes.clone(),
+            }],
+            ..Default::default()
+        };
+        assert!(matches!(
+            pack_repo_snapshot_tar_zst_with_limits(&before_large_lock, 50, 120),
+            Err(ArtifactError::ArchiveLimit(_))
+        ));
+
+        let repo_huge_lock = RepoSnapshotInput {
+            repo_files: vec![SnapshotFileEntry {
+                rel_path: "Cargo.lock".to_string(),
+                content: lockfile_bytes.clone(),
+            }],
+            ..Default::default()
+        };
+        assert!(matches!(
+            pack_repo_snapshot_tar_zst_with_limits(&repo_huge_lock, 50, 99),
+            Err(ArtifactError::ArchiveLimit(_))
+        ));
+
+        let valid_meta = serde_json::to_vec(&RevisionSnapshotMeta::default()).unwrap();
+        let lock_tar = build_raw_tar_zst(&[
+            RawTarEntry {
+                path: "meta.json",
+                kind: EntryType::Regular,
+                data: &valid_meta,
+            },
+            RawTarEntry {
+                path: "repo/Cargo.lock",
+                kind: EntryType::Regular,
+                data: &lockfile_bytes,
+            },
+        ]);
+        let tmp_lock_ok = TempDir::new().unwrap();
+        assert!(
+            extract_repo_snapshot_with_limits(&lock_tar, tmp_lock_ok.path(), &limits, 50, 120)
+                .is_ok()
+        );
+        let tmp_lock_err = TempDir::new().unwrap();
+        assert!(matches!(
+            extract_repo_snapshot_with_limits(&lock_tar, tmp_lock_err.path(), &limits, 50, 99),
+            Err(ArtifactError::ArchiveLimit(_))
+        ));
+
+        let forbidden_paths = [
+            ("repo", ".agents/mcp_config.json"),
+            ("repo", ".agent/hooks.json"),
+            ("repo", "_agents/plugins/evil/plugin.json"),
+            ("repo", ".agents/skills.json"),
+            ("repo", ".agent/rules.json"),
+            ("before", ".agents/mcp_config.json"),
+        ];
+        for (prefix, rel) in forbidden_paths {
+            let entry = SnapshotFileEntry {
+                rel_path: rel.to_string(),
+                content: b"{}".to_vec(),
+            };
+            let input = if prefix == "repo" {
+                RepoSnapshotInput {
+                    repo_files: vec![entry],
+                    ..Default::default()
+                }
+            } else {
+                RepoSnapshotInput {
+                    before_files: vec![entry],
+                    ..Default::default()
+                }
+            };
+            assert!(
+                matches!(
+                    pack_repo_snapshot_tar_zst(&input),
+                    Err(ArtifactError::InvalidPath(_))
+                ),
+                "pack should reject {prefix}/{rel}"
+            );
+            let tar_path = format!("{prefix}/{rel}");
+            let raw = build_raw_tar_zst(&[
+                RawTarEntry {
+                    path: "meta.json",
+                    kind: EntryType::Regular,
+                    data: &valid_meta,
+                },
+                RawTarEntry {
+                    path: &tar_path,
+                    kind: EntryType::Regular,
+                    data: b"{}",
+                },
+            ]);
+            let tmp_bad = TempDir::new().unwrap();
+            assert!(
+                matches!(
+                    extract_repo_snapshot(&raw, tmp_bad.path()),
+                    Err(ArtifactError::InvalidPath(_))
+                ),
+                "extract should reject {tar_path}"
+            );
+        }
     }
 }

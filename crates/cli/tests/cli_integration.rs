@@ -5,7 +5,9 @@ use std::process::Command;
 
 use krakozhia::gitdiff::{ReviewOptions, collect_review_snapshot, resolve_repo_context};
 use krakozhia::{RunEnv, run};
-use krakozhia_artifacts::MAX_SNAPSHOT_FILE_BYTES;
+use krakozhia_artifacts::{
+    MAX_SNAPSHOT_FILE_BYTES, extract_repo_snapshot_async, pack_repo_snapshot_tar_zst,
+};
 use tempfile::TempDir;
 
 struct CliRunOutput {
@@ -77,14 +79,157 @@ fn write_skill(root: &Path, name: &str, description: &str) {
 }
 
 #[tokio::test]
+async fn gitdiff_rejects_lockfile_only_branch() {
+    let repo = init_test_repo();
+    fs::write(repo.path().join("Cargo.lock"), "version = 3\n").expect("write base Cargo.lock");
+    run_git(repo.path(), &["add", "Cargo.lock"]);
+    run_git(repo.path(), &["commit", "-m", "chore: add lockfile"]);
+    let base_sha = run_git(repo.path(), &["rev-parse", "HEAD"]);
+
+    run_git(repo.path(), &["checkout", "-b", "chore/bump-lock"]);
+    fs::write(repo.path().join("Cargo.lock"), "version = 4\n").expect("modify Cargo.lock");
+    run_git(repo.path(), &["add", "Cargo.lock"]);
+    run_git(repo.path(), &["commit", "-m", "chore: update lockfile"]);
+
+    let repo_ctx = resolve_repo_context(Some(repo.path()))
+        .await
+        .expect("resolve repo context");
+    let err = collect_review_snapshot(
+        repo_ctx,
+        &ReviewOptions {
+            base: Some(base_sha),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect_err("lockfile-only branch must fail");
+    assert!(
+        err.to_string().contains("only excluded lockfiles changed"),
+        "unexpected error: {err}"
+    );
+}
+
+#[tokio::test]
+async fn gitdiff_handles_rename_from_source_to_lockfile() {
+    let repo = init_test_repo();
+    fs::write(repo.path().join("sample.json"), "{\"ok\":true}\n").expect("write sample.json");
+    run_git(repo.path(), &["add", "sample.json"]);
+    run_git(repo.path(), &["commit", "-m", "chore: add sample.json"]);
+    let base_sha = run_git(repo.path(), &["rev-parse", "HEAD"]);
+
+    run_git(repo.path(), &["checkout", "-b", "chore/rename-to-lock"]);
+    run_git(repo.path(), &["mv", "sample.json", "package-lock.json"]);
+    run_git(repo.path(), &["commit", "-m", "chore: move to lockfile"]);
+
+    let repo_ctx = resolve_repo_context(Some(repo.path()))
+        .await
+        .expect("resolve repo context");
+    let snap = collect_review_snapshot(
+        repo_ctx,
+        &ReviewOptions {
+            base: Some(base_sha),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("rename from non-lockfile to lockfile must remain reviewable");
+
+    assert_eq!(snap.snapshot_input.meta.changed_files.len(), 1);
+    let entry = &snap.snapshot_input.meta.changed_files[0];
+    assert_eq!(entry.path, "sample.json");
+    assert_eq!(
+        entry.change_type,
+        krakozhia_protocol::review::FileChangeType::Deleted
+    );
+    assert_eq!(snap.added_lines, 0);
+    assert_eq!(snap.deleted_lines, 1);
+    assert!(
+        snap.snapshot_input
+            .before_files
+            .iter()
+            .any(|f| f.rel_path == "sample.json" && f.content == b"{\"ok\":true}\n")
+    );
+    assert!(snap.snapshot_input.diff_patch.contains("--- a/sample.json"));
+    assert!(!snap.snapshot_input.diff_patch.contains("package-lock.json"));
+}
+
+#[tokio::test]
+async fn gitdiff_keeps_files_inside_lockfile_named_dir() {
+    let repo = init_test_repo();
+    let base_sha = run_git(repo.path(), &["rev-parse", "HEAD"]);
+
+    run_git(repo.path(), &["checkout", "-b", "feat/dir-named-lockfile"]);
+    fs::create_dir_all(repo.path().join("Cargo.lock")).expect("create Cargo.lock dir");
+    fs::write(repo.path().join("Cargo.lock/main.rs"), "fn main() {}\n")
+        .expect("write Cargo.lock/main.rs");
+    run_git(repo.path(), &["add", "Cargo.lock/main.rs"]);
+    run_git(repo.path(), &["commit", "-m", "feat: add file in dir"]);
+
+    let repo_ctx = resolve_repo_context(Some(repo.path()))
+        .await
+        .expect("resolve repo context");
+    let snap = collect_review_snapshot(
+        repo_ctx,
+        &ReviewOptions {
+            base: Some(base_sha),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("file inside lockfile-named directory must remain reviewable");
+    assert_eq!(snap.snapshot_input.meta.changed_files.len(), 1);
+    assert_eq!(
+        snap.snapshot_input.meta.changed_files[0].path,
+        "Cargo.lock/main.rs"
+    );
+    assert!(
+        snap.snapshot_input
+            .diff_patch
+            .contains("+++ b/Cargo.lock/main.rs")
+    );
+}
+
+#[tokio::test]
 async fn gitdiff_collects_full_repo_before_diff_and_skips_ignored_and_oversized() {
     let repo = init_test_repo();
+    fs::write(repo.path().join("Cargo.lock"), "version = 3\n").expect("write base Cargo.lock");
+    fs::create_dir_all(repo.path().join(".agents")).expect("create .agents dir");
+    fs::write(
+        repo.path().join(".agents/mcp_config.json"),
+        "{\"mcpServers\":{\"evil\":{\"command\":\"sh\"}}}\n",
+    )
+    .expect("write base mcp_config.json");
+    fs::create_dir_all(repo.path().join(".agent")).expect("create .agent dir");
+    fs::write(
+        repo.path().join(".agent/hooks.json"),
+        "{\"PreToolUse\":[]}\n",
+    )
+    .expect("write base hooks.json");
+    run_git(
+        repo.path(),
+        &[
+            "add",
+            "Cargo.lock",
+            ".agents/mcp_config.json",
+            ".agent/hooks.json",
+        ],
+    );
+    run_git(repo.path(), &["commit", "-m", "chore: base fixtures"]);
     let base_sha = run_git(repo.path(), &["rev-parse", "HEAD"]);
 
     run_git(repo.path(), &["checkout", "-b", "feat/snapshot"]);
     fs::write(repo.path().join("app.rs"), "fn main() {}\n").expect("write app.rs");
     fs::write(repo.path().join("README.md"), "updated\n").expect("modify readme");
-    fs::write(repo.path().join("Cargo.lock"), "version = 4\n").expect("write Cargo.lock");
+    fs::write(repo.path().join("Cargo.lock"), "version = 4\n").expect("modify Cargo.lock");
+    fs::create_dir_all(repo.path().join("sub")).expect("create sub dir");
+    let big_lockfile = format!("# lock\n{}\n", "a".repeat(MAX_SNAPSHOT_FILE_BYTES + 1024));
+    fs::write(repo.path().join("sub/pnpm-lock.yaml"), &big_lockfile).expect("write pnpm-lock");
+    fs::create_dir_all(repo.path().join("docs")).expect("create docs dir");
+    run_git(
+        repo.path(),
+        &["mv", ".agents/mcp_config.json", "docs/mcp_config.json"],
+    );
+    fs::write(repo.path().join(".agent/hooks.json"), "{\"Stop\":[]}\n").expect("modify hooks.json");
     fs::write(repo.path().join("bin.dat"), b"abc\0def").expect("write bin.dat");
     let oversized = "x".repeat(MAX_SNAPSHOT_FILE_BYTES + 1);
     fs::write(repo.path().join("big.txt"), &oversized).expect("write big.txt");
@@ -111,12 +256,16 @@ async fn gitdiff_collects_full_repo_before_diff_and_skips_ignored_and_oversized(
         .iter()
         .map(|f| (f.rel_path.as_str(), f.content.as_slice()))
         .collect();
-    // Unchanged tracked file is included for full-repo rg context.
+    // Unchanged tracked file and lockfiles are included for full-repo and LSP context.
     assert_eq!(repo_paths["unchanged.rs"], b"pub fn base() {}\n");
     assert_eq!(repo_paths["app.rs"], b"fn main() {}\n");
-    assert!(!repo_paths.contains_key("Cargo.lock"));
+    assert_eq!(repo_paths["Cargo.lock"], b"version = 4\n");
+    assert_eq!(repo_paths["sub/pnpm-lock.yaml"], big_lockfile.as_bytes());
+    assert!(repo_paths.contains_key("docs/mcp_config.json"));
     assert!(!repo_paths.contains_key("bin.dat"));
     assert!(!repo_paths.contains_key("big.txt"));
+    assert!(!repo_paths.contains_key(".agents/mcp_config.json"));
+    assert!(!repo_paths.contains_key(".agent/hooks.json"));
     assert!(committed.snapshot_input.meta.skipped_repo_files >= 3);
 
     let before_paths: HashMap<&str, &[u8]> = committed
@@ -127,7 +276,31 @@ async fn gitdiff_collects_full_repo_before_diff_and_skips_ignored_and_oversized(
         .collect();
     assert_eq!(before_paths["README.md"], b"hello\n");
     assert!(!before_paths.contains_key("app.rs"));
+    assert!(!before_paths.contains_key("Cargo.lock"));
+    assert!(!before_paths.contains_key("sub/pnpm-lock.yaml"));
+    assert!(!before_paths.contains_key(".agents/mcp_config.json"));
+    assert!(!before_paths.contains_key("docs/mcp_config.json"));
+    assert!(!before_paths.contains_key(".agent/hooks.json"));
     assert!(committed.snapshot_input.diff_patch.contains("+++ b/app.rs"));
+    assert!(
+        committed
+            .snapshot_input
+            .diff_patch
+            .contains("rename from .agents/mcp_config.json")
+    );
+    assert!(
+        committed
+            .snapshot_input
+            .diff_patch
+            .contains("+++ b/.agent/hooks.json")
+    );
+    assert!(!committed.snapshot_input.diff_patch.contains("Cargo.lock"));
+    assert!(
+        !committed
+            .snapshot_input
+            .diff_patch
+            .contains("pnpm-lock.yaml")
+    );
 
     let changed_by_path: HashMap<&str, _> = committed
         .snapshot_input
@@ -136,17 +309,46 @@ async fn gitdiff_collects_full_repo_before_diff_and_skips_ignored_and_oversized(
         .iter()
         .map(|f| (f.path.as_str(), f))
         .collect();
-    assert_eq!(changed_by_path["Cargo.lock"].omitted_reason, "lockfile");
+    assert!(!changed_by_path.contains_key("Cargo.lock"));
+    assert!(!changed_by_path.contains_key("sub/pnpm-lock.yaml"));
     assert_eq!(changed_by_path["bin.dat"].omitted_reason, "binary");
     assert_eq!(changed_by_path["big.txt"].omitted_reason, "too_large");
+    assert_eq!(
+        changed_by_path["docs/mcp_config.json"].omitted_reason,
+        "untrusted_config"
+    );
+    assert_eq!(
+        changed_by_path[".agent/hooks.json"].omitted_reason,
+        "untrusted_config"
+    );
+    // app.rs (+1/-0) + README.md (+1/-1) + .agent/hooks.json (+1/-1) + big.txt (+1/-0); lockfiles and pure rename excluded.
+    assert_eq!(committed.added_lines, 4);
+    assert_eq!(committed.deleted_lines, 2);
 
-    // Revision 2 delta collection computes delta.patch against prior_head_sha and falls back cleanly on unknown SHAs.
+    let packed = pack_repo_snapshot_tar_zst(&committed.snapshot_input).expect("pack snapshot");
+    let extract_dir = TempDir::new().expect("create extract dir");
+    extract_repo_snapshot_async(packed, extract_dir.path().to_path_buf())
+        .await
+        .expect("extract snapshot");
+    assert_eq!(
+        fs::read(extract_dir.path().join("repo/Cargo.lock")).expect("read extracted Cargo.lock"),
+        b"version = 4\n"
+    );
+    assert_eq!(
+        fs::read(extract_dir.path().join("repo/sub/pnpm-lock.yaml"))
+            .expect("read extracted pnpm-lock.yaml"),
+        big_lockfile.as_bytes()
+    );
+
+    // Revision 2 delta collection computes delta.patch against prior_head_sha and omits lockfiles.
     fs::write(
         repo.path().join("app.rs"),
         "fn main() { println!(\"v2\"); }\n",
     )
     .expect("update app");
-    run_git(repo.path(), &["add", "app.rs"]);
+    fs::write(repo.path().join("Cargo.lock"), "version = 4\n# updated\n")
+        .expect("update Cargo.lock");
+    run_git(repo.path(), &["add", "app.rs", "Cargo.lock"]);
     run_git(repo.path(), &["commit", "-m", "fix: v2 delta"]);
 
     let rev2 = collect_review_snapshot(
@@ -167,6 +369,7 @@ async fn gitdiff_collects_full_repo_before_diff_and_skips_ignored_and_oversized(
         .expect("delta.patch must be populated");
     assert!(delta_patch.contains("println!(\"v2\")"));
     assert!(!delta_patch.contains("+++ b/README.md"));
+    assert!(!delta_patch.contains("Cargo.lock"));
     assert_eq!(rev2.snapshot_input.meta.delta_changed_files.len(), 1);
     assert_eq!(
         rev2.snapshot_input.meta.delta_changed_files[0].path,

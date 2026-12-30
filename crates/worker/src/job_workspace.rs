@@ -269,7 +269,7 @@ pub async fn materialize_repo_job(
         } else {
             active_meta_files
                 .iter()
-                .filter(|f| !matches!(f.omitted_reason.trim(), "lockfile" | "binary" | "submodule"))
+                .filter(|f| !matches!(f.omitted_reason.trim(), "binary" | "submodule"))
                 .map(|f| f.path.clone())
                 .collect()
         };

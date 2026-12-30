@@ -170,7 +170,7 @@ pub struct RevisionChangedFile {
     pub added_lines: i32,
     #[serde(default, skip_serializing_if = "is_zero_i32")]
     pub deleted_lines: i32,
-    /// Reason file contents were omitted (`lockfile`, `binary`, `too_large`, or `submodule`).
+    /// Reason file contents were omitted (`binary`, `too_large`, `submodule`, or `untrusted_config`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub omitted_reason: String,
 }

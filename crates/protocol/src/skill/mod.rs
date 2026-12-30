@@ -29,7 +29,7 @@ const MAX_SKILL_NAME_LEN: usize = 128;
 const MAX_SKILL_LENS_LEN: usize = 64;
 const MAX_SKILL_FRONTMATTER_BYTES: usize = 64 * 1024;
 
-const REVIEW_LOCKFILES: &[&str] = &[
+pub const REVIEW_LOCKFILES: &[&str] = &[
     "Cargo.lock",
     "go.sum",
     "package-lock.json",
@@ -142,6 +142,29 @@ pub fn is_review_lockfile(path: &str) -> bool {
     let trimmed = path.trim().trim_end_matches(['/', '\\']);
     let base = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
     REVIEW_LOCKFILES.contains(&base)
+}
+
+/// Reports whether `path` is an Antigravity harness configuration file forbidden in untrusted snapshots.
+pub fn is_untrusted_agent_config_path(path: &str) -> bool {
+    let mut segments = path.trim().split(['/', '\\']).filter(|seg| !seg.is_empty());
+    let Some(last) = segments.next_back() else {
+        return false;
+    };
+    let is_config_file = last.eq_ignore_ascii_case("mcp_config.json")
+        || last.eq_ignore_ascii_case("hooks.json")
+        || last.eq_ignore_ascii_case("plugins.json")
+        || last.eq_ignore_ascii_case("plugin.json")
+        || last.eq_ignore_ascii_case("skills.json")
+        || last.eq_ignore_ascii_case("rules.json");
+    if !is_config_file {
+        return false;
+    }
+    segments.any(|seg| {
+        seg.eq_ignore_ascii_case(".agents")
+            || seg.eq_ignore_ascii_case(".agent")
+            || seg.eq_ignore_ascii_case("_agents")
+            || seg.eq_ignore_ascii_case("_agent")
+    })
 }
 
 /// Validates that `GLOBAL_RULES.md` is valid UTF-8 and within `MAX_GLOBAL_RULES_BYTES`.
@@ -392,5 +415,37 @@ mod tests {
         let oversized_rules = vec![b'r'; MAX_GLOBAL_RULES_BYTES + 1];
         assert!(validate_global_rules(&oversized_rules).is_err());
         assert!(validate_global_rules(&[0xff, 0xfe]).is_err());
+    }
+
+    #[test]
+    fn untrusted_agent_config_paths_match_only_harness_configs() {
+        let cases = [
+            (".agents/mcp_config.json", true),
+            (".agent/hooks.json", true),
+            ("_agents/plugins.json", true),
+            ("_agent/plugins/foo/plugin.json", true),
+            (".agents/skills.json", true),
+            (".agent/rules.json", true),
+            ("nested/_agents/skills.json", true),
+            ("nested/dir/.agents/plugins/foo/mcp_config.json", true),
+            ("UPPER/.AGENTS/MCP_CONFIG.JSON", true),
+            (".agents\\hooks.json", true),
+            ("AGENTS.md", false),
+            (".agents/skills/demo/SKILL.md", false),
+            (".agents/rules/style.md", false),
+            ("hooks.json", false),
+            ("skills.json", false),
+            ("config/rules.json", false),
+            ("src/mcp_config.json", false),
+            ("config/plugin.json", false),
+            (".agents", false),
+        ];
+        for (path, want) in cases {
+            assert_eq!(
+                is_untrusted_agent_config_path(path),
+                want,
+                "unexpected result for path {path:?}"
+            );
+        }
     }
 }
