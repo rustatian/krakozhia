@@ -160,46 +160,146 @@ pub(super) async fn run_cargo_clippy(
     }
 }
 
+struct AsyncTempDir(Option<tempfile::TempDir>);
+
+impl AsyncTempDir {
+    fn path(&self) -> &Path {
+        self.0.as_ref().expect("temp dir still owned").path()
+    }
+
+    fn take(&mut self) -> Option<tempfile::TempDir> {
+        self.0.take()
+    }
+
+    async fn cleanup(mut self) {
+        if let Some(dir) = self.0.take() {
+            let _ = tokio::task::spawn_blocking(move || drop(dir)).await;
+        }
+    }
+}
+
+impl Drop for AsyncTempDir {
+    fn drop(&mut self) {
+        if let Some(dir) = self.0.take() {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn_blocking(move || drop(dir));
+            } else {
+                drop(dir);
+            }
+        }
+    }
+}
+
+struct GolangciReportOutcome {
+    diagnostics: Vec<StaticDiagnostic>,
+    warning: Option<String>,
+}
+
+struct GoCheckBins<'a> {
+    golangci_bin: &'a str,
+    go_bin: &'a str,
+    temp_root: &'a Path,
+}
+
 pub(super) async fn run_go_checks(
     ctx: &RunnerContext<'_>,
     project_root: &Path,
     out: &mut Vec<StaticDiagnostic>,
     warnings: &mut Vec<String>,
 ) {
+    let temp_root = std::env::temp_dir();
+    let bins = GoCheckBins {
+        golangci_bin: "golangci-lint",
+        go_bin: "go",
+        temp_root: &temp_root,
+    };
+    run_go_checks_with_bins(ctx, project_root, &bins, out, warnings).await;
+}
+
+async fn run_go_checks_with_bins(
+    ctx: &RunnerContext<'_>,
+    project_root: &Path,
+    bins: &GoCheckBins<'_>,
+    out: &mut Vec<StaticDiagnostic>,
+    warnings: &mut Vec<String>,
+) {
     let envs = ctx.cfg.go_env();
+    let temp_root = bins.temp_root.to_path_buf();
+    let mut report_dir = match tokio::task::spawn_blocking(move || {
+        tempfile::Builder::new()
+            .prefix("krakozhia-golangci-")
+            .tempdir_in(&temp_root)
+    })
+    .await
+    {
+        Ok(Ok(dir)) => AsyncTempDir(Some(dir)),
+        Ok(Err(err)) => {
+            warnings.push(format!(
+                "failed to create temp dir for golangci-lint report: {err}"
+            ));
+            return;
+        }
+        Err(err) => {
+            warnings.push(format!(
+                "failed to create temp dir for golangci-lint report: {err}"
+            ));
+            return;
+        }
+    };
+    let report_path = report_dir.path().join("report.json");
     let lint_args = vec![
         "run".to_string(),
         "--output.json.path".to_string(),
-        "stdout".to_string(),
+        report_path.to_string_lossy().into_owned(),
+        "--output.text.path=".to_string(),
         "--show-stats=false".to_string(),
     ];
     match exec_optional(
-        "golangci-lint",
+        bins.golangci_bin,
         &lint_args,
         project_root,
         &envs,
         ctx.cfg.diagnostic_timeout,
-        OutputCapture::Stdout,
+        OutputCapture::Stderr,
         warnings,
     )
     .await
     {
         ExecResult::Ran(output) => {
-            if output.stdout_truncated {
-                warnings.push("golangci-lint output truncated at 8 MiB".to_string());
-            }
-            ctx.parse_project_stdout(
-                project_root,
-                output.stdout,
-                parsers::parse_golangci_lint_json,
-                out,
-            )
+            let owned_dir = report_dir.take();
+            let base_dir = project_root.to_path_buf();
+            let repo_dir = ctx.repo_dir.to_path_buf();
+            let canon_repo = ctx.canon_repo.map(Path::to_path_buf);
+            let outcome = tokio::task::spawn_blocking(move || {
+                let res = read_golangci_report(
+                    &report_path,
+                    &output,
+                    &base_dir,
+                    &repo_dir,
+                    canon_repo.as_deref(),
+                    MAX_DIAG_STDOUT_BYTES,
+                );
+                drop(owned_dir);
+                res
+            })
             .await;
+            match outcome {
+                Ok(parsed) => {
+                    out.extend(parsed.diagnostics);
+                    if let Some(warning) = parsed.warning {
+                        warnings.push(warning);
+                    }
+                }
+                Err(err) => {
+                    warnings.push(format!("failed to read golangci-lint JSON report: {err}"));
+                }
+            }
         }
         ExecResult::NotFound => {
+            report_dir.cleanup().await;
             let vet_args = vec!["vet".to_string(), "-json".to_string(), "./...".to_string()];
             if let ExecResult::Ran(output) = exec_optional(
-                "go",
+                bins.go_bin,
                 &vet_args,
                 project_root,
                 &envs,
@@ -221,7 +321,83 @@ pub(super) async fn run_go_checks(
                 .await;
             }
         }
-        ExecResult::OtherFailure => {}
+        ExecResult::OtherFailure => {
+            report_dir.cleanup().await;
+        }
+    }
+}
+
+fn read_golangci_report(
+    report_path: &Path,
+    output: &CommandOutput,
+    base_dir: &Path,
+    repo_dir: &Path,
+    canon_repo: Option<&Path>,
+    max_bytes: usize,
+) -> GolangciReportOutcome {
+    use std::io::Read as _;
+
+    let file = match std::fs::File::open(report_path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let warning = match output.exit_code {
+                Some(code) if code != 0 => {
+                    let stderr_text = String::from_utf8_lossy(&output.stderr);
+                    let detail = stderr_text
+                        .lines()
+                        .map(str::trim)
+                        .find(|line| !line.is_empty())
+                        .map(|line| krakozhia_protocol::sanitize_inline(line, Some(200)))
+                        .unwrap_or_default();
+                    if detail.is_empty() {
+                        Some(format!(
+                            "golangci-lint exited with status {code} without writing JSON report"
+                        ))
+                    } else {
+                        Some(format!(
+                            "golangci-lint exited with status {code} without writing JSON report: {detail}"
+                        ))
+                    }
+                }
+                Some(_) | None => None,
+            };
+            return GolangciReportOutcome {
+                diagnostics: Vec::new(),
+                warning,
+            };
+        }
+        Err(err) => {
+            return GolangciReportOutcome {
+                diagnostics: Vec::new(),
+                warning: Some(format!("failed to read golangci-lint JSON report: {err}")),
+            };
+        }
+    };
+
+    let limit = (max_bytes as u64).saturating_add(1);
+    let mut bytes = Vec::new();
+    if let Err(err) = file.take(limit).read_to_end(&mut bytes) {
+        return GolangciReportOutcome {
+            diagnostics: Vec::new(),
+            warning: Some(format!("failed to read golangci-lint JSON report: {err}")),
+        };
+    }
+    if bytes.len() > max_bytes {
+        return GolangciReportOutcome {
+            diagnostics: Vec::new(),
+            warning: Some("golangci-lint output truncated at 8 MiB".to_string()),
+        };
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    match parsers::parse_golangci_lint_json(&text, base_dir, repo_dir, canon_repo) {
+        Ok(diagnostics) => GolangciReportOutcome {
+            diagnostics,
+            warning: None,
+        },
+        Err(err) => GolangciReportOutcome {
+            diagnostics: Vec::new(),
+            warning: Some(format!("golangci-lint JSON parse failed: {err}")),
+        },
     }
 }
 
@@ -680,6 +856,392 @@ mod tests {
             assert_eq!(output.stderr, expected_stderr);
             assert!(!output.stdout_truncated);
             assert!(!output.stderr_truncated);
+        }
+    }
+
+    fn write_exec_script(dir: &Path, name: &str, body: &str) -> String {
+        let path = dir.join(name);
+        fs::write(&path, body).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        path.to_str().unwrap().to_string()
+    }
+
+    #[tokio::test]
+    async fn run_go_checks_with_bins_isolates_report_and_warns_on_failures() {
+        struct GoCheckCase<'a> {
+            name: &'a str,
+            gl_bin: &'a str,
+            go_bin: &'a str,
+            expected_len: usize,
+            expected_tool: Option<&'a str>,
+            expected_warn: Option<&'a str>,
+            forbidden_warn: Option<&'a str>,
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        let report_temp_root = tmp.path().join("report-tmp");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&report_temp_root).unwrap();
+        let cfg = LspConfig::from_lookup(|_| None).unwrap();
+        let ctx = RunnerContext {
+            cfg: &cfg,
+            repo_dir: &repo,
+            canon_repo: None,
+        };
+
+        let missing_bin = tmp.path().join("does-not-exist-golangci");
+        let missing_bin = missing_bin.to_str().unwrap();
+
+        let valid_args_file = tmp.path().join("valid-args.txt");
+        let valid_gl = write_exec_script(
+            tmp.path(),
+            "gl-valid.sh",
+            &format!(
+                "#!/bin/sh\n\
+                 printf '%s\\n' \"$@\" > '{}'\n\
+                 out=''\n\
+                 while [ $# -gt 0 ]; do\n\
+                   if [ \"$1\" = '--output.json.path' ]; then out=\"$2\"; shift 2; continue; fi\n\
+                   shift\n\
+                 done\n\
+                 printf 'main.go:1:1: text noise on stdout\\n'\n\
+                 printf '%s' '{{\"Issues\":[{{\"FromLinter\":\"govet\",\"Text\":\"bad fmt\",\"Severity\":\"\",\"Pos\":{{\"Filename\":\"./main.go\",\"Line\":7,\"Column\":14}}}}]}}' > \"$out\"\n\
+                 exit 1\n",
+                valid_args_file.display()
+            ),
+        );
+        let invalid_gl = write_exec_script(
+            tmp.path(),
+            "gl-invalid.sh",
+            "#!/bin/sh\n\
+             out=''\n\
+             while [ $# -gt 0 ]; do\n\
+               if [ \"$1\" = '--output.json.path' ]; then out=\"$2\"; shift 2; continue; fi\n\
+               shift\n\
+             done\n\
+             printf 'not valid json\\n' > \"$out\"\n\
+             exit 1\n",
+        );
+        let exit3_gl = write_exec_script(
+            tmp.path(),
+            "gl-exit3.sh",
+            "#!/bin/sh\n\
+             printf '\\nconfig load error: unknown key\\nsecond line\\n' >&2\n\
+             exit 3\n",
+        );
+        let mock_go = write_exec_script(
+            tmp.path(),
+            "mock-go.sh",
+            &format!(
+                "#!/bin/sh\n\
+                 printf '%s' '{{\"example.com/p\":{{\"printf\":[{{\"posn\":\"{}/main.go:3:9\",\"message\":\"bad printf\"}}]}}}}'\n",
+                repo.display()
+            ),
+        );
+
+        let mut diags = Vec::new();
+        let mut warnings = Vec::new();
+        let valid_bins = GoCheckBins {
+            golangci_bin: &valid_gl,
+            go_bin: missing_bin,
+            temp_root: &report_temp_root,
+        };
+        run_go_checks_with_bins(&ctx, &repo, &valid_bins, &mut diags, &mut warnings).await;
+        let recorded_args = fs::read_to_string(&valid_args_file).unwrap();
+        assert!(recorded_args.contains("--output.text.path=\n"));
+        assert!(recorded_args.contains("--output.json.path\n"));
+        assert!(
+            fs::read_dir(&report_temp_root).unwrap().next().is_none(),
+            "temp report dir was not removed after valid run"
+        );
+        assert_eq!(diags.len(), 1);
+        assert_eq!(diags[0].tool, "golangci-lint");
+        assert_eq!(diags[0].path, "main.go");
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+
+        let cases = [
+            GoCheckCase {
+                name: "invalid json",
+                gl_bin: invalid_gl.as_str(),
+                go_bin: missing_bin,
+                expected_len: 0,
+                expected_tool: None,
+                expected_warn: Some("golangci-lint JSON parse failed"),
+                forbidden_warn: Some("truncated"),
+            },
+            GoCheckCase {
+                name: "exit 3 without report",
+                gl_bin: exit3_gl.as_str(),
+                go_bin: missing_bin,
+                expected_len: 0,
+                expected_tool: None,
+                expected_warn: Some(
+                    "golangci-lint exited with status 3 without writing JSON report: config load error: unknown key",
+                ),
+                forbidden_warn: None,
+            },
+            GoCheckCase {
+                name: "missing golangci falls back to go vet",
+                gl_bin: missing_bin,
+                go_bin: mock_go.as_str(),
+                expected_len: 1,
+                expected_tool: Some("go-vet"),
+                expected_warn: Some("is not installed"),
+                forbidden_warn: None,
+            },
+        ];
+
+        for case in cases {
+            let mut diags = Vec::new();
+            let mut warnings = Vec::new();
+            let bins = GoCheckBins {
+                golangci_bin: case.gl_bin,
+                go_bin: case.go_bin,
+                temp_root: &report_temp_root,
+            };
+            run_go_checks_with_bins(&ctx, &repo, &bins, &mut diags, &mut warnings).await;
+            assert!(
+                fs::read_dir(&report_temp_root).unwrap().next().is_none(),
+                "case {}: temp report dir was not removed",
+                case.name
+            );
+            assert_eq!(
+                diags.len(),
+                case.expected_len,
+                "case {}: {diags:?}",
+                case.name
+            );
+            if let Some(tool) = case.expected_tool {
+                assert_eq!(diags[0].tool, tool, "case {}", case.name);
+            }
+            if let Some(needle) = case.expected_warn {
+                assert!(
+                    warnings.iter().any(|w| w.contains(needle)),
+                    "case {}: expected warning containing {needle:?}, got {warnings:?}",
+                    case.name
+                );
+            }
+            if let Some(needle) = case.forbidden_warn {
+                assert!(
+                    warnings.iter().all(|w| !w.contains(needle)),
+                    "case {}: unexpected warning containing {needle:?} in {warnings:?}",
+                    case.name
+                );
+            }
+        }
+
+        // Verify timeout cleanup removes the temp directory on OtherFailure without startup races.
+        let slow_gl = write_exec_script(tmp.path(), "gl-slow.sh", "#!/bin/sh\nsleep 5\n");
+        let mut short_cfg = LspConfig::from_lookup(|_| None).unwrap();
+        short_cfg.diagnostic_timeout = Duration::from_millis(200);
+        let short_ctx = RunnerContext {
+            cfg: &short_cfg,
+            repo_dir: &repo,
+            canon_repo: None,
+        };
+        let mut diags = Vec::new();
+        let mut warnings = Vec::new();
+        let timeout_bins = GoCheckBins {
+            golangci_bin: &slow_gl,
+            go_bin: missing_bin,
+            temp_root: &report_temp_root,
+        };
+        run_go_checks_with_bins(&short_ctx, &repo, &timeout_bins, &mut diags, &mut warnings).await;
+        assert!(diags.is_empty());
+        assert!(
+            warnings.iter().any(|w| w.contains("timed out")),
+            "expected timeout warning, got {warnings:?}"
+        );
+        assert!(
+            fs::read_dir(&report_temp_root).unwrap().next().is_none(),
+            "timeout temp report dir was not removed"
+        );
+    }
+
+    #[test]
+    fn async_temp_dir_drop_removes_dir_inside_and_outside_tokio_runtime() {
+        let outside_dir = tempfile::Builder::new()
+            .prefix("krakozhia-drop-sync-")
+            .tempdir()
+            .unwrap();
+        let outside_path = outside_dir.path().to_path_buf();
+        assert!(outside_path.exists());
+        drop(AsyncTempDir(Some(outside_dir)));
+        assert!(!outside_path.exists());
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let inside_path = rt.block_on(async {
+            let inside_dir = tempfile::Builder::new()
+                .prefix("krakozhia-drop-async-")
+                .tempdir()
+                .unwrap();
+            let path = inside_dir.path().to_path_buf();
+            assert!(path.exists());
+            drop(AsyncTempDir(Some(inside_dir)));
+            path
+        });
+        rt.shutdown_timeout(Duration::from_secs(5));
+        assert!(!inside_path.exists());
+    }
+
+    #[test]
+    fn read_golangci_report_handles_missing_errors_limits_and_stderr() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+
+        let missing_path = tmp.path().join("missing.json");
+        let dir_path = tmp.path().join("report-dir");
+        fs::create_dir_all(&dir_path).unwrap();
+
+        let valid_json = r#"{"Issues":[{"FromLinter":"govet","Text":"bad fmt","Severity":"","Pos":{"Filename":"./main.go","Line":7,"Column":14}}]}"#;
+        let fit_path = tmp.path().join("fit.json");
+        fs::write(&fit_path, valid_json).unwrap();
+
+        let overflow_path = tmp.path().join("overflow.json");
+        fs::write(&overflow_path, format!("{valid_json} ")).unwrap();
+
+        let long_utf8_stderr = "é".repeat(210);
+        let expected_long_warn = format!(
+            "golangci-lint exited with status 3 without writing JSON report: {}...",
+            "é".repeat(98)
+        );
+
+        let make_output = |exit_code: Option<i32>, stderr: &str| CommandOutput {
+            exit_code,
+            timed_out: false,
+            stdout: Vec::new(),
+            stdout_truncated: false,
+            stdout_discard_limit_hit: false,
+            stderr: stderr.as_bytes().to_vec(),
+            stderr_truncated: false,
+            stderr_discard_limit_hit: false,
+        };
+
+        struct ReportCase<'a> {
+            name: &'a str,
+            path: &'a Path,
+            exit_code: Option<i32>,
+            stderr: &'a str,
+            max_bytes: usize,
+            expected_len: usize,
+            expected_warn: Option<&'a str>,
+            warn_is_prefix: bool,
+        }
+
+        let cases = [
+            ReportCase {
+                name: "exit 0 missing file",
+                path: &missing_path,
+                exit_code: Some(0),
+                stderr: "ignored",
+                max_bytes: 1024,
+                expected_len: 0,
+                expected_warn: None,
+                warn_is_prefix: false,
+            },
+            ReportCase {
+                name: "signal missing file",
+                path: &missing_path,
+                exit_code: None,
+                stderr: "ignored",
+                max_bytes: 1024,
+                expected_len: 0,
+                expected_warn: None,
+                warn_is_prefix: false,
+            },
+            ReportCase {
+                name: "exit 3 empty whitespace stderr",
+                path: &missing_path,
+                exit_code: Some(3),
+                stderr: "  \n\t \n",
+                max_bytes: 1024,
+                expected_len: 0,
+                expected_warn: Some(
+                    "golangci-lint exited with status 3 without writing JSON report",
+                ),
+                warn_is_prefix: false,
+            },
+            ReportCase {
+                name: "exit 3 multibyte utf8 stderr truncated",
+                path: &missing_path,
+                exit_code: Some(3),
+                stderr: &long_utf8_stderr,
+                max_bytes: 1024,
+                expected_len: 0,
+                expected_warn: Some(&expected_long_warn),
+                warn_is_prefix: false,
+            },
+            ReportCase {
+                name: "directory instead of report file",
+                path: &dir_path,
+                exit_code: Some(1),
+                stderr: "",
+                max_bytes: 1024,
+                expected_len: 0,
+                expected_warn: Some("failed to read golangci-lint JSON report:"),
+                warn_is_prefix: true,
+            },
+            ReportCase {
+                name: "exact fit report",
+                path: &fit_path,
+                exit_code: Some(1),
+                stderr: "",
+                max_bytes: valid_json.len(),
+                expected_len: 1,
+                expected_warn: None,
+                warn_is_prefix: false,
+            },
+            ReportCase {
+                name: "overflow by one byte",
+                path: &overflow_path,
+                exit_code: Some(1),
+                stderr: "",
+                max_bytes: valid_json.len(),
+                expected_len: 0,
+                expected_warn: Some("golangci-lint output truncated at 8 MiB"),
+                warn_is_prefix: false,
+            },
+        ];
+
+        for case in cases {
+            let output = make_output(case.exit_code, case.stderr);
+            let outcome =
+                read_golangci_report(case.path, &output, &repo, &repo, None, case.max_bytes);
+            assert_eq!(
+                outcome.diagnostics.len(),
+                case.expected_len,
+                "case {}",
+                case.name
+            );
+            match (case.expected_warn, case.warn_is_prefix) {
+                (None, _) => assert!(
+                    outcome.warning.is_none(),
+                    "case {}: {:?}",
+                    case.name,
+                    outcome.warning
+                ),
+                (Some(expected), false) => {
+                    assert_eq!(
+                        outcome.warning.as_deref(),
+                        Some(expected),
+                        "case {}",
+                        case.name
+                    );
+                }
+                (Some(prefix), true) => {
+                    let actual = outcome.warning.as_deref().unwrap_or("");
+                    assert!(
+                        actual.starts_with(prefix),
+                        "case {}: got {actual:?}",
+                        case.name
+                    );
+                }
+            }
         }
     }
 }

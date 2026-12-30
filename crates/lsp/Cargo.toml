@@ -14,6 +14,7 @@ rmcp.workspace = true
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "process"] }
 tokio-util.workspace = true
@@ -28,7 +29,6 @@ libc.workspace = true
 
 [dev-dependencies]
 reqwest = { workspace = true, features = ["rustls"] }
-tempfile.workspace = true
 
 [lints]
 workspace = true
