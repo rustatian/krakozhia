@@ -108,9 +108,13 @@ async fn metrics_middleware(State(state): State<AppState>, req: Request, next: N
 }
 
 async fn handle_healthz(State(state): State<AppState>) -> (StatusCode, Json<HealthResponse>) {
-    let cache_dir = &state.manager.config().cache_dir;
-    let writable = create_dir_all_private(cache_dir).is_ok() && is_dir_writable(cache_dir);
-    let disk_usage_pct = state.manager.cache_disk_usage_pct();
+    let cache_dir = state.manager.config().cache_dir.clone();
+    let writable = tokio::task::spawn_blocking(move || {
+        create_dir_all_private(&cache_dir).is_ok() && is_dir_writable(&cache_dir)
+    })
+    .await
+    .unwrap_or(false);
+    let disk_usage_pct = state.manager.cache_disk_usage_pct().await;
     if writable {
         (
             StatusCode::OK,
@@ -133,8 +137,10 @@ async fn handle_healthz(State(state): State<AppState>) -> (StatusCode, Json<Heal
 }
 
 async fn handle_metrics(State(state): State<AppState>) -> Response {
-    let (workspaces, servers) = state.manager.runtime_counts().await;
-    let body = state.metrics.render(workspaces, servers);
+    let counts = state.manager.runtime_counts().await;
+    let body = state
+        .metrics
+        .render(counts.active_workspaces, counts.running_servers);
     (
         StatusCode::OK,
         [(

@@ -155,14 +155,15 @@ mod tests {
             tool: "oxlint".to_string(),
             severity: StaticDiagnosticSeverity::Warning,
             path: "src/app.ts".to_string(),
-            message: "unused value".to_string(),
+            message: "unused line and code text".to_string(),
             ..Default::default()
         };
-        let encoded_diag = serde_json::to_string(&minimal_diag).unwrap();
+        let encoded_diag = serde_json::to_value(&minimal_diag).unwrap();
+        let diag_obj = encoded_diag.as_object().unwrap();
         for omitted in ["line", "column", "code"] {
-            assert!(!encoded_diag.contains(omitted), "{encoded_diag}");
+            assert!(diag_obj.get(omitted).is_none(), "{encoded_diag}");
         }
-        let decoded_diag: StaticDiagnostic = serde_json::from_str(&encoded_diag).unwrap();
+        let decoded_diag: StaticDiagnostic = serde_json::from_value(encoded_diag).unwrap();
         assert_eq!(decoded_diag, minimal_diag);
 
         let minimal_status = LspServerStatus {
@@ -171,10 +172,13 @@ mod tests {
             state: LspServerState::Ready,
             ..Default::default()
         };
-        let encoded_status = serde_json::to_string(&minimal_status).unwrap();
+        let encoded_status = serde_json::to_value(&minimal_status).unwrap();
+        let status_obj = encoded_status.as_object().unwrap();
         for omitted in ["root_rel_path", "detail"] {
-            assert!(!encoded_status.contains(omitted), "{encoded_status}");
+            assert!(status_obj.get(omitted).is_none(), "{encoded_status}");
         }
+        let decoded_status: LspServerStatus = serde_json::from_value(encoded_status).unwrap();
+        assert_eq!(decoded_status, minimal_status);
 
         let req = LspWorkspacePrepareRequest {
             review_id: "rev_123".to_string(),
@@ -182,11 +186,23 @@ mod tests {
             snapshot_key: "reviews/rev_123/rev-1-abc.tar.zst".to_string(),
             ..Default::default()
         };
-        let encoded_req = serde_json::to_string(&req).unwrap();
-        assert!(!encoded_req.contains("changed_files"));
-        assert!(!encoded_req.contains("languages"));
-        let decoded_req: LspWorkspacePrepareRequest = serde_json::from_str(&encoded_req).unwrap();
+        let encoded_req = serde_json::to_value(&req).unwrap();
+        let req_obj = encoded_req.as_object().unwrap();
+        assert!(req_obj.get("changed_files").is_none());
+        assert!(req_obj.get("languages").is_none());
+        let decoded_req: LspWorkspacePrepareRequest = serde_json::from_value(encoded_req).unwrap();
         assert_eq!(decoded_req, req);
+
+        let minimal_resp: LspWorkspacePrepareResponse = serde_json::from_value(serde_json::json!({
+            "workspace_id": "rev_123",
+            "revision": 1,
+        }))
+        .unwrap();
+        assert!(minimal_resp.active_lsps.is_empty());
+        assert!(minimal_resp.warnings.is_empty());
+        assert!(minimal_resp.diagnostics.is_empty());
+        assert_eq!(minimal_resp.total_diagnostics, 0);
+        assert!(!minimal_resp.diagnostics_truncated);
 
         let resp = LspWorkspacePrepareResponse {
             workspace_id: "rev_123".to_string(),
@@ -211,18 +227,24 @@ mod tests {
             total_diagnostics: 1,
             diagnostics_truncated: false,
         };
-        let encoded_resp = serde_json::to_string(&resp).unwrap();
-        assert!(!encoded_resp.contains("diagnostics_truncated"));
+        let encoded_resp = serde_json::to_value(&resp).unwrap();
+        assert!(
+            encoded_resp
+                .as_object()
+                .unwrap()
+                .get("diagnostics_truncated")
+                .is_none()
+        );
         let decoded_resp: LspWorkspacePrepareResponse =
-            serde_json::from_str(&encoded_resp).unwrap();
+            serde_json::from_value(encoded_resp).unwrap();
         assert_eq!(decoded_resp, resp);
 
         let delete_resp = LspWorkspaceDeleteResponse {
             workspace_id: "rev_123".to_string(),
             removed: true,
         };
-        let encoded_del = serde_json::to_string(&delete_resp).unwrap();
-        let decoded_del: LspWorkspaceDeleteResponse = serde_json::from_str(&encoded_del).unwrap();
+        let encoded_del = serde_json::to_value(&delete_resp).unwrap();
+        let decoded_del: LspWorkspaceDeleteResponse = serde_json::from_value(encoded_del).unwrap();
         assert_eq!(decoded_del, delete_resp);
     }
 }

@@ -28,6 +28,7 @@ async fn main() -> Result<()> {
     let version = env!("CARGO_PKG_VERSION").to_string();
     let metrics = Arc::new(MetricsRegistry::new());
     let manager = WorkspaceManager::new(artifacts, cfg.clone(), Arc::clone(&metrics));
+    manager.load_existing_workspaces().await;
 
     let reaper_task = tokio::spawn(idle_reaper_loop(manager.clone(), shutdown.clone()));
     let router = build_router_with_shutdown(manager.clone(), metrics, version, shutdown.clone());

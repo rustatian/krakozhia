@@ -1,6 +1,7 @@
 //! Environment configuration for `krakozhia-lsp`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::time::Duration;
 
 use crate::error::LspServiceError;
@@ -75,49 +76,49 @@ impl LspConfig {
             non_empty(lookup("KRAKOZHIA_LSP_CACHE_DIR"))
                 .unwrap_or_else(|| DEFAULT_CACHE_DIR.to_string()),
         );
-        let max_jobs = parse_bounded_usize(
+        let max_jobs = parse_bounded(
             &mut lookup,
             "KRAKOZHIA_LSP_MAX_JOBS",
             DEFAULT_MAX_JOBS,
             1,
             64,
         )?;
-        let idle_timeout = Duration::from_secs(parse_bounded_u64(
+        let idle_timeout = Duration::from_secs(parse_bounded(
             &mut lookup,
             "KRAKOZHIA_LSP_IDLE_TIMEOUT_SECS",
             DEFAULT_IDLE_TIMEOUT_SECS,
             1,
             86_400,
         )?);
-        let warm_timeout = Duration::from_secs(parse_bounded_u64(
+        let warm_timeout = Duration::from_secs(parse_bounded(
             &mut lookup,
             "KRAKOZHIA_LSP_WARM_TIMEOUT_SECS",
             DEFAULT_WARM_TIMEOUT_SECS,
             1,
             600,
         )?);
-        let request_timeout = Duration::from_secs(parse_bounded_u64(
+        let request_timeout = Duration::from_secs(parse_bounded(
             &mut lookup,
             "KRAKOZHIA_LSP_REQUEST_TIMEOUT_SECS",
             DEFAULT_REQUEST_TIMEOUT_SECS,
             1,
             300,
         )?);
-        let diagnostic_timeout = Duration::from_secs(parse_bounded_u64(
+        let diagnostic_timeout = Duration::from_secs(parse_bounded(
             &mut lookup,
             "KRAKOZHIA_LSP_DIAGNOSTIC_TIMEOUT_SECS",
             DEFAULT_DIAGNOSTIC_TIMEOUT_SECS,
             1,
             1800,
         )?);
-        let lru_high_water_pct = parse_bounded_u64(
+        let lru_high_water_pct = parse_bounded(
             &mut lookup,
             "KRAKOZHIA_LSP_LRU_HIGH_WATER_PCT",
             DEFAULT_LRU_HIGH_WATER_PCT,
             1,
             99,
         )?;
-        let max_workspaces = parse_bounded_usize(
+        let max_workspaces = parse_bounded(
             &mut lookup,
             "KRAKOZHIA_LSP_MAX_WORKSPACES",
             DEFAULT_MAX_WORKSPACES,
@@ -209,6 +210,48 @@ impl LspConfig {
     pub fn kubeconform_cache_dir(&self) -> PathBuf {
         self.cache_dir.join("kubeconform")
     }
+
+    /// Returns shared Cargo cache and job-cap environment variables for `ws_dir`.
+    pub(crate) fn cargo_env(&self, ws_dir: &Path) -> Vec<(String, String)> {
+        vec![
+            (
+                "CARGO_HOME".to_string(),
+                self.cargo_home_dir().to_string_lossy().into_owned(),
+            ),
+            (
+                "CARGO_TARGET_DIR".to_string(),
+                ws_dir.join("target").to_string_lossy().into_owned(),
+            ),
+            ("CARGO_BUILD_JOBS".to_string(), self.max_jobs.to_string()),
+        ]
+    }
+
+    /// Returns shared Go cache and concurrency-cap environment variables.
+    pub(crate) fn go_env(&self) -> Vec<(String, String)> {
+        vec![
+            (
+                "GOMODCACHE".to_string(),
+                self.gomod_dir().to_string_lossy().into_owned(),
+            ),
+            (
+                "GOCACHE".to_string(),
+                self.gobuild_dir().to_string_lossy().into_owned(),
+            ),
+            (
+                "GOPATH".to_string(),
+                self.gopath_dir().to_string_lossy().into_owned(),
+            ),
+            ("GOMAXPROCS".to_string(), self.max_jobs.to_string()),
+        ]
+    }
+
+    /// Returns shared pnpm store environment variables.
+    pub(crate) fn pnpm_env(&self) -> Vec<(String, String)> {
+        vec![(
+            "PNPM_STORE_DIR".to_string(),
+            self.pnpm_store_dir().to_string_lossy().into_owned(),
+        )]
+    }
 }
 
 fn non_empty(raw: Option<String>) -> Option<String> {
@@ -216,40 +259,22 @@ fn non_empty(raw: Option<String>) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
-fn parse_bounded_usize<F>(
+fn parse_bounded<T, F>(
     lookup: &mut F,
     name: &str,
-    default: usize,
-    min: usize,
-    max: usize,
-) -> Result<usize, LspServiceError>
+    default: T,
+    min: T,
+    max: T,
+) -> Result<T, LspServiceError>
 where
+    T: FromStr + Ord,
     F: FnMut(&str) -> Option<String>,
 {
     let Some(raw) = non_empty(lookup(name)) else {
         return Ok(default);
     };
     let parsed = raw
-        .parse::<usize>()
-        .map_err(|_| LspServiceError::InvalidArgument(format!("{name} must be an integer")))?;
-    Ok(parsed.clamp(min, max))
-}
-
-fn parse_bounded_u64<F>(
-    lookup: &mut F,
-    name: &str,
-    default: u64,
-    min: u64,
-    max: u64,
-) -> Result<u64, LspServiceError>
-where
-    F: FnMut(&str) -> Option<String>,
-{
-    let Some(raw) = non_empty(lookup(name)) else {
-        return Ok(default);
-    };
-    let parsed = raw
-        .parse::<u64>()
+        .parse::<T>()
         .map_err(|_| LspServiceError::InvalidArgument(format!("{name} must be an integer")))?;
     Ok(parsed.clamp(min, max))
 }

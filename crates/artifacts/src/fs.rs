@@ -150,6 +150,41 @@ pub fn write_file_atomic(
     write_res
 }
 
+/// Writes `data` to disposable cache file `target` with `mode` without per-file `fsync`.
+pub(crate) fn write_file_unsynced(
+    target: &Path,
+    data: &[u8],
+    mode: u32,
+    is_new: bool,
+) -> io::Result<()> {
+    if is_new {
+        let mut file = create_new_file_with_mode(target, mode)?;
+        file.write_all(data)?;
+        return Ok(());
+    }
+    let parent = target.parent().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "target path has no parent dir")
+    })?;
+    let tmp_path = parent.join(format!(".krakozhia-tmp-{}", Uuid::new_v4().simple()));
+    let write_res = (|| -> io::Result<()> {
+        let mut file = create_new_file_with_mode(&tmp_path, mode)?;
+        file.write_all(data)?;
+        drop(file);
+        if let Err(err) = fs::rename(&tmp_path, target) {
+            let _ = set_mode(target, 0o600);
+            let _ = fs::remove_file(target);
+            fs::rename(&tmp_path, target)?;
+            let _ = err;
+        }
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = set_mode(&tmp_path, 0o600);
+        let _ = fs::remove_file(&tmp_path);
+    }
+    write_res
+}
+
 /// Fast extraction writer for fresh directories that avoids per-file fsync and temp renames.
 pub(crate) struct FastExtractor {
     abs_root: PathBuf,

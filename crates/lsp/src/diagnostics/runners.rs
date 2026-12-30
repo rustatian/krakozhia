@@ -1,0 +1,381 @@
+//! Individual compiler and static linter subprocess runners.
+
+use std::collections::HashSet;
+use std::fs;
+use std::path::Path;
+
+use krakozhia_protocol::lsp::StaticDiagnostic;
+
+use super::parsers;
+use crate::config::LspConfig;
+use crate::diagnostics::filter_by_ext;
+use crate::process::{CommandOutput, run_command_bounded};
+
+const MAX_DIAG_STDOUT_BYTES: usize = 8 * 1024 * 1024;
+const MAX_DIAG_STDERR_BYTES: usize = 256 * 1024;
+
+pub(super) struct RunnerContext<'a> {
+    pub cfg: &'a LspConfig,
+    pub repo_dir: &'a Path,
+    pub canon_repo: Option<&'a Path>,
+}
+
+enum ExecResult {
+    Ran(CommandOutput),
+    NotFound,
+    OtherFailure,
+}
+
+type FileLinterParser = fn(&str, &Path, Option<&Path>) -> Vec<StaticDiagnostic>;
+
+pub(super) struct FileLinterSpec<'a> {
+    pub program: &'a str,
+    pub prefix_args: Vec<String>,
+    pub files: &'a [String],
+    pub parse_stderr: bool,
+    pub parser: FileLinterParser,
+}
+
+pub(super) async fn run_file_linter(
+    ctx: &RunnerContext<'_>,
+    spec: FileLinterSpec<'_>,
+    out: &mut Vec<StaticDiagnostic>,
+    warnings: &mut Vec<String>,
+) {
+    let mut args = spec.prefix_args;
+    push_safe_rel_paths(&mut args, spec.files);
+    if let ExecResult::Ran(output) = exec_optional(
+        spec.program,
+        &args,
+        ctx.repo_dir,
+        &[],
+        ctx.cfg.diagnostic_timeout,
+        warnings,
+    )
+    .await
+    {
+        if !spec.parse_stderr && output.stdout_truncated {
+            warnings.push(format!("{} output truncated at 8 MiB", spec.program));
+        }
+        let raw = if spec.parse_stderr {
+            String::from_utf8_lossy(&output.stderr)
+        } else {
+            String::from_utf8_lossy(&output.stdout)
+        };
+        out.extend((spec.parser)(&raw, ctx.repo_dir, ctx.canon_repo));
+    }
+}
+
+pub(super) async fn run_cargo_clippy(
+    ctx: &RunnerContext<'_>,
+    ws_dir: &Path,
+    project_root: &Path,
+    out: &mut Vec<StaticDiagnostic>,
+    warnings: &mut Vec<String>,
+) {
+    // Keep warnings at warning level so untouched files only report compiler errors.
+    let args = vec![
+        "clippy".to_string(),
+        "--workspace".to_string(),
+        "--all-targets".to_string(),
+        "--message-format=json".to_string(),
+    ];
+    let envs = ctx.cfg.cargo_env(ws_dir);
+    if let ExecResult::Ran(output) = exec_optional(
+        "cargo",
+        &args,
+        project_root,
+        &envs,
+        ctx.cfg.diagnostic_timeout,
+        warnings,
+    )
+    .await
+    {
+        if output.stdout_truncated {
+            warnings.push("cargo clippy output truncated at 8 MiB".to_string());
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        out.extend(parsers::parse_cargo_clippy_json(
+            &stdout,
+            project_root,
+            ctx.repo_dir,
+            ctx.canon_repo,
+        ));
+    }
+}
+
+pub(super) async fn run_go_checks(
+    ctx: &RunnerContext<'_>,
+    project_root: &Path,
+    out: &mut Vec<StaticDiagnostic>,
+    warnings: &mut Vec<String>,
+) {
+    let envs = ctx.cfg.go_env();
+    let lint_args = vec![
+        "run".to_string(),
+        "--output.json.path".to_string(),
+        "stdout".to_string(),
+        "--show-stats=false".to_string(),
+    ];
+    match exec_optional(
+        "golangci-lint",
+        &lint_args,
+        project_root,
+        &envs,
+        ctx.cfg.diagnostic_timeout,
+        warnings,
+    )
+    .await
+    {
+        ExecResult::Ran(output) => {
+            if output.stdout_truncated {
+                warnings.push("golangci-lint output truncated at 8 MiB".to_string());
+            }
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            out.extend(parsers::parse_golangci_lint_json(
+                &stdout,
+                project_root,
+                ctx.repo_dir,
+                ctx.canon_repo,
+            ));
+        }
+        ExecResult::NotFound => {
+            let vet_args = vec!["vet".to_string(), "-json".to_string(), "./...".to_string()];
+            if let ExecResult::Ran(output) = exec_optional(
+                "go",
+                &vet_args,
+                project_root,
+                &envs,
+                ctx.cfg.diagnostic_timeout,
+                warnings,
+            )
+            .await
+            {
+                if output.stdout_truncated {
+                    warnings.push("go vet output truncated at 8 MiB".to_string());
+                }
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                out.extend(parsers::parse_go_vet_json(
+                    &stdout,
+                    project_root,
+                    ctx.repo_dir,
+                    ctx.canon_repo,
+                ));
+            }
+        }
+        ExecResult::OtherFailure => {}
+    }
+}
+
+pub(super) async fn ensure_node_modules(
+    ctx: &RunnerContext<'_>,
+    project_root: &Path,
+    modified_lockfiles: &HashSet<String>,
+    warnings: &mut Vec<String>,
+) {
+    let rel_root = project_root
+        .strip_prefix(ctx.repo_dir)
+        .ok()
+        .map(crate::workspace::paths::path_to_posix)
+        .unwrap_or_default();
+    let lock_path = |name: &str| {
+        if rel_root.is_empty() {
+            name.to_string()
+        } else {
+            format!("{rel_root}/{name}")
+        }
+    };
+    let has_nm = project_root.join("node_modules").is_dir();
+    let (program, args) = if project_root.join("pnpm-lock.yaml").is_file() {
+        if has_nm && !modified_lockfiles.contains(&lock_path("pnpm-lock.yaml")) {
+            return;
+        }
+        (
+            "pnpm",
+            vec![
+                "install".to_string(),
+                "--frozen-lockfile".to_string(),
+                "--ignore-scripts".to_string(),
+                "--ignore-pnpmfile".to_string(),
+                "--prefer-offline".to_string(),
+            ],
+        )
+    } else if project_root.join("package-lock.json").is_file() {
+        if has_nm && !modified_lockfiles.contains(&lock_path("package-lock.json")) {
+            return;
+        }
+        (
+            "npm",
+            vec!["ci".to_string(), "--ignore-scripts".to_string()],
+        )
+    } else {
+        return;
+    };
+    let envs = ctx.cfg.pnpm_env();
+    if let ExecResult::Ran(output) = exec_optional(
+        program,
+        &args,
+        project_root,
+        &envs,
+        ctx.cfg.diagnostic_timeout,
+        warnings,
+    )
+    .await
+        && output.exit_code != Some(0)
+    {
+        warnings.push(format!(
+            "{program} dependency install failed with exit code {:?}",
+            output.exit_code
+        ));
+    }
+}
+
+pub(super) async fn run_tsc(
+    ctx: &RunnerContext<'_>,
+    project_root: &Path,
+    out: &mut Vec<StaticDiagnostic>,
+    warnings: &mut Vec<String>,
+) {
+    let args = vec![
+        "--noEmit".to_string(),
+        "--pretty".to_string(),
+        "false".to_string(),
+    ];
+    if let ExecResult::Ran(output) = exec_optional(
+        "tsc",
+        &args,
+        project_root,
+        &[],
+        ctx.cfg.diagnostic_timeout,
+        warnings,
+    )
+    .await
+    {
+        if output.stdout_truncated {
+            warnings.push("tsc output truncated at 8 MiB".to_string());
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        out.extend(parsers::parse_tsc_output(
+            &stdout,
+            project_root,
+            ctx.repo_dir,
+            ctx.canon_repo,
+        ));
+    }
+}
+
+pub(super) async fn run_clang_tidy(
+    ctx: &RunnerContext<'_>,
+    compile_db_dir: &Path,
+    files: &[String],
+    out: &mut Vec<StaticDiagnostic>,
+    warnings: &mut Vec<String>,
+) {
+    // Do not insert `--` before source files because clang-tidy treats trailing arguments as compiler flags.
+    let mut args = vec![format!("-p={}", compile_db_dir.display())];
+    let units = filter_by_ext(files, &["c", "cc", "cpp", "cxx"]);
+    if units.is_empty() {
+        return;
+    }
+    push_safe_rel_paths(&mut args, &units);
+    if let ExecResult::Ran(output) = exec_optional(
+        "clang-tidy",
+        &args,
+        ctx.repo_dir,
+        &[],
+        ctx.cfg.diagnostic_timeout,
+        warnings,
+    )
+    .await
+    {
+        if output.stdout_truncated || output.stderr_truncated {
+            warnings.push("clang-tidy output truncated".to_string());
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        out.extend(parsers::parse_clang_tidy_output(
+            &stdout,
+            ctx.repo_dir,
+            ctx.canon_repo,
+        ));
+        out.extend(parsers::parse_clang_tidy_output(
+            &stderr,
+            ctx.repo_dir,
+            ctx.canon_repo,
+        ));
+    }
+}
+
+pub(super) async fn run_kubeconform(
+    ctx: &RunnerContext<'_>,
+    files: &[String],
+    out: &mut Vec<StaticDiagnostic>,
+    warnings: &mut Vec<String>,
+) {
+    let cache_dir = ctx.cfg.kubeconform_cache_dir();
+    let _ = fs::create_dir_all(&cache_dir);
+    let prefix_args = vec![
+        "-cache".to_string(),
+        cache_dir.to_string_lossy().into_owned(),
+        "-output".to_string(),
+        "json".to_string(),
+        "-skip".to_string(),
+        "CustomResourceDefinition".to_string(),
+        "-ignore-missing-schemas".to_string(),
+        "--".to_string(),
+    ];
+    run_file_linter(
+        ctx,
+        FileLinterSpec {
+            program: "kubeconform",
+            prefix_args,
+            files,
+            parse_stderr: false,
+            parser: parsers::parse_kubeconform_json,
+        },
+        out,
+        warnings,
+    )
+    .await;
+}
+
+async fn exec_optional(
+    program: &str,
+    args: &[String],
+    cwd: &Path,
+    envs: &[(String, String)],
+    wall_timeout: std::time::Duration,
+    warnings: &mut Vec<String>,
+) -> ExecResult {
+    match run_command_bounded(
+        program,
+        args,
+        cwd,
+        envs,
+        MAX_DIAG_STDOUT_BYTES,
+        MAX_DIAG_STDERR_BYTES,
+        wall_timeout,
+    )
+    .await
+    {
+        Ok(output) if output.timed_out => {
+            warnings.push(format!("{program} timed out"));
+            ExecResult::OtherFailure
+        }
+        Ok(output) => ExecResult::Ran(output),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            warnings.push(format!("{program} is not installed"));
+            ExecResult::NotFound
+        }
+        Err(err) => {
+            warnings.push(format!("{program} failed to start: {err}"));
+            ExecResult::OtherFailure
+        }
+    }
+}
+
+fn push_safe_rel_paths(args: &mut Vec<String>, files: &[String]) {
+    for rel in files {
+        args.push(format!("./{rel}"));
+    }
+}

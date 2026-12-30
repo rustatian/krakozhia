@@ -10,6 +10,7 @@ use walkdir::{DirEntry, WalkDir};
 
 use crate::error::LspServiceError;
 use crate::process::run_command_bounded;
+use crate::workspace::paths::is_ignored_repo_dir;
 
 const MAX_HEADER_INCLUDE_DIRS: usize = 64;
 const MAX_PHP_CONFIG_OUTPUT_BYTES: usize = 16 * 1024;
@@ -21,14 +22,44 @@ struct CompileCommandEntry {
     arguments: Vec<String>,
 }
 
+struct ScannedSources {
+    c_sources: Vec<PathBuf>,
+    cpp_sources: Vec<PathBuf>,
+    include_dirs: BTreeSet<PathBuf>,
+}
+
 /// Ensures a `compile_commands.json` directory exists for C/C++ files inside `repo_dir`.
 pub(crate) async fn ensure_compile_commands(
     repo_dir: &Path,
     out_dir: &Path,
     php_config_bin: &str,
 ) -> Result<Option<PathBuf>, LspServiceError> {
-    if repo_dir.join("compile_commands.json").is_file() {
+    let repo_dir_owned = repo_dir.to_path_buf();
+    let scanned = tokio::task::spawn_blocking(move || scan_c_sources(&repo_dir_owned))
+        .await
+        .map_err(|err| LspServiceError::Internal(format!("compile_db scan failed: {err}")))?;
+
+    let Some(sources) = scanned else {
         return Ok(Some(repo_dir.to_path_buf()));
+    };
+    if sources.c_sources.is_empty() && sources.cpp_sources.is_empty() {
+        return Ok(None);
+    }
+
+    let php_includes = probe_php_includes(php_config_bin, repo_dir).await;
+    let dir_str = repo_dir.to_string_lossy().into_owned();
+    let out_dir_owned = out_dir.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        write_compile_commands(&dir_str, &out_dir_owned, sources, &php_includes)
+    })
+    .await
+    .map_err(|err| LspServiceError::Internal(format!("compile_db write failed: {err}")))??;
+    Ok(Some(out_dir.to_path_buf()))
+}
+
+fn scan_c_sources(repo_dir: &Path) -> Option<ScannedSources> {
+    if repo_dir.join("compile_commands.json").is_file() {
+        return None;
     }
 
     let mut c_sources = Vec::new();
@@ -45,35 +76,44 @@ pub(crate) async fn ensure_compile_commands(
             continue;
         }
         let path = entry.path();
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(str::to_ascii_lowercase);
-        match ext.as_deref() {
-            Some("c") => c_sources.push(path.to_path_buf()),
-            Some("cc" | "cpp" | "cxx") => cpp_sources.push(path.to_path_buf()),
-            Some("h" | "hh" | "hpp" | "hxx") => {
-                if include_dirs.len() < MAX_HEADER_INCLUDE_DIRS
-                    && let Some(parent) = path.parent()
-                {
-                    include_dirs.insert(parent.to_path_buf());
-                }
-            }
-            _ => {}
+        let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+            continue;
+        };
+        if ext.eq_ignore_ascii_case("c") {
+            c_sources.push(path.to_path_buf());
+        } else if ext.eq_ignore_ascii_case("cc")
+            || ext.eq_ignore_ascii_case("cpp")
+            || ext.eq_ignore_ascii_case("cxx")
+        {
+            cpp_sources.push(path.to_path_buf());
+        } else if (ext.eq_ignore_ascii_case("h")
+            || ext.eq_ignore_ascii_case("hh")
+            || ext.eq_ignore_ascii_case("hpp")
+            || ext.eq_ignore_ascii_case("hxx"))
+            && include_dirs.len() < MAX_HEADER_INCLUDE_DIRS
+            && let Some(parent) = path.parent()
+        {
+            include_dirs.insert(parent.to_path_buf());
         }
-    }
-
-    if c_sources.is_empty() && cpp_sources.is_empty() {
-        return Ok(None);
     }
 
     c_sources.sort();
     cpp_sources.sort();
-    let php_includes = probe_php_includes(php_config_bin, repo_dir).await;
-    let dir_str = repo_dir.to_string_lossy().into_owned();
+    Some(ScannedSources {
+        c_sources,
+        cpp_sources,
+        include_dirs,
+    })
+}
 
-    let mut entries = Vec::with_capacity(c_sources.len() + cpp_sources.len());
-    for file in c_sources {
+fn write_compile_commands(
+    dir_str: &str,
+    out_dir: &Path,
+    sources: ScannedSources,
+    php_includes: &[String],
+) -> Result<(), LspServiceError> {
+    let mut entries = Vec::with_capacity(sources.c_sources.len() + sources.cpp_sources.len());
+    for file in sources.c_sources {
         let file_str = file.to_string_lossy().into_owned();
         let mut args = vec![
             "clang".to_string(),
@@ -81,31 +121,31 @@ pub(crate) async fn ensure_compile_commands(
             format!("-I{dir_str}"),
         ];
         args.extend(php_includes.iter().cloned());
-        for inc in &include_dirs {
+        for inc in &sources.include_dirs {
             args.push(format!("-I{}", inc.display()));
         }
         args.push("-c".to_string());
         args.push(file_str.clone());
         entries.push(CompileCommandEntry {
-            directory: dir_str.clone(),
+            directory: dir_str.to_string(),
             file: file_str,
             arguments: args,
         });
     }
-    for file in cpp_sources {
+    for file in sources.cpp_sources {
         let file_str = file.to_string_lossy().into_owned();
         let mut args = vec![
             "clang++".to_string(),
             "-std=c++23".to_string(),
             format!("-I{dir_str}"),
         ];
-        for inc in &include_dirs {
+        for inc in &sources.include_dirs {
             args.push(format!("-I{}", inc.display()));
         }
         args.push("-c".to_string());
         args.push(file_str.clone());
         entries.push(CompileCommandEntry {
-            directory: dir_str.clone(),
+            directory: dir_str.to_string(),
             file: file_str,
             arguments: args,
         });
@@ -121,7 +161,7 @@ pub(crate) async fn ensure_compile_commands(
         0o600,
         true,
     )?;
-    Ok(Some(out_dir.to_path_buf()))
+    Ok(())
 }
 
 fn should_visit_entry(entry: &DirEntry) -> bool {
@@ -129,10 +169,7 @@ fn should_visit_entry(entry: &DirEntry) -> bool {
         return true;
     }
     let name = entry.file_name().to_str().unwrap_or("");
-    !matches!(
-        name,
-        "target" | "node_modules" | ".git" | "vendor" | ".build"
-    )
+    !is_ignored_repo_dir(name)
 }
 
 async fn probe_php_includes(php_config_bin: &str, cwd: &Path) -> Vec<String> {

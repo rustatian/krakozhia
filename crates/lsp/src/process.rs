@@ -3,6 +3,7 @@
 use std::io;
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt as _};
@@ -20,7 +21,15 @@ pub(crate) struct CommandOutput {
     pub exit_code: Option<i32>,
     pub timed_out: bool,
     pub stdout: Vec<u8>,
+    pub stdout_truncated: bool,
     pub stderr: Vec<u8>,
+    pub stderr_truncated: bool,
+}
+
+#[derive(Default)]
+struct CappedBuffer {
+    bytes: Vec<u8>,
+    truncated: bool,
 }
 
 /// Ensures a spawned child process group is killed if its owner drops early.
@@ -158,8 +167,18 @@ pub(crate) async fn run_command_bounded(
         .take()
         .ok_or_else(|| io::Error::other("stderr pipe missing"))?;
 
-    let mut stdout_task = tokio::spawn(read_stream_capped(stdout_pipe, max_stdout_bytes));
-    let mut stderr_task = tokio::spawn(read_stream_capped(stderr_pipe, max_stderr_bytes));
+    let stdout_buf = Arc::new(Mutex::new(CappedBuffer::default()));
+    let stderr_buf = Arc::new(Mutex::new(CappedBuffer::default()));
+    let mut stdout_task = tokio::spawn(read_stream_capped(
+        stdout_pipe,
+        max_stdout_bytes,
+        Arc::clone(&stdout_buf),
+    ));
+    let mut stderr_task = tokio::spawn(read_stream_capped(
+        stderr_pipe,
+        max_stderr_bytes,
+        Arc::clone(&stderr_buf),
+    ));
 
     let (exit_code, timed_out) = match timeout(wall_timeout, child.wait()).await {
         Ok(Ok(status)) => {
@@ -178,39 +197,67 @@ pub(crate) async fn run_command_bounded(
         }
     };
 
-    let stdout = drain_task(&mut stdout_task).await;
-    let stderr = drain_task(&mut stderr_task).await;
+    let stdout = drain_task(&mut stdout_task, &stdout_buf).await;
+    let stderr = drain_task(&mut stderr_task, &stderr_buf).await;
     Ok(CommandOutput {
         exit_code,
         timed_out,
-        stdout,
-        stderr,
+        stdout: stdout.bytes,
+        stdout_truncated: stdout.truncated,
+        stderr: stderr.bytes,
+        stderr_truncated: stderr.truncated,
     })
 }
 
-async fn drain_task(task: &mut tokio::task::JoinHandle<Vec<u8>>) -> Vec<u8> {
-    match timeout(STDERR_DRAIN_TIMEOUT, &mut *task).await {
-        Ok(Ok(bytes)) => bytes,
-        _ => {
-            task.abort();
-            let _ = (&mut *task).await;
-            Vec::new()
+/// Drains a spawned stream reader task, preserving captured bytes if the drain times out.
+async fn drain_task(
+    task: &mut tokio::task::JoinHandle<()>,
+    buffer: &Arc<Mutex<CappedBuffer>>,
+) -> CappedBuffer {
+    if timeout(STDERR_DRAIN_TIMEOUT, &mut *task).await.is_err() {
+        task.abort();
+        let _ = (&mut *task).await;
+    }
+    let mut guard = buffer.lock().unwrap_or_else(PoisonError::into_inner);
+    std::mem::take(&mut *guard)
+}
+
+async fn read_stream_capped<R: AsyncRead + Unpin>(
+    mut reader: R,
+    cap: usize,
+    buffer: Arc<Mutex<CappedBuffer>>,
+) {
+    let mut chunk = [0u8; 8192];
+    loop {
+        match reader.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                let mut guard = buffer.lock().unwrap_or_else(PoisonError::into_inner);
+                if guard.bytes.len() < cap {
+                    let take = n.min(cap - guard.bytes.len());
+                    guard.bytes.extend_from_slice(&chunk[..take]);
+                    if take < n {
+                        guard.truncated = true;
+                    }
+                } else {
+                    guard.truncated = true;
+                }
+            }
         }
     }
 }
 
-async fn read_stream_capped<R: AsyncRead + Unpin>(mut reader: R, cap: usize) -> Vec<u8> {
+/// Reads bytes from an async reader into a capped buffer, returning captured text.
+pub(crate) async fn read_pipe_capped<R: AsyncRead + Unpin>(mut reader: R, cap: usize) -> Vec<u8> {
     let mut out = Vec::new();
-    let mut buf = [0u8; 8192];
-    loop {
-        match reader.read(&mut buf).await {
-            Ok(0) | Err(_) => break,
-            Ok(n) => {
-                if out.len() < cap {
-                    let take = n.min(cap - out.len());
-                    out.extend_from_slice(&buf[..take]);
-                }
-            }
+    let mut chunk = [0u8; 4096];
+    while let Ok(n) = reader.read(&mut chunk).await {
+        if n == 0 {
+            break;
+        }
+        if out.len() < cap {
+            let take = n.min(cap - out.len());
+            out.extend_from_slice(&chunk[..take]);
         }
     }
     out

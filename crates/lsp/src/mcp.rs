@@ -1,6 +1,8 @@
 //! Stateless `rmcp` Streamable HTTP MCP server exposing 9 read-only LSP and AST tools.
 
+use std::future::Future;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::http::request::Parts;
 use rmcp::handler::server::common::Extension;
@@ -17,10 +19,10 @@ use tokio_util::sync::CancellationToken;
 use crate::ast_search::{AstSearchQuery, run_ast_search};
 use crate::error::LspServiceError;
 use crate::http::MAX_HTTP_BODY_BYTES;
-use crate::lsp_client::LspLanguage;
+use crate::lsp_client::{LspLanguage, LspSession};
 use crate::metrics::MetricsRegistry;
-use crate::workspace::WorkspaceManager;
 use crate::workspace::paths::{read_dependency_lines, resolve_dependency_file};
+use crate::workspace::{WorkspaceEntry, WorkspaceManager};
 
 /// Request extension injected by the `/mcp/{workspace_id}` HTTP handler.
 #[derive(Debug, Clone)]
@@ -65,73 +67,73 @@ pub(crate) fn streamable_http_service(
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 struct PositionRequest {
     /// Repository-relative POSIX file path.
-    pub path: String,
+    path: String,
     /// 1-based line number.
-    pub line: u32,
+    line: u32,
     /// 1-based Unicode character column.
-    pub character: u32,
+    character: u32,
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 struct ReferencesRequest {
     /// Repository-relative POSIX file path.
-    pub path: String,
+    path: String,
     /// 1-based line number.
-    pub line: u32,
+    line: u32,
     /// 1-based Unicode character column.
-    pub character: u32,
+    character: u32,
     /// Include the symbol declaration itself in the results.
     #[serde(default)]
-    pub include_declaration: bool,
+    include_declaration: bool,
     /// Maximum number of locations returned (default 50, max 200).
     #[serde(default)]
-    pub limit: Option<usize>,
+    limit: Option<usize>,
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 struct LimitedPositionRequest {
     /// Repository-relative POSIX file path.
-    pub path: String,
+    path: String,
     /// 1-based line number.
-    pub line: u32,
+    line: u32,
     /// 1-based Unicode character column.
-    pub character: u32,
+    character: u32,
     /// Maximum number of items returned (default 50, max 200).
     #[serde(default)]
-    pub limit: Option<usize>,
+    limit: Option<usize>,
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 struct DocumentSymbolsRequest {
     /// Repository-relative POSIX file path.
-    pub path: String,
+    path: String,
     /// Maximum number of symbols returned (default 200, max 500).
     #[serde(default)]
-    pub limit: Option<usize>,
+    limit: Option<usize>,
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 struct ReadDependencyFileRequest {
     /// Allowlisted absolute dependency path or workspace-relative `node_modules/...` path.
-    pub path: String,
+    path: String,
     /// 1-based start line number.
-    pub start_line: u32,
+    start_line: u32,
     /// 1-based inclusive end line number.
-    pub end_line: u32,
+    end_line: u32,
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 struct AstSearchRequest {
     /// `ast-grep` structural pattern string.
-    pub pattern: String,
+    pattern: String,
     /// Language identifier (for example `rust`, `go`, `typescript`, `tsx`, `c`, `swift`).
-    pub language: String,
+    language: String,
     /// Optional repository-relative glob filter.
     #[serde(default)]
-    pub path_glob: Option<String>,
+    path_glob: Option<String>,
     /// Maximum number of matches returned (default 50, max 200).
     #[serde(default)]
-    pub limit: Option<usize>,
+    limit: Option<usize>,
 }
 
 #[tool_router]
@@ -145,25 +147,15 @@ impl LspMcpServer {
         Extension(parts): Extension<Parts>,
         Parameters(req): Parameters<PositionRequest>,
     ) -> Result<CallToolResult, McpError> {
-        let res = async {
-            let ws_id = workspace_id_from_parts(&parts)?;
-            let entry = self.manager.get_or_reload_workspace(&ws_id).await?;
-            let _guard = entry.lifecycle.read().await;
-            let session = self
-                .manager
-                .ensure_session_for_file(&entry, &req.path)
-                .await?;
-            session
-                .hover(
-                    &req.path,
-                    req.line,
-                    req.character,
-                    self.manager.config().request_timeout,
-                )
-                .await
-        }
-        .await;
-        self.finish_tool("lsp_hover", res)
+        self.with_lsp_session(
+            "lsp_hover",
+            &parts,
+            req.path,
+            |session, path, timeout| async move {
+                session.hover(&path, req.line, req.character, timeout).await
+            },
+        )
+        .await
     }
 
     #[tool(
@@ -175,25 +167,17 @@ impl LspMcpServer {
         Extension(parts): Extension<Parts>,
         Parameters(req): Parameters<PositionRequest>,
     ) -> Result<CallToolResult, McpError> {
-        let res = async {
-            let ws_id = workspace_id_from_parts(&parts)?;
-            let entry = self.manager.get_or_reload_workspace(&ws_id).await?;
-            let _guard = entry.lifecycle.read().await;
-            let session = self
-                .manager
-                .ensure_session_for_file(&entry, &req.path)
-                .await?;
-            session
-                .definition(
-                    &req.path,
-                    req.line,
-                    req.character,
-                    self.manager.config().request_timeout,
-                )
-                .await
-        }
-        .await;
-        self.finish_tool("lsp_definition", res)
+        self.with_lsp_session(
+            "lsp_definition",
+            &parts,
+            req.path,
+            |session, path, timeout| async move {
+                session
+                    .definition(&path, req.line, req.character, timeout)
+                    .await
+            },
+        )
+        .await
     }
 
     #[tool(
@@ -205,27 +189,24 @@ impl LspMcpServer {
         Extension(parts): Extension<Parts>,
         Parameters(req): Parameters<ReferencesRequest>,
     ) -> Result<CallToolResult, McpError> {
-        let res = async {
-            let ws_id = workspace_id_from_parts(&parts)?;
-            let entry = self.manager.get_or_reload_workspace(&ws_id).await?;
-            let _guard = entry.lifecycle.read().await;
-            let session = self
-                .manager
-                .ensure_session_for_file(&entry, &req.path)
-                .await?;
-            session
-                .references(
-                    &req.path,
-                    req.line,
-                    req.character,
-                    req.include_declaration,
-                    req.limit,
-                    self.manager.config().request_timeout,
-                )
-                .await
-        }
-        .await;
-        self.finish_tool("lsp_references", res)
+        self.with_lsp_session(
+            "lsp_references",
+            &parts,
+            req.path,
+            |session, path, timeout| async move {
+                session
+                    .references(
+                        &path,
+                        req.line,
+                        req.character,
+                        req.include_declaration,
+                        req.limit,
+                        timeout,
+                    )
+                    .await
+            },
+        )
+        .await
     }
 
     #[tool(
@@ -237,26 +218,17 @@ impl LspMcpServer {
         Extension(parts): Extension<Parts>,
         Parameters(req): Parameters<LimitedPositionRequest>,
     ) -> Result<CallToolResult, McpError> {
-        let res = async {
-            let ws_id = workspace_id_from_parts(&parts)?;
-            let entry = self.manager.get_or_reload_workspace(&ws_id).await?;
-            let _guard = entry.lifecycle.read().await;
-            let session = self
-                .manager
-                .ensure_session_for_file(&entry, &req.path)
-                .await?;
-            session
-                .implementations(
-                    &req.path,
-                    req.line,
-                    req.character,
-                    req.limit,
-                    self.manager.config().request_timeout,
-                )
-                .await
-        }
-        .await;
-        self.finish_tool("lsp_implementations", res)
+        self.with_lsp_session(
+            "lsp_implementations",
+            &parts,
+            req.path,
+            |session, path, timeout| async move {
+                session
+                    .implementations(&path, req.line, req.character, req.limit, timeout)
+                    .await
+            },
+        )
+        .await
     }
 
     #[tool(
@@ -268,26 +240,17 @@ impl LspMcpServer {
         Extension(parts): Extension<Parts>,
         Parameters(req): Parameters<LimitedPositionRequest>,
     ) -> Result<CallToolResult, McpError> {
-        let res = async {
-            let ws_id = workspace_id_from_parts(&parts)?;
-            let entry = self.manager.get_or_reload_workspace(&ws_id).await?;
-            let _guard = entry.lifecycle.read().await;
-            let session = self
-                .manager
-                .ensure_session_for_file(&entry, &req.path)
-                .await?;
-            session
-                .incoming_calls(
-                    &req.path,
-                    req.line,
-                    req.character,
-                    req.limit,
-                    self.manager.config().request_timeout,
-                )
-                .await
-        }
-        .await;
-        self.finish_tool("lsp_incoming_calls", res)
+        self.with_lsp_session(
+            "lsp_incoming_calls",
+            &parts,
+            req.path,
+            |session, path, timeout| async move {
+                session
+                    .incoming_calls(&path, req.line, req.character, req.limit, timeout)
+                    .await
+            },
+        )
+        .await
     }
 
     #[tool(
@@ -299,20 +262,15 @@ impl LspMcpServer {
         Extension(parts): Extension<Parts>,
         Parameters(req): Parameters<DocumentSymbolsRequest>,
     ) -> Result<CallToolResult, McpError> {
-        let res = async {
-            let ws_id = workspace_id_from_parts(&parts)?;
-            let entry = self.manager.get_or_reload_workspace(&ws_id).await?;
-            let _guard = entry.lifecycle.read().await;
-            let session = self
-                .manager
-                .ensure_session_for_file(&entry, &req.path)
-                .await?;
-            session
-                .document_symbols(&req.path, req.limit, self.manager.config().request_timeout)
-                .await
-        }
-        .await;
-        self.finish_tool("lsp_document_symbols", res)
+        self.with_lsp_session(
+            "lsp_document_symbols",
+            &parts,
+            req.path,
+            |session, path, timeout| async move {
+                session.document_symbols(&path, req.limit, timeout).await
+            },
+        )
+        .await
     }
 
     #[tool(
@@ -324,30 +282,25 @@ impl LspMcpServer {
         Extension(parts): Extension<Parts>,
         Parameters(req): Parameters<PositionRequest>,
     ) -> Result<CallToolResult, McpError> {
-        let res = async {
-            if LspLanguage::from_file_path(&req.path) != Some(LspLanguage::Rust) {
-                return Err(LspServiceError::InvalidArgument(
+        if LspLanguage::from_file_path(&req.path) != Some(LspLanguage::Rust) {
+            return self.finish_tool::<serde_json::Value>(
+                "lsp_expand_macro",
+                Err(LspServiceError::InvalidArgument(
                     "lsp_expand_macro is supported only for Rust files".to_string(),
-                ));
-            }
-            let ws_id = workspace_id_from_parts(&parts)?;
-            let entry = self.manager.get_or_reload_workspace(&ws_id).await?;
-            let _guard = entry.lifecycle.read().await;
-            let session = self
-                .manager
-                .ensure_session_for_file(&entry, &req.path)
-                .await?;
-            session
-                .expand_macro(
-                    &req.path,
-                    req.line,
-                    req.character,
-                    self.manager.config().request_timeout,
-                )
-                .await
+                )),
+            );
         }
-        .await;
-        self.finish_tool("lsp_expand_macro", res)
+        self.with_lsp_session(
+            "lsp_expand_macro",
+            &parts,
+            req.path,
+            |session, path, timeout| async move {
+                session
+                    .expand_macro(&path, req.line, req.character, timeout)
+                    .await
+            },
+        )
+        .await
     }
 
     #[tool(
@@ -359,24 +312,17 @@ impl LspMcpServer {
         Extension(parts): Extension<Parts>,
         Parameters(req): Parameters<ReadDependencyFileRequest>,
     ) -> Result<CallToolResult, McpError> {
-        let res = async {
-            let ws_id = workspace_id_from_parts(&parts)?;
-            let entry = self.manager.get_or_reload_workspace(&ws_id).await?;
-            let _guard = entry.lifecycle.read().await;
+        let allow_roots = self.manager.config().allow_dependency_roots.clone();
+        self.with_workspace("lsp_read_dependency_file", &parts, |entry| async move {
             let repo_dir = entry.repo_dir.clone();
-            let allow_roots = self.manager.config().allow_dependency_roots.clone();
-            let path = req.path;
-            let start_line = req.start_line;
-            let end_line = req.end_line;
             tokio::task::spawn_blocking(move || {
-                let resolved = resolve_dependency_file(&repo_dir, &allow_roots, &path)?;
-                read_dependency_lines(&resolved, start_line, end_line)
+                let resolved = resolve_dependency_file(&repo_dir, &allow_roots, &req.path)?;
+                read_dependency_lines(&resolved, req.start_line, req.end_line)
             })
             .await
             .map_err(|err| LspServiceError::Internal(format!("dependency read failed: {err}")))?
-        }
-        .await;
-        self.finish_tool("lsp_read_dependency_file", res)
+        })
+        .await
     }
 
     #[tool(
@@ -388,12 +334,11 @@ impl LspMcpServer {
         Extension(parts): Extension<Parts>,
         Parameters(req): Parameters<AstSearchRequest>,
     ) -> Result<CallToolResult, McpError> {
-        let res = async {
-            let ws_id = workspace_id_from_parts(&parts)?;
-            let entry = self.manager.get_or_reload_workspace(&ws_id).await?;
-            let _guard = entry.lifecycle.read().await;
+        let ast_grep_bin = self.manager.config().ast_grep_bin.clone();
+        let req_timeout = self.manager.config().request_timeout;
+        self.with_workspace("ast_search", &parts, |entry| async move {
             run_ast_search(
-                &self.manager.config().ast_grep_bin,
+                &ast_grep_bin,
                 &entry.repo_dir,
                 &AstSearchQuery {
                     pattern: req.pattern,
@@ -401,12 +346,11 @@ impl LspMcpServer {
                     path_glob: req.path_glob,
                     limit: req.limit,
                 },
-                self.manager.config().request_timeout,
+                req_timeout,
             )
             .await
-        }
-        .await;
-        self.finish_tool("ast_search", res)
+        })
+        .await
     }
 }
 
@@ -419,6 +363,46 @@ impl ServerHandler for LspMcpServer {
 }
 
 impl LspMcpServer {
+    async fn with_workspace<T, F, Fut>(
+        &self,
+        tool: &str,
+        parts: &Parts,
+        op: F,
+    ) -> Result<CallToolResult, McpError>
+    where
+        T: Serialize,
+        F: FnOnce(Arc<WorkspaceEntry>) -> Fut,
+        Fut: Future<Output = Result<T, LspServiceError>>,
+    {
+        let res = async {
+            let ws_id = workspace_id_from_parts(parts)?;
+            let (entry, _guard) = self.manager.acquire_workspace_read(&ws_id).await?;
+            op(entry).await
+        }
+        .await;
+        self.finish_tool(tool, res)
+    }
+
+    async fn with_lsp_session<T, F, Fut>(
+        &self,
+        tool: &str,
+        parts: &Parts,
+        path: String,
+        op: F,
+    ) -> Result<CallToolResult, McpError>
+    where
+        T: Serialize,
+        F: FnOnce(Arc<LspSession>, String, Duration) -> Fut,
+        Fut: Future<Output = Result<T, LspServiceError>>,
+    {
+        let req_timeout = self.manager.config().request_timeout;
+        self.with_workspace(tool, parts, |entry| async move {
+            let session = self.manager.ensure_session_for_file(&entry, &path).await?;
+            op(session, path, req_timeout).await
+        })
+        .await
+    }
+
     fn finish_tool<T: Serialize>(
         &self,
         tool: &str,

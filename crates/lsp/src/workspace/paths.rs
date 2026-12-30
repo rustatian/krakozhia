@@ -1,4 +1,4 @@
-//! Containment validation, dependency allowlist checks, URI mapping, and UTF-16 helpers.
+//! Containment validation, dependency allowlist checks, root lookup, URI mapping, and UTF-16 helpers.
 
 use std::ffi::OsStr;
 use std::fs;
@@ -11,9 +11,72 @@ use url::Url;
 
 use crate::error::LspServiceError;
 
-const MAX_DEP_FILE_BYTES: u64 = 4 * 1024 * 1024;
+pub(crate) const MAX_SOURCE_FILE_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_DEP_SLICE_LINES: u32 = 400;
 const MAX_DEP_SLICE_BYTES: usize = 64 * 1024;
+
+/// Mode for walking ancestor directories looking for project marker files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MarkerSearchMode {
+    /// Stop at the first ancestor directory containing a marker.
+    Nearest,
+    /// Keep walking up to `repo_dir` and return the highest ancestor with a marker.
+    Highest,
+}
+
+/// Pre-canonicalized workspace and allowlisted dependency roots.
+#[derive(Debug, Clone)]
+pub(crate) struct CanonicalRoots {
+    pub repo_root: PathBuf,
+    pub allow_roots: Vec<PathBuf>,
+}
+
+impl CanonicalRoots {
+    /// Canonicalizes `repo_root` and any currently existing `allow_roots`.
+    pub(crate) fn new(repo_root: &Path, allow_roots: &[PathBuf]) -> Option<Self> {
+        let canon_repo = fs::canonicalize(repo_root).ok()?;
+        let canon_allow = allow_roots
+            .iter()
+            .filter_map(|root| fs::canonicalize(root).ok())
+            .collect();
+        Some(Self {
+            repo_root: canon_repo,
+            allow_roots: canon_allow,
+        })
+    }
+
+    /// Converts an LSP `file://` URI into a repo-relative or allowlisted dependency path.
+    pub(crate) fn normalize_lsp_uri(&self, uri: &str) -> Option<NormalizedPath> {
+        let parsed = Url::parse(uri).ok()?;
+        if parsed.scheme() != "file" {
+            return None;
+        }
+        let file_path = parsed.to_file_path().ok()?;
+        let canon_file = fs::canonicalize(&file_path).ok()?;
+        if !canon_file.is_file() {
+            return None;
+        }
+        if let Ok(rel) = canon_file.strip_prefix(&self.repo_root)
+            && !rel.as_os_str().is_empty()
+        {
+            return Some(NormalizedPath {
+                path: path_to_posix(rel),
+                in_workspace: true,
+            });
+        }
+        if self
+            .allow_roots
+            .iter()
+            .any(|allow| canon_file.starts_with(allow))
+        {
+            return Some(NormalizedPath {
+                path: canon_file.to_string_lossy().into_owned(),
+                in_workspace: false,
+            });
+        }
+        None
+    }
+}
 
 /// Validated file inside a review workspace.
 #[derive(Debug, Clone)]
@@ -38,6 +101,42 @@ pub(crate) struct DependencyFileSlice {
     pub total_lines: usize,
     pub truncated: bool,
     pub content: String,
+}
+
+/// Returns true for generated or VCS directories skipped during repository walks.
+pub(crate) fn is_ignored_repo_dir(name: &str) -> bool {
+    matches!(
+        name,
+        "target" | "node_modules" | ".git" | "vendor" | ".build"
+    )
+}
+
+/// Walks ancestors of `rel_path` inside `repo_dir` looking for any file in `markers`.
+pub(crate) fn find_ancestor_with_marker(
+    repo_dir: &Path,
+    rel_path: &str,
+    markers: &[&str],
+    mode: MarkerSearchMode,
+) -> Option<PathBuf> {
+    let start = repo_dir.join(rel_path);
+    let mut current = start.parent();
+    let mut found = None;
+    while let Some(dir) = current {
+        if !dir.starts_with(repo_dir) {
+            break;
+        }
+        if markers.iter().any(|m| dir.join(m).is_file()) {
+            match mode {
+                MarkerSearchMode::Nearest => return Some(dir.to_path_buf()),
+                MarkerSearchMode::Highest => found = Some(dir.to_path_buf()),
+            }
+        }
+        if dir == repo_dir {
+            break;
+        }
+        current = dir.parent();
+    }
+    found
 }
 
 /// Resolves a repository-relative path strictly inside `repo_root`.
@@ -105,6 +204,36 @@ pub(crate) fn resolve_dependency_file(
     ))
 }
 
+/// Reads a bounded UTF-8 text file, optionally rejecting NUL bytes as binary.
+pub(crate) fn read_utf8_file_bounded(
+    path: &Path,
+    max_bytes: u64,
+    reject_nul: bool,
+) -> Result<String, LspServiceError> {
+    let metadata = fs::metadata(path)?;
+    if metadata.len() > max_bytes {
+        return Err(LspServiceError::InvalidArgument(format!(
+            "file exceeds {max_bytes} bytes"
+        )));
+    }
+    let mut raw = Vec::new();
+    fs::File::open(path)?
+        .take(max_bytes + 1)
+        .read_to_end(&mut raw)?;
+    if raw.len() as u64 > max_bytes {
+        return Err(LspServiceError::InvalidArgument(format!(
+            "file exceeds {max_bytes} bytes"
+        )));
+    }
+    if reject_nul && raw.contains(&0) {
+        return Err(LspServiceError::InvalidArgument(
+            "file is binary".to_string(),
+        ));
+    }
+    String::from_utf8(raw)
+        .map_err(|_| LspServiceError::InvalidArgument("file is not UTF-8".to_string()))
+}
+
 /// Reads a bounded UTF-8 line range from a validated dependency file.
 pub(crate) fn read_dependency_lines(
     path: &Path,
@@ -116,36 +245,14 @@ pub(crate) fn read_dependency_lines(
             "start_line must be >= 1 and end_line must be >= start_line".to_string(),
         ));
     }
-    let metadata = fs::metadata(path)?;
-    if metadata.len() > MAX_DEP_FILE_BYTES {
-        return Err(LspServiceError::InvalidArgument(format!(
-            "dependency file exceeds {MAX_DEP_FILE_BYTES} bytes"
-        )));
-    }
-    let mut raw = Vec::new();
-    fs::File::open(path)?
-        .take(MAX_DEP_FILE_BYTES + 1)
-        .read_to_end(&mut raw)?;
-    if raw.len() as u64 > MAX_DEP_FILE_BYTES {
-        return Err(LspServiceError::InvalidArgument(format!(
-            "dependency file exceeds {MAX_DEP_FILE_BYTES} bytes"
-        )));
-    }
-    if raw.contains(&0) {
-        return Err(LspServiceError::InvalidArgument(
-            "dependency file is binary".to_string(),
-        ));
-    }
-    let text = String::from_utf8(raw).map_err(|_| {
-        LspServiceError::InvalidArgument("dependency file is not UTF-8".to_string())
-    })?;
+    let text = read_utf8_file_bounded(path, MAX_SOURCE_FILE_BYTES, true)?;
 
     let lines: Vec<&str> = text.lines().collect();
     let total_lines = lines.len();
     let start_idx = (start_line - 1) as usize;
     let max_end_line = start_line.saturating_add(MAX_DEP_SLICE_LINES - 1);
     let effective_end_line = end_line.min(max_end_line);
-    let mut truncated = end_line > max_end_line;
+    let mut truncated = end_line > max_end_line && (max_end_line as usize) < total_lines;
 
     let mut content = String::new();
     let mut actual_end = 0u32;
@@ -175,53 +282,22 @@ pub(crate) fn read_dependency_lines(
     })
 }
 
-/// Converts an LSP `file://` URI into a repo-relative path or allowlisted dependency path.
-///
-/// Returns `None` for non-file URIs or paths outside both `repo_root` and `allow_roots`.
-pub(crate) fn normalize_lsp_uri(
-    uri: &str,
-    repo_root: &Path,
-    allow_roots: &[PathBuf],
-) -> Option<NormalizedPath> {
-    let parsed = Url::parse(uri).ok()?;
-    if parsed.scheme() != "file" {
-        return None;
-    }
-    let file_path = parsed.to_file_path().ok()?;
-    let canon_file = fs::canonicalize(&file_path).ok()?;
-    if !canon_file.is_file() {
-        return None;
-    }
-    if let Ok(canon_root) = fs::canonicalize(repo_root)
-        && let Ok(rel) = canon_file.strip_prefix(&canon_root)
-        && !rel.as_os_str().is_empty()
-    {
-        return Some(NormalizedPath {
-            path: path_to_posix(rel),
-            in_workspace: true,
-        });
-    }
-    if is_allowed_dependency_path(&canon_file, repo_root, allow_roots) {
-        return Some(NormalizedPath {
-            path: canon_file.to_string_lossy().into_owned(),
-            in_workspace: false,
-        });
-    }
-    None
-}
-
 /// Converts an absolute path under `repo_root` into a normalized POSIX relative path.
-pub(crate) fn to_repo_relative_posix(repo_root: &Path, path: &Path) -> Option<String> {
+pub(crate) fn to_repo_relative_posix_with_canon(
+    repo_root: &Path,
+    canon_root: Option<&Path>,
+    path: &Path,
+) -> Option<String> {
     if !path.is_absolute() {
         return validate_relative_path(&path.to_string_lossy()).ok();
     }
     if path.components().any(|c| matches!(c, Component::ParentDir)) {
         return None;
     }
-    if let Ok(canon_root) = fs::canonicalize(repo_root)
+    if let Some(canon_root) = canon_root
         && let Ok(canon_path) = fs::canonicalize(path)
     {
-        let rel = canon_path.strip_prefix(&canon_root).ok()?;
+        let rel = canon_path.strip_prefix(canon_root).ok()?;
         if rel.as_os_str().is_empty() {
             return None;
         }
@@ -345,31 +421,38 @@ mod tests {
             .is_err()
         );
 
+        let roots = CanonicalRoots::new(&repo, &allow).unwrap();
         let dep_uri = Url::from_file_path(&dep_file).unwrap().to_string();
         let ws_uri = Url::from_file_path(&ws_file).unwrap().to_string();
         let sib_uri = Url::from_file_path(&sib_file).unwrap().to_string();
         assert_eq!(
-            normalize_lsp_uri(&ws_uri, &repo, &allow),
+            roots.normalize_lsp_uri(&ws_uri),
             Some(NormalizedPath {
                 path: "src/lib.rs".to_string(),
                 in_workspace: true,
             })
         );
         assert!(
-            normalize_lsp_uri(&dep_uri, &repo, &allow)
+            roots
+                .normalize_lsp_uri(&dep_uri)
                 .is_some_and(|p| !p.in_workspace && p.path.ends_with("crate-1/lib.rs"))
         );
-        assert_eq!(normalize_lsp_uri(&sib_uri, &repo, &allow), None);
+        assert_eq!(roots.normalize_lsp_uri(&sib_uri), None);
         let root_uri = Url::from_file_path(&repo).unwrap().to_string();
-        assert_eq!(normalize_lsp_uri(&root_uri, &repo, &allow), None);
+        assert_eq!(roots.normalize_lsp_uri(&root_uri), None);
 
         assert_eq!(
-            to_repo_relative_posix(&repo, &repo.join("src/escape.rs")),
+            to_repo_relative_posix_with_canon(
+                &repo,
+                Some(&roots.repo_root),
+                &repo.join("src/escape.rs")
+            ),
             None
         );
         assert_eq!(
-            to_repo_relative_posix(
+            to_repo_relative_posix_with_canon(
                 &repo,
+                Some(&roots.repo_root),
                 Path::new(&format!("{}/src/../outside.rs", repo.display()))
             ),
             None
@@ -382,6 +465,31 @@ mod tests {
         assert!(huge_slice.truncated);
         assert!(huge_slice.content.is_empty());
         assert_eq!(huge_slice.end_line, 0);
+
+        let short_slice = read_dependency_lines(&dep_file, 1, 500).unwrap();
+        assert_eq!(short_slice.end_line, 3);
+        assert!(!short_slice.truncated);
+
+        let beyond_slice = read_dependency_lines(&dep_file, 10, 20).unwrap();
+        assert_eq!(beyond_slice.end_line, 0);
+        assert!(beyond_slice.content.is_empty());
+        assert!(!beyond_slice.truncated);
+
+        let long_file = allow_root.join("crate-1/long.rs");
+        let long_body: String = (1..=405).map(|i| format!("line {i}\n")).collect();
+        fs::write(&long_file, long_body).unwrap();
+        let long_slice = read_dependency_lines(&long_file, 1, 500).unwrap();
+        assert!(long_slice.truncated);
+        assert_eq!(long_slice.end_line, 400);
+        assert_eq!(long_slice.total_lines, 405);
+
+        let bin_file = allow_root.join("crate-1/bin.rs");
+        fs::write(&bin_file, b"abc\0def").unwrap();
+        assert!(read_dependency_lines(&bin_file, 1, 1).is_err());
+
+        let invalid_utf8 = allow_root.join("crate-1/bad_utf8.rs");
+        fs::write(&invalid_utf8, [0xff, 0xfe]).unwrap();
+        assert!(read_dependency_lines(&invalid_utf8, 1, 1).is_err());
 
         let slice = read_dependency_lines(&dep_file, 2, 3).unwrap();
         assert_eq!(slice.content, "line2\nline3");

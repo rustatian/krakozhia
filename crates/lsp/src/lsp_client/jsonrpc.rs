@@ -10,9 +10,9 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
-use tokio::sync::{Mutex, Notify, oneshot};
+use tokio::sync::{Mutex, Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout, timeout_at};
 
 use crate::error::LspServiceError;
 use crate::process::{ProcessGroupGuard, terminate_and_wait};
@@ -20,6 +20,7 @@ use crate::process::{ProcessGroupGuard, terminate_and_wait};
 const MAX_LSP_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_LSP_HEADER_LINE_BYTES: usize = 4096;
 const MAX_LSP_HEADERS: usize = 32;
+const STDIN_CHANNEL_CAPACITY: usize = 64;
 const SHUTDOWN_RPC_TIMEOUT: Duration = Duration::from_secs(3);
 const EXIT_GRACE_TIMEOUT: Duration = Duration::from_millis(500);
 
@@ -31,14 +32,20 @@ struct ProgressState {
     saw_progress: bool,
 }
 
+// Declare pg_guard before child so reverse field drop order signals -pgid before Child is reaped.
 struct ChildHandle {
-    child: Child,
     pg_guard: ProcessGroupGuard,
+    child: Child,
+}
+
+enum WaitAction {
+    Ready,
+    WaitUntil(Instant),
 }
 
 /// Thread-safe handle to a running stdio JSON-RPC 2.0 LSP server.
 pub(crate) struct JsonRpcClient {
-    stdin: Arc<Mutex<ChildStdin>>,
+    writer_tx: mpsc::Sender<Vec<u8>>,
     pending: Arc<Mutex<PendingMap>>,
     progress: Arc<Mutex<ProgressState>>,
     progress_notify: Arc<Notify>,
@@ -46,12 +53,13 @@ pub(crate) struct JsonRpcClient {
     next_id: AtomicI64,
     shutdown_lock: Mutex<()>,
     child: Mutex<Option<ChildHandle>>,
+    writer_task: Mutex<Option<JoinHandle<()>>>,
     reader_task: Mutex<Option<JoinHandle<()>>>,
     stderr_task: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl JsonRpcClient {
-    /// Spawns `program` with `args` in its own process group and starts stdio reader tasks.
+    /// Spawns `program` with `args` in its own process group and starts stdio tasks.
     pub(crate) fn spawn(
         program: &str,
         args: &[String],
@@ -77,9 +85,10 @@ impl JsonRpcClient {
         })?;
         let pg_guard = ProcessGroupGuard::new(child.id());
 
-        let stdin = Arc::new(Mutex::new(child.stdin.take().ok_or_else(|| {
-            LspServiceError::Internal("lsp stdin pipe missing".to_string())
-        })?));
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| LspServiceError::Internal("lsp stdin pipe missing".to_string()))?;
         let stdout = child
             .stdout
             .take()
@@ -89,6 +98,7 @@ impl JsonRpcClient {
             .take()
             .ok_or_else(|| LspServiceError::Internal("lsp stderr pipe missing".to_string()))?;
 
+        let (writer_tx, writer_rx) = mpsc::channel(STDIN_CHANNEL_CAPACITY);
         let pending = Arc::new(Mutex::new(HashMap::new()));
         let progress = Arc::new(Mutex::new(ProgressState {
             active_tokens: HashSet::new(),
@@ -98,9 +108,16 @@ impl JsonRpcClient {
         let progress_notify = Arc::new(Notify::new());
         let alive = Arc::new(AtomicBool::new(true));
 
+        let writer_task = tokio::spawn(stdin_writer_loop(
+            stdin,
+            writer_rx,
+            Arc::clone(&alive),
+            Arc::clone(&pending),
+            Arc::clone(&progress_notify),
+        ));
         let reader_task = tokio::spawn(stdout_reader_loop(
             stdout,
-            Arc::clone(&stdin),
+            writer_tx.clone(),
             Arc::clone(&pending),
             Arc::clone(&progress),
             Arc::clone(&progress_notify),
@@ -110,14 +127,15 @@ impl JsonRpcClient {
         let stderr_task = tokio::spawn(stderr_drain_loop(stderr, server_label));
 
         Ok(Self {
-            stdin,
+            writer_tx,
             pending,
             progress,
             progress_notify,
             alive,
             next_id: AtomicI64::new(1),
             shutdown_lock: Mutex::new(()),
-            child: Mutex::new(Some(ChildHandle { child, pg_guard })),
+            child: Mutex::new(Some(ChildHandle { pg_guard, child })),
+            writer_task: Mutex::new(Some(writer_task)),
             reader_task: Mutex::new(Some(reader_task)),
             stderr_task: Mutex::new(Some(stderr_task)),
         })
@@ -127,12 +145,19 @@ impl JsonRpcClient {
         self.alive.load(Ordering::Acquire)
     }
 
-    pub(crate) async fn is_quiescent(&self) -> bool {
+    pub(crate) async fn is_quiescent(&self, require_server_status: bool) -> bool {
         let state = self.progress.lock().await;
-        state.quiescent == Some(true) && state.active_tokens.is_empty()
+        if !state.active_tokens.is_empty() {
+            return false;
+        }
+        if require_server_status {
+            state.quiescent == Some(true)
+        } else {
+            state.quiescent != Some(false) && (state.quiescent == Some(true) || state.saw_progress)
+        }
     }
 
-    /// Sends a JSON-RPC request and waits up to `req_timeout` for its response.
+    /// Sends a JSON-RPC request and waits up to `req_timeout` for send and response.
     pub(crate) async fn request(
         &self,
         method: &str,
@@ -153,6 +178,7 @@ impl JsonRpcClient {
         params: Value,
         req_timeout: Duration,
     ) -> Result<Value, LspServiceError> {
+        let deadline = Instant::now() + req_timeout;
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         {
@@ -172,12 +198,12 @@ impl JsonRpcClient {
             "method": method,
             "params": params,
         });
-        if let Err(err) = write_jsonrpc_frame(&self.stdin, &payload).await {
+        if let Err(err) = self.enqueue_frame_until(&payload, deadline).await {
             self.pending.lock().await.remove(&id);
             return Err(err);
         }
 
-        match timeout(req_timeout, rx).await {
+        match timeout_at(deadline, rx).await {
             Ok(Ok(Ok(result))) => Ok(result),
             Ok(Ok(Err(rpc_err))) => Err(LspServiceError::Internal(format!(
                 "lsp request {method} failed: {rpc_err}"
@@ -194,23 +220,51 @@ impl JsonRpcClient {
         }
     }
 
-    /// Sends a JSON-RPC notification without waiting for a response.
-    pub(crate) async fn notify(&self, method: &str, params: Value) -> Result<(), LspServiceError> {
+    /// Sends a JSON-RPC notification bounded by `send_timeout`.
+    pub(crate) async fn notify(
+        &self,
+        method: &str,
+        params: Value,
+        send_timeout: Duration,
+    ) -> Result<(), LspServiceError> {
         if !self.is_alive() {
             return Err(LspServiceError::Unavailable(
                 "lsp server process is not running".to_string(),
             ));
         }
-        self.notify_unchecked(method, params).await
+        self.notify_unchecked(method, params, send_timeout).await
     }
 
-    async fn notify_unchecked(&self, method: &str, params: Value) -> Result<(), LspServiceError> {
+    async fn notify_unchecked(
+        &self,
+        method: &str,
+        params: Value,
+        send_timeout: Duration,
+    ) -> Result<(), LspServiceError> {
         let payload = json!({
             "jsonrpc": "2.0",
             "method": method,
             "params": params,
         });
-        write_jsonrpc_frame(&self.stdin, &payload).await
+        self.enqueue_frame_until(&payload, Instant::now() + send_timeout)
+            .await
+    }
+
+    async fn enqueue_frame_until(
+        &self,
+        payload: &Value,
+        deadline: Instant,
+    ) -> Result<(), LspServiceError> {
+        let frame = encode_jsonrpc_frame(payload)?;
+        match timeout_at(deadline, self.writer_tx.send(frame)).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(_)) => Err(LspServiceError::Unavailable(
+                "lsp stdin writer closed".to_string(),
+            )),
+            Err(_) => Err(LspServiceError::Timeout(
+                "lsp stdin write timed out".to_string(),
+            )),
+        }
     }
 
     /// Waits for initial indexing to finish, returning `true` if quiescent or `false` on timeout.
@@ -219,47 +273,54 @@ impl JsonRpcClient {
         wait_timeout: Duration,
         require_server_status: bool,
     ) -> bool {
-        let start = tokio::time::Instant::now();
+        let start = Instant::now();
         let deadline = start + wait_timeout;
         let settle_until = (start + Duration::from_millis(500)).min(deadline);
 
         loop {
+            // Register the waiter before inspecting alive/progress so no notify_waiters() is lost.
+            let notified = self.progress_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
             if !self.is_alive() {
                 return false;
             }
-            let (ready, waiting_status) = {
+            let action = {
                 let state = self.progress.lock().await;
-                if state.quiescent == Some(true) && state.active_tokens.is_empty() {
-                    (true, false)
-                } else if state.quiescent == Some(false)
-                    || !state.active_tokens.is_empty()
-                    || require_server_status
-                {
-                    (false, true)
-                } else if state.saw_progress {
-                    (true, false)
-                } else {
-                    (tokio::time::Instant::now() >= settle_until, false)
+                match (
+                    state.quiescent,
+                    state.active_tokens.is_empty(),
+                    require_server_status,
+                    state.saw_progress,
+                ) {
+                    (Some(true), true, _, _) => WaitAction::Ready,
+                    (Some(false), _, _, _) | (_, false, _, _) | (None, true, true, _) => {
+                        WaitAction::WaitUntil(deadline)
+                    }
+                    (None, true, false, true) => WaitAction::Ready,
+                    (None, true, false, false) => {
+                        if Instant::now() >= settle_until {
+                            WaitAction::Ready
+                        } else {
+                            WaitAction::WaitUntil(settle_until)
+                        }
+                    }
                 }
             };
-            if ready {
-                return true;
-            }
-            let now = tokio::time::Instant::now();
+            let sleep_until = match action {
+                WaitAction::Ready => return true,
+                WaitAction::WaitUntil(target) => target,
+            };
+            let now = Instant::now();
             if now >= deadline {
                 return false;
             }
-            let sleep_until = if waiting_status {
-                deadline
-            } else {
-                settle_until
-            };
-            let remaining = sleep_until.saturating_duration_since(now);
-            let _ = timeout(remaining, self.progress_notify.notified()).await;
+            let _ = timeout(sleep_until.saturating_duration_since(now), notified).await;
         }
     }
 
-    /// Sends LSP `shutdown` and `exit`, then terminates and reaps the child process group.
+    /// Sends bounded LSP `shutdown` and `exit`, then terminates and reaps the child process group.
     pub(crate) async fn shutdown(&self) {
         let _shutdown_guard = self.shutdown_lock.lock().await;
         let was_alive = self.alive.swap(false, Ordering::AcqRel);
@@ -267,7 +328,9 @@ impl JsonRpcClient {
             let _ = self
                 .request_unchecked("shutdown", Value::Null, SHUTDOWN_RPC_TIMEOUT)
                 .await;
-            let _ = self.notify_unchecked("exit", Value::Null).await;
+            let _ = self
+                .notify_unchecked("exit", Value::Null, SHUTDOWN_RPC_TIMEOUT)
+                .await;
         }
         fail_all_pending(&self.pending, "lsp server shutting down").await;
         self.progress_notify.notify_waiters();
@@ -279,8 +342,14 @@ impl JsonRpcClient {
             ) {
                 handle.pg_guard.disarm();
             } else {
+                if let Some(task) = self.writer_task.lock().await.take() {
+                    task.abort();
+                }
                 terminate_and_wait(&mut handle.child, &mut handle.pg_guard).await;
             }
+        }
+        if let Some(task) = self.writer_task.lock().await.take() {
+            task.abort();
         }
         if let Some(task) = self.reader_task.lock().await.take() {
             task.abort();
@@ -291,32 +360,36 @@ impl JsonRpcClient {
     }
 }
 
-async fn write_jsonrpc_frame(
-    stdin: &Arc<Mutex<ChildStdin>>,
-    payload: &Value,
-) -> Result<(), LspServiceError> {
+fn encode_jsonrpc_frame(payload: &Value) -> Result<Vec<u8>, LspServiceError> {
     let encoded = serde_json::to_vec(payload)
         .map_err(|err| LspServiceError::Internal(format!("jsonrpc encode failed: {err}")))?;
     let header = format!("Content-Length: {}\r\n\r\n", encoded.len());
-    let mut writer = stdin.lock().await;
-    writer
-        .write_all(header.as_bytes())
-        .await
-        .map_err(|err| LspServiceError::Unavailable(format!("lsp write failed: {err}")))?;
-    writer
-        .write_all(&encoded)
-        .await
-        .map_err(|err| LspServiceError::Unavailable(format!("lsp write failed: {err}")))?;
-    writer
-        .flush()
-        .await
-        .map_err(|err| LspServiceError::Unavailable(format!("lsp flush failed: {err}")))?;
-    Ok(())
+    let mut frame = Vec::with_capacity(header.len() + encoded.len());
+    frame.extend_from_slice(header.as_bytes());
+    frame.extend_from_slice(&encoded);
+    Ok(frame)
+}
+
+async fn stdin_writer_loop(
+    mut stdin: ChildStdin,
+    mut rx: mpsc::Receiver<Vec<u8>>,
+    alive: Arc<AtomicBool>,
+    pending: Arc<Mutex<PendingMap>>,
+    progress_notify: Arc<Notify>,
+) {
+    while let Some(frame) = rx.recv().await {
+        if stdin.write_all(&frame).await.is_err() || stdin.flush().await.is_err() {
+            break;
+        }
+    }
+    alive.store(false, Ordering::Release);
+    fail_all_pending(&pending, "lsp stdin closed").await;
+    progress_notify.notify_waiters();
 }
 
 async fn stdout_reader_loop(
     stdout: tokio::process::ChildStdout,
-    stdin: Arc<Mutex<ChildStdin>>,
+    writer_tx: mpsc::Sender<Vec<u8>>,
     pending: Arc<Mutex<PendingMap>>,
     progress: Arc<Mutex<ProgressState>>,
     progress_notify: Arc<Notify>,
@@ -339,7 +412,13 @@ async fn stdout_reader_loop(
             tracing::debug!("ignoring malformed jsonrpc frame from lsp server");
             continue;
         };
-        dispatch_message(msg, &stdin, &pending, &progress, &progress_notify).await;
+        if dispatch_message(msg, &writer_tx, &pending, &progress, &progress_notify)
+            .await
+            .is_err()
+        {
+            tracing::warn!("lsp reply queue full or closed; closing stalled session");
+            break;
+        }
     }
 
     alive.store(false, Ordering::Release);
@@ -376,11 +455,11 @@ async fn read_content_length<R: AsyncBufReadExt + Unpin>(reader: &mut R) -> Opti
 
 async fn dispatch_message(
     msg: Value,
-    stdin: &Arc<Mutex<ChildStdin>>,
+    writer_tx: &mpsc::Sender<Vec<u8>>,
     pending: &Arc<Mutex<PendingMap>>,
     progress: &Arc<Mutex<ProgressState>>,
     progress_notify: &Arc<Notify>,
-) {
+) -> Result<(), ()> {
     let method = msg.get("method").and_then(Value::as_str);
     let id = msg.get("id");
 
@@ -392,19 +471,16 @@ async fn dispatch_message(
                 "id": id.clone(),
                 "result": result,
             });
-            // Write server->client replies off the stdout reader task so a full stdin pipe cannot deadlock.
-            let stdin = Arc::clone(stdin);
-            tokio::spawn(async move {
-                let _ = write_jsonrpc_frame(&stdin, &reply).await;
-            });
+            let frame = encode_jsonrpc_frame(&reply).map_err(|_| ())?;
+            writer_tx.try_send(frame).map_err(|_| ())?;
         }
         (None, Some(id)) => {
             let Some(req_id) = id.as_i64() else {
-                return;
+                return Ok(());
             };
             let tx = pending.lock().await.remove(&req_id);
             let Some(tx) = tx else {
-                return;
+                return Ok(());
             };
             let outcome = if let Some(err) = msg.get("error") {
                 Err(err.to_string())
@@ -418,6 +494,7 @@ async fn dispatch_message(
         }
         (None, None) => {}
     }
+    Ok(())
 }
 
 fn server_request_reply(method: &str, params: Option<&Value>) -> Value {
