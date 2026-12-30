@@ -46,7 +46,7 @@ pub fn validate_relative_path(raw: &str) -> Result<String, ArtifactError> {
 }
 
 /// Resolves `rel_path` strictly inside `root`, rejecting traversal and symlink escapes.
-fn contained_target(root: &Path, rel_path: &str) -> Result<PathBuf, ArtifactError> {
+pub(crate) fn contained_target(root: &Path, rel_path: &str) -> Result<PathBuf, ArtifactError> {
     let clean = validate_relative_path(rel_path)?;
     let abs_root = absolutize(root)?;
     let mut current = abs_root.clone();
@@ -68,7 +68,7 @@ fn contained_target(root: &Path, rel_path: &str) -> Result<PathBuf, ArtifactErro
     Ok(current)
 }
 
-fn absolutize(path: &Path) -> io::Result<PathBuf> {
+pub(crate) fn absolutize(path: &Path) -> io::Result<PathBuf> {
     let joined = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -123,16 +123,51 @@ pub fn write_file_atomic(
     mode: u32,
     replace_read_only: bool,
 ) -> io::Result<()> {
+    write_file_via_temp(target, data, mode, replace_read_only, true)
+}
+
+/// Writes `data` to disposable cache file `target` with `mode` without per-file `fsync`.
+pub(crate) fn write_file_unsynced(
+    target: &Path,
+    data: &[u8],
+    mode: u32,
+    is_new: bool,
+) -> io::Result<()> {
+    if is_new {
+        let mut file = create_new_file_with_mode(target, mode)?;
+        if let Err(err) = file.write_all(data) {
+            drop(file);
+            let _ = set_mode(target, 0o600);
+            let _ = fs::remove_file(target);
+            return Err(err);
+        }
+        return Ok(());
+    }
+    write_file_via_temp(target, data, mode, true, false)
+}
+
+fn write_file_via_temp(
+    target: &Path,
+    data: &[u8],
+    mode: u32,
+    replace_read_only: bool,
+    sync: bool,
+) -> io::Result<()> {
     let parent = target.parent().ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidInput, "target path has no parent dir")
     })?;
     let tmp_path = parent.join(format!(".krakozhia-tmp-{}", Uuid::new_v4().simple()));
+    let create_mode = if sync { 0o600 } else { mode };
     let write_res = (|| -> io::Result<()> {
-        let mut file = create_new_file_with_mode(&tmp_path, 0o600)?;
+        let mut file = create_new_file_with_mode(&tmp_path, create_mode)?;
         file.write_all(data)?;
-        file.sync_all()?;
+        if sync {
+            file.sync_all()?;
+        }
         drop(file);
-        set_mode(&tmp_path, mode)?;
+        if create_mode != mode {
+            set_mode(&tmp_path, mode)?;
+        }
         if let Err(err) = fs::rename(&tmp_path, target) {
             if !replace_read_only {
                 return Err(err);
@@ -389,5 +424,15 @@ mod tests {
         assert_eq!(fs::read(&target).unwrap(), b"one");
         write_file_atomic(&target, b"two", 0o400, true).unwrap();
         assert_eq!(fs::read(&target).unwrap(), b"two");
+
+        let unsynced = existing.join("unsynced.txt");
+        write_file_unsynced(&unsynced, b"first", 0o400, true).unwrap();
+        assert_eq!(fs::read(&unsynced).unwrap(), b"first");
+        write_file_unsynced(&unsynced, b"second", 0o600, false).unwrap();
+        assert_eq!(fs::read(&unsynced).unwrap(), b"second");
+        assert_eq!(
+            fs::metadata(&unsynced).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
     }
 }

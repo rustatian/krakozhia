@@ -1,8 +1,9 @@
 //! Safe `tar.zst` packing and extraction for full-repo snapshots and the single skills bundle.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
+use std::fs;
 use std::io::{self, Read as _};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use bytes::Bytes;
 use krakozhia_protocol::review::RevisionSnapshotMeta;
@@ -14,7 +15,9 @@ use krakozhia_protocol::skill::{
 use tar::{Archive, Builder, EntryType, Header};
 
 use crate::error::ArtifactError;
-use crate::fs::{FastExtractor, validate_relative_path};
+use crate::fs::{
+    FastExtractor, absolutize, create_dir_all_private, validate_relative_path, write_file_unsynced,
+};
 
 /// Maximum byte size for a repository or `before/` file inside a snapshot (256 KiB).
 pub const MAX_SNAPSHOT_FILE_BYTES: usize = 256 * 1024;
@@ -271,12 +274,377 @@ fn extract_repo_snapshot_with_limits(
     meta.ok_or_else(|| ArtifactError::InvalidPath("snapshot is missing meta.json".to_string()))
 }
 
+/// Result of incrementally syncing a snapshot's `repo/` tree into a writable directory.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SyncedRepoSnapshot {
+    /// Snapshot metadata loaded from `meta.json`.
+    pub meta: RevisionSnapshotMeta,
+    /// Full set of repository-relative files managed by the synced snapshot.
+    pub managed_files: BTreeSet<String>,
+    /// Files newly created during this sync.
+    pub created_paths: Vec<String>,
+    /// Existing files whose contents changed and were rewritten during this sync.
+    pub modified_paths: Vec<String>,
+    /// Previously managed files deleted because they are absent from the new snapshot.
+    pub deleted_paths: Vec<String>,
+}
+
 /// Extracts a repository `.tar.zst` archive into `dest_dir` on a blocking worker thread.
 pub async fn extract_repo_snapshot_async(
     archive: Bytes,
     dest_dir: std::path::PathBuf,
 ) -> Result<RevisionSnapshotMeta, ArtifactError> {
     tokio::task::spawn_blocking(move || extract_repo_snapshot(&archive, &dest_dir)).await?
+}
+
+/// Incrementally syncs only the `repo/` entries of a validated snapshot into writable `repo_dir`.
+///
+/// The full archive is validated before any filesystem mutation so corrupt snapshots leave `repo_dir` intact.
+pub async fn sync_repo_snapshot_async(
+    archive: Bytes,
+    repo_dir: std::path::PathBuf,
+    previous_managed_files: BTreeSet<String>,
+) -> Result<SyncedRepoSnapshot, ArtifactError> {
+    let limits = ArchiveLimits {
+        max_entry_bytes: MAX_SNAPSHOT_METADATA_BYTES,
+        max_total_bytes: MAX_SNAPSHOT_TOTAL_BYTES,
+        max_entries: MAX_SNAPSHOT_ENTRIES,
+    };
+    tokio::task::spawn_blocking(move || {
+        sync_repo_snapshot_with_limits(
+            &archive,
+            &repo_dir,
+            &previous_managed_files,
+            &limits,
+            MAX_SNAPSHOT_FILE_BYTES,
+            MAX_SNAPSHOT_LOCKFILE_BYTES,
+        )
+    })
+    .await?
+}
+
+fn sync_repo_snapshot_with_limits(
+    archive: &[u8],
+    repo_dir: &Path,
+    previous_managed_files: &BTreeSet<String>,
+    limits: &ArchiveLimits,
+    max_file_bytes: usize,
+    max_lockfile_bytes: usize,
+) -> Result<SyncedRepoSnapshot, ArtifactError> {
+    // Pass 1: validate the entire archive while storing only repo/ paths (O(paths) RAM).
+    let mut meta: Option<RevisionSnapshotMeta> = None;
+    let mut seen = BTreeSet::new();
+    let mut repo_paths = BTreeSet::new();
+
+    visit_archive_entries(archive, limits, |entry| {
+        if seen.contains(&entry.rel_path) {
+            return Err(ArtifactError::InvalidPath(format!(
+                "duplicate archive entry {:?}",
+                entry.rel_path
+            )));
+        }
+        match entry.rel_path.as_str() {
+            "meta.json" => {
+                let parsed: RevisionSnapshotMeta = serde_json::from_slice(&entry.bytes)?;
+                meta = Some(parsed);
+            }
+            "diff.patch" | "delta.patch" => {}
+            path if path.starts_with("repo/") => {
+                let inner = path.strip_prefix("repo/").unwrap_or(path);
+                validate_snapshot_file_entry(
+                    path,
+                    inner,
+                    true,
+                    entry.bytes.len(),
+                    max_file_bytes,
+                    max_lockfile_bytes,
+                )?;
+                repo_paths.insert(inner.to_string());
+            }
+            path if path.starts_with("before/") => {
+                let inner = path.strip_prefix("before/").unwrap_or(path);
+                validate_snapshot_file_entry(
+                    path,
+                    inner,
+                    false,
+                    entry.bytes.len(),
+                    max_file_bytes,
+                    max_lockfile_bytes,
+                )?;
+            }
+            _ => {
+                return Err(ArtifactError::InvalidPath(format!(
+                    "unexpected snapshot entry {:?}",
+                    entry.rel_path
+                )));
+            }
+        }
+        seen.insert(entry.rel_path);
+        Ok(())
+    })?;
+
+    let meta = meta
+        .ok_or_else(|| ArtifactError::InvalidPath("snapshot is missing meta.json".to_string()))?;
+
+    create_dir_all_private(repo_dir)?;
+    let abs_root = absolutize(repo_dir)?;
+    let mut delete_set = BTreeSet::new();
+    for old_rel in previous_managed_files {
+        let clean = validate_relative_path(old_rel)?;
+        if !repo_paths.contains(&clean) {
+            delete_set.insert(clean);
+        }
+    }
+
+    // Pre-validate all delete and write targets against cached non-symlink parent dirs.
+    let mut verified_dirs = HashSet::new();
+    verified_dirs.insert(abs_root.clone());
+    let mut replaceable_dirs = Vec::new();
+    let mut delete_targets = Vec::with_capacity(delete_set.len());
+    for old_rel in &delete_set {
+        let target = verify_sync_path(
+            &abs_root,
+            old_rel,
+            &delete_set,
+            &mut verified_dirs,
+            &mut replaceable_dirs,
+            true,
+        )?;
+        delete_targets.push((old_rel.clone(), target));
+    }
+    for rel_path in &repo_paths {
+        let _ = verify_sync_path(
+            &abs_root,
+            rel_path,
+            &delete_set,
+            &mut verified_dirs,
+            &mut replaceable_dirs,
+            false,
+        )?;
+    }
+
+    let mut deleted_paths = Vec::new();
+    for (old_rel, target) in delete_targets {
+        match fs::remove_file(&target) {
+            Ok(()) => {
+                deleted_paths.push(old_rel);
+                prune_empty_parents(&target, &abs_root);
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+    for dir in replaceable_dirs {
+        match fs::remove_dir(&dir) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+
+    // Pass 2: stream validated repo/ entries one file at a time (O(single file) RAM).
+    let mut created_dirs = HashSet::new();
+    created_dirs.insert(abs_root.clone());
+    let mut created_paths = Vec::new();
+    let mut modified_paths = Vec::new();
+    visit_archive_entries(archive, limits, |entry| {
+        let Some(inner) = entry.rel_path.strip_prefix("repo/") else {
+            return Ok(());
+        };
+        let target = abs_root.join(inner);
+        let is_new = match fs::symlink_metadata(&target) {
+            Ok(metadata) => {
+                if !metadata.file_type().is_file() {
+                    return Err(ArtifactError::InvalidPath(format!(
+                        "snapshot target {inner:?} is not a regular file"
+                    )));
+                }
+                if metadata.len() == entry.bytes.len() as u64
+                    && fs::read(&target).is_ok_and(|existing| existing == entry.bytes)
+                {
+                    return Ok(());
+                }
+                false
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => true,
+            Err(err) => return Err(err.into()),
+        };
+        if let Some(parent) = target.parent()
+            && !created_dirs.contains(parent)
+        {
+            ensure_sync_parent_dirs(&abs_root, parent, &mut created_dirs)?;
+        }
+        write_file_unsynced(&target, &entry.bytes, 0o600, is_new)?;
+        if is_new {
+            created_paths.push(inner.to_string());
+        } else {
+            modified_paths.push(inner.to_string());
+        }
+        Ok(())
+    })?;
+
+    created_paths.sort();
+    modified_paths.sort();
+    Ok(SyncedRepoSnapshot {
+        meta,
+        managed_files: repo_paths,
+        created_paths,
+        modified_paths,
+        deleted_paths,
+    })
+}
+
+fn verify_sync_path(
+    abs_root: &Path,
+    rel_path: &str,
+    delete_set: &BTreeSet<String>,
+    verified_dirs: &mut HashSet<PathBuf>,
+    replaceable_dirs: &mut Vec<PathBuf>,
+    for_delete: bool,
+) -> Result<PathBuf, ArtifactError> {
+    let mut current = abs_root.to_path_buf();
+    let mut ancestor_rel = String::new();
+    let mut segments = rel_path.split('/').peekable();
+
+    while let Some(seg) = segments.next() {
+        let is_last = segments.peek().is_none();
+        current.push(seg);
+        if !ancestor_rel.is_empty() {
+            ancestor_rel.push('/');
+        }
+        ancestor_rel.push_str(seg);
+
+        if !is_last && verified_dirs.contains(&current) {
+            continue;
+        }
+        match fs::symlink_metadata(&current) {
+            Ok(meta) => {
+                let ft = meta.file_type();
+                if ft.is_symlink() {
+                    return Err(ArtifactError::InvalidPath(format!(
+                        "path {rel_path:?} traverses a symlink"
+                    )));
+                }
+                if is_last {
+                    if ft.is_dir() {
+                        if for_delete {
+                            return Err(ArtifactError::InvalidPath(format!(
+                                "delete target {rel_path:?} is a directory"
+                            )));
+                        }
+                        verify_replaceable_dir(
+                            &current,
+                            &ancestor_rel,
+                            delete_set,
+                            replaceable_dirs,
+                        )?;
+                    } else if !ft.is_file() {
+                        return Err(ArtifactError::InvalidPath(format!(
+                            "snapshot target {rel_path:?} is not a regular file"
+                        )));
+                    }
+                } else if ft.is_dir() {
+                    verified_dirs.insert(current.clone());
+                } else if !for_delete && ft.is_file() && delete_set.contains(&ancestor_rel) {
+                    // Valid file-to-directory replacement scheduled in delete_set.
+                    return Ok(abs_root.join(rel_path));
+                } else {
+                    return Err(ArtifactError::InvalidPath(format!(
+                        "path {rel_path:?} traverses a non-directory"
+                    )));
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                return Ok(abs_root.join(rel_path));
+            }
+            Err(err) if !for_delete && err.kind() == io::ErrorKind::NotADirectory => {
+                return Err(ArtifactError::InvalidPath(format!(
+                    "path {rel_path:?} traverses a non-directory"
+                )));
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(current)
+}
+
+fn verify_replaceable_dir(
+    dir: &Path,
+    rel_prefix: &str,
+    delete_set: &BTreeSet<String>,
+    replaceable_dirs: &mut Vec<PathBuf>,
+) -> Result<(), ArtifactError> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            return Err(ArtifactError::InvalidPath(format!(
+                "non-UTF-8 entry under {rel_prefix:?}"
+            )));
+        };
+        let child_rel = format!("{rel_prefix}/{name_str}");
+        let child_path = entry.path();
+        let ft = fs::symlink_metadata(&child_path)?.file_type();
+        if ft.is_symlink() {
+            return Err(ArtifactError::InvalidPath(format!(
+                "directory {rel_prefix:?} contains symlink {child_rel:?}"
+            )));
+        }
+        if ft.is_dir() {
+            verify_replaceable_dir(&child_path, &child_rel, delete_set, replaceable_dirs)?;
+        } else if !ft.is_file() || !delete_set.contains(&child_rel) {
+            return Err(ArtifactError::InvalidPath(format!(
+                "snapshot target {rel_prefix:?} collides with existing entry {child_rel:?}"
+            )));
+        }
+    }
+    replaceable_dirs.push(dir.to_path_buf());
+    Ok(())
+}
+
+fn ensure_sync_parent_dirs(
+    abs_root: &Path,
+    parent: &Path,
+    created_dirs: &mut HashSet<PathBuf>,
+) -> Result<(), ArtifactError> {
+    let rel_parent = parent
+        .strip_prefix(abs_root)
+        .map_err(|_| ArtifactError::InvalidPath("snapshot path escapes repo_dir".to_string()))?;
+    let mut current = abs_root.to_path_buf();
+    for comp in rel_parent.components() {
+        current.push(comp);
+        if created_dirs.contains(&current) {
+            continue;
+        }
+        match fs::symlink_metadata(&current) {
+            Ok(meta) => {
+                if !meta.file_type().is_dir() {
+                    return Err(ArtifactError::InvalidPath(
+                        "snapshot parent is not a directory".to_string(),
+                    ));
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                create_dir_all_private(&current)?;
+            }
+            Err(err) => return Err(err.into()),
+        }
+        created_dirs.insert(current.clone());
+    }
+    Ok(())
+}
+
+fn prune_empty_parents(file_path: &Path, stop_root: &Path) {
+    let mut current = file_path.parent();
+    while let Some(dir) = current {
+        if dir == stop_root {
+            break;
+        }
+        match fs::remove_dir(dir) {
+            Ok(()) => current = dir.parent(),
+            Err(_) => break,
+        }
+    }
 }
 
 /// Packs all review skills, `manifest.json`, and optional `GLOBAL_RULES.md` into a `.tar.zst` bundle.
@@ -1166,5 +1534,415 @@ mod tests {
                 "extract should reject {tar_path}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn sync_repo_snapshot_applies_incremental_diff_and_preserves_untracked() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let limits = ArchiveLimits {
+            max_entry_bytes: 1024,
+            max_total_bytes: 4096,
+            max_entries: 20,
+        };
+        let rev1 = RepoSnapshotInput {
+            meta: RevisionSnapshotMeta {
+                head_sha: "aaa".to_string(),
+                ..Default::default()
+            },
+            repo_files: vec![
+                SnapshotFileEntry {
+                    rel_path: "src/keep.rs".to_string(),
+                    content: b"pub fn keep() {}\n".to_vec(),
+                },
+                SnapshotFileEntry {
+                    rel_path: "src/mod.rs".to_string(),
+                    content: b"pub fn v1() {}\n".to_vec(),
+                },
+                SnapshotFileEntry {
+                    rel_path: "old/gone.rs".to_string(),
+                    content: b"pub fn gone() {}\n".to_vec(),
+                },
+                SnapshotFileEntry {
+                    rel_path: "Cargo.lock".to_string(),
+                    content: vec![b'l'; 80],
+                },
+            ],
+            ..Default::default()
+        };
+        let rev1_bytes = pack_repo_snapshot_tar_zst_with_limits(&rev1, 64, 100).unwrap();
+        let tmp = TempDir::new().unwrap();
+        let repo_dir = tmp.path().join("repo");
+
+        let synced1 = sync_repo_snapshot_with_limits(
+            &rev1_bytes,
+            &repo_dir,
+            &BTreeSet::new(),
+            &limits,
+            64,
+            100,
+        )
+        .unwrap();
+        assert_eq!(synced1.meta.head_sha, "aaa");
+        assert_eq!(
+            synced1.created_paths,
+            vec!["Cargo.lock", "old/gone.rs", "src/keep.rs", "src/mod.rs"]
+        );
+        assert!(synced1.modified_paths.is_empty());
+        assert!(synced1.deleted_paths.is_empty());
+        assert_eq!(
+            fs::metadata(repo_dir.join("src/keep.rs"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+
+        let keep_ino_before = fs::metadata(repo_dir.join("src/keep.rs")).unwrap().ino();
+        let untracked = repo_dir.join("node_modules/pkg/index.js");
+        fs::create_dir_all(untracked.parent().unwrap()).unwrap();
+        fs::write(&untracked, b"module.exports = 1;\n").unwrap();
+
+        let rev2 = RepoSnapshotInput {
+            meta: RevisionSnapshotMeta {
+                head_sha: "bbb".to_string(),
+                ..Default::default()
+            },
+            repo_files: vec![
+                SnapshotFileEntry {
+                    rel_path: "src/keep.rs".to_string(),
+                    content: b"pub fn keep() {}\n".to_vec(),
+                },
+                SnapshotFileEntry {
+                    rel_path: "src/mod.rs".to_string(),
+                    content: b"pub fn v2() {}\n".to_vec(),
+                },
+                SnapshotFileEntry {
+                    rel_path: "src/new.rs".to_string(),
+                    content: b"pub fn added() {}\n".to_vec(),
+                },
+                SnapshotFileEntry {
+                    rel_path: "Cargo.lock".to_string(),
+                    content: vec![b'l'; 80],
+                },
+            ],
+            ..Default::default()
+        };
+        let rev2_bytes = pack_repo_snapshot_tar_zst_with_limits(&rev2, 64, 100).unwrap();
+        let synced2 = sync_repo_snapshot_async(rev2_bytes, repo_dir.clone(), synced1.managed_files)
+            .await
+            .unwrap();
+        assert_eq!(synced2.created_paths, vec!["src/new.rs"]);
+        assert_eq!(synced2.modified_paths, vec!["src/mod.rs"]);
+        assert_eq!(synced2.deleted_paths, vec!["old/gone.rs"]);
+        assert!(!repo_dir.join("old").exists());
+        assert_eq!(
+            fs::read_to_string(repo_dir.join("src/mod.rs")).unwrap(),
+            "pub fn v2() {}\n"
+        );
+        assert_eq!(
+            fs::metadata(repo_dir.join("src/keep.rs")).unwrap().ino(),
+            keep_ino_before
+        );
+        assert_eq!(
+            fs::read_to_string(&untracked).unwrap(),
+            "module.exports = 1;\n"
+        );
+
+        let valid_meta = serde_json::to_vec(&RevisionSnapshotMeta::default()).unwrap();
+        let bad_invalid_path_cases = [
+            (
+                "untrusted_mcp_config",
+                build_raw_tar_zst(&[
+                    RawTarEntry {
+                        path: "meta.json",
+                        kind: EntryType::Regular,
+                        data: &valid_meta,
+                    },
+                    RawTarEntry {
+                        path: "repo/.agents/mcp_config.json",
+                        kind: EntryType::Regular,
+                        data: b"{}",
+                    },
+                ]),
+            ),
+            (
+                "symlink",
+                build_raw_tar_zst(&[
+                    RawTarEntry {
+                        path: "meta.json",
+                        kind: EntryType::Regular,
+                        data: &valid_meta,
+                    },
+                    RawTarEntry {
+                        path: "repo/link",
+                        kind: EntryType::Symlink,
+                        data: b"",
+                    },
+                ]),
+            ),
+            (
+                "hardlink",
+                build_raw_tar_zst(&[
+                    RawTarEntry {
+                        path: "meta.json",
+                        kind: EntryType::Regular,
+                        data: &valid_meta,
+                    },
+                    RawTarEntry {
+                        path: "repo/hard",
+                        kind: EntryType::Link,
+                        data: b"",
+                    },
+                ]),
+            ),
+            (
+                "duplicate",
+                build_raw_tar_zst(&[
+                    RawTarEntry {
+                        path: "meta.json",
+                        kind: EntryType::Regular,
+                        data: &valid_meta,
+                    },
+                    RawTarEntry {
+                        path: "repo/a.rs",
+                        kind: EntryType::Regular,
+                        data: b"1",
+                    },
+                    RawTarEntry {
+                        path: "repo/a.rs",
+                        kind: EntryType::Regular,
+                        data: b"2",
+                    },
+                ]),
+            ),
+        ];
+        for (name, bad_bytes) in bad_invalid_path_cases {
+            let res = sync_repo_snapshot_with_limits(
+                &bad_bytes,
+                &repo_dir,
+                &synced2.managed_files,
+                &limits,
+                64,
+                100,
+            );
+            assert!(
+                matches!(res, Err(ArtifactError::InvalidPath(_))),
+                "expected InvalidPath for {name}, got {res:?}"
+            );
+            assert!(!repo_dir.join("a.rs").exists(), "{name} created a.rs");
+            assert_eq!(
+                fs::read_to_string(repo_dir.join("src/mod.rs")).unwrap(),
+                "pub fn v2() {}\n",
+                "bad snapshot {name} must not mutate repo_dir"
+            );
+        }
+
+        let oversized_bytes = build_raw_tar_zst(&[
+            RawTarEntry {
+                path: "meta.json",
+                kind: EntryType::Regular,
+                data: &valid_meta,
+            },
+            RawTarEntry {
+                path: "repo/big.rs",
+                kind: EntryType::Regular,
+                data: &[b'x'; 80],
+            },
+        ]);
+        assert!(matches!(
+            sync_repo_snapshot_with_limits(
+                &oversized_bytes,
+                &repo_dir,
+                &synced2.managed_files,
+                &limits,
+                64,
+                100,
+            ),
+            Err(ArtifactError::ArchiveLimit(_))
+        ));
+        assert!(matches!(
+            sync_repo_snapshot_with_limits(
+                b"not-valid-zstd",
+                &repo_dir,
+                &synced2.managed_files,
+                &limits,
+                64,
+                100,
+            ),
+            Err(ArtifactError::Io(_))
+        ));
+        let tiny_total = ArchiveLimits {
+            max_entry_bytes: 256,
+            max_total_bytes: valid_meta.len() + 4,
+            max_entries: 10,
+        };
+        assert!(matches!(
+            sync_repo_snapshot_with_limits(
+                &oversized_bytes,
+                &repo_dir,
+                &synced2.managed_files,
+                &tiny_total,
+                128,
+                128,
+            ),
+            Err(ArtifactError::ArchiveLimit(_))
+        ));
+
+        // Untracked file/directory collision must fail before deleting prior managed files.
+        let collision_dir = repo_dir.join("src/new.rs");
+        fs::remove_file(&collision_dir).unwrap();
+        fs::create_dir_all(collision_dir.join("child")).unwrap();
+        fs::write(collision_dir.join("child/untracked.rs"), b"keep\n").unwrap();
+        let rev3 = RepoSnapshotInput {
+            repo_files: vec![
+                SnapshotFileEntry {
+                    rel_path: "src/keep.rs".to_string(),
+                    content: b"pub fn keep() {}\n".to_vec(),
+                },
+                SnapshotFileEntry {
+                    rel_path: "src/new.rs".to_string(),
+                    content: b"pub fn file() {}\n".to_vec(),
+                },
+            ],
+            ..Default::default()
+        };
+        let rev3_bytes = pack_repo_snapshot_tar_zst_with_limits(&rev3, 64, 100).unwrap();
+        assert!(matches!(
+            sync_repo_snapshot_with_limits(
+                &rev3_bytes,
+                &repo_dir,
+                &synced2.managed_files,
+                &limits,
+                64,
+                100,
+            ),
+            Err(ArtifactError::InvalidPath(_))
+        ));
+        assert!(
+            repo_dir.join("src/mod.rs").is_file(),
+            "collision must not delete prior managed files"
+        );
+
+        // Valid tracked file-to-dir and dir-to-file replacements succeed cleanly.
+        let swap_dir = tmp.path().join("swap-repo");
+        let swap1 = RepoSnapshotInput {
+            repo_files: vec![
+                SnapshotFileEntry {
+                    rel_path: "a/b".to_string(),
+                    content: b"file-v1\n".to_vec(),
+                },
+                SnapshotFileEntry {
+                    rel_path: "c/d/e.rs".to_string(),
+                    content: b"nested-v1\n".to_vec(),
+                },
+            ],
+            ..Default::default()
+        };
+        let swap1_bytes = pack_repo_snapshot_tar_zst_with_limits(&swap1, 64, 100).unwrap();
+        let s1 = sync_repo_snapshot_with_limits(
+            &swap1_bytes,
+            &swap_dir,
+            &BTreeSet::new(),
+            &limits,
+            64,
+            100,
+        )
+        .unwrap();
+        // Add an empty directory and a nested empty subtree inside c/d before dir-to-file swap.
+        fs::create_dir_all(swap_dir.join("empty_dir")).unwrap();
+        fs::create_dir_all(swap_dir.join("c/d/empty/sub")).unwrap();
+        let swap2 = RepoSnapshotInput {
+            repo_files: vec![
+                SnapshotFileEntry {
+                    rel_path: "a/b/child.rs".to_string(),
+                    content: b"dir-v2\n".to_vec(),
+                },
+                SnapshotFileEntry {
+                    rel_path: "c/d".to_string(),
+                    content: b"file-v2\n".to_vec(),
+                },
+                SnapshotFileEntry {
+                    rel_path: "empty_dir".to_string(),
+                    content: b"replaced-empty\n".to_vec(),
+                },
+            ],
+            ..Default::default()
+        };
+        let swap2_bytes = pack_repo_snapshot_tar_zst_with_limits(&swap2, 64, 100).unwrap();
+        let s2 = sync_repo_snapshot_with_limits(
+            &swap2_bytes,
+            &swap_dir,
+            &s1.managed_files,
+            &limits,
+            64,
+            100,
+        )
+        .unwrap();
+        assert_eq!(s2.deleted_paths, vec!["a/b", "c/d/e.rs"]);
+        assert_eq!(
+            fs::read_to_string(swap_dir.join("a/b/child.rs")).unwrap(),
+            "dir-v2\n"
+        );
+        assert_eq!(
+            fs::read_to_string(swap_dir.join("c/d")).unwrap(),
+            "file-v2\n"
+        );
+        assert_eq!(
+            fs::read_to_string(swap_dir.join("empty_dir")).unwrap(),
+            "replaced-empty\n"
+        );
+
+        // Relative repo_dir sync normalizes stop_root before pruning empty parent directories.
+        let abs_repo = tmp.path().join("rel-root");
+        let cwd = std::env::current_dir().unwrap();
+        let cwd_parts: Vec<_> = cwd.components().collect();
+        let target_parts: Vec<_> = abs_repo.components().collect();
+        let common = cwd_parts
+            .iter()
+            .zip(target_parts.iter())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let mut rel_repo = PathBuf::new();
+        for _ in common..cwd_parts.len() {
+            rel_repo.push("..");
+        }
+        for part in &target_parts[common..] {
+            rel_repo.push(part);
+        }
+        assert!(!rel_repo.is_absolute());
+
+        let rel_snap1 = RepoSnapshotInput {
+            repo_files: vec![SnapshotFileEntry {
+                rel_path: "sub/only.rs".to_string(),
+                content: b"fn x() {}\n".to_vec(),
+            }],
+            ..Default::default()
+        };
+        let rel_bytes1 = pack_repo_snapshot_tar_zst_with_limits(&rel_snap1, 64, 100).unwrap();
+        let rel_s1 = sync_repo_snapshot_with_limits(
+            &rel_bytes1,
+            &rel_repo,
+            &BTreeSet::new(),
+            &limits,
+            64,
+            100,
+        )
+        .unwrap();
+        let rel_snap2 = RepoSnapshotInput::default();
+        let rel_bytes2 = pack_repo_snapshot_tar_zst_with_limits(&rel_snap2, 64, 100).unwrap();
+        let rel_s2 = sync_repo_snapshot_with_limits(
+            &rel_bytes2,
+            &rel_repo,
+            &rel_s1.managed_files,
+            &limits,
+            64,
+            100,
+        )
+        .unwrap();
+        assert_eq!(rel_s2.deleted_paths, vec!["sub/only.rs"]);
+        assert!(!abs_repo.join("sub").exists());
+        assert!(abs_repo.is_dir());
     }
 }

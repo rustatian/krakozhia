@@ -1860,6 +1860,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "krakozhia-lsp"
+version = "1.4.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "chrono",
+ "krakozhia-artifacts",
+ "krakozhia-protocol",
+ "libc",
+ "reqwest",
+ "rmcp",
+ "schemars",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.24",
+ "tokio",
+ "tokio-util",
+ "tower-http 0.7.1",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+ "walkdir",
+]
+
+[[package]]
 name = "krakozhia-protocol"
 version = "1.4.0"
 dependencies = [
