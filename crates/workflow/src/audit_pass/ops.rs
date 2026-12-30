@@ -26,6 +26,7 @@ use crate::system_time_to_utc;
 const REVIEWER_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(60);
 const LSP_PREPARE_SCHEDULE_TO_CLOSE: Duration = Duration::from_secs(420);
 const LSP_PREPARE_START_TO_CLOSE: Duration = Duration::from_secs(390);
+const LSP_PREPARE_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(30);
 const LSP_PREPARE_MAX_ATTEMPTS: u32 = 2;
 
 // Temporal Task Queue priority keys (1 = highest, 5 = lowest, default = 3).
@@ -158,8 +159,9 @@ fn lsp_prepare_activity_options(cancel: WorkflowCancellationToken) -> ActivityOp
         schedule_to_close: LSP_PREPARE_SCHEDULE_TO_CLOSE,
         start_to_close: LSP_PREPARE_START_TO_CLOSE,
     })
+    .heartbeat_timeout(LSP_PREPARE_HEARTBEAT_TIMEOUT)
     .cancellation_token(cancel)
-    .cancellation_type(ActivityCancellationType::TryCancel)
+    .cancellation_type(ActivityCancellationType::WaitCancellationCompleted)
     .retry_policy(
         RetryPolicy::builder()
             .initial_interval(Duration::from_secs(3))
@@ -388,21 +390,29 @@ mod tests {
     #[test]
     fn lsp_prepare_activity_options_match_workflow_queue_contract() {
         let opts = lsp_prepare_activity_options(WorkflowCancellationToken::new());
-        assert_eq!(
-            opts.close_timeouts.schedule_to_close(),
-            Some(LSP_PREPARE_SCHEDULE_TO_CLOSE)
-        );
-        assert_eq!(
-            opts.close_timeouts.start_to_close(),
-            Some(LSP_PREPARE_START_TO_CLOSE)
-        );
+        let schedule_to_close = opts
+            .close_timeouts
+            .schedule_to_close()
+            .expect("schedule_to_close must be set");
+        let start_to_close = opts
+            .close_timeouts
+            .start_to_close()
+            .expect("start_to_close must be set");
+        assert_eq!(schedule_to_close, Duration::from_secs(420));
+        assert_eq!(start_to_close, Duration::from_secs(390));
+        assert!(schedule_to_close >= start_to_close);
+        assert!(start_to_close > crate::lsp_sync::LSP_PREPARE_HTTP_TIMEOUT);
+        assert_eq!(opts.heartbeat_timeout, Some(Duration::from_secs(30)));
         assert_eq!(opts.task_queue, None);
-        assert_eq!(opts.cancellation_type, ActivityCancellationType::TryCancel);
+        assert_eq!(
+            opts.cancellation_type,
+            ActivityCancellationType::WaitCancellationCompleted
+        );
         let retry = opts.retry_policy.expect("retry policy must be set");
         assert_eq!(retry.initial_interval(), Duration::from_secs(3));
         assert_eq!(retry.backoff_coefficient(), 2.0);
         assert_eq!(retry.maximum_interval(), Some(Duration::from_secs(15)));
-        assert_eq!(retry.maximum_attempts(), LSP_PREPARE_MAX_ATTEMPTS);
+        assert_eq!(retry.maximum_attempts(), 2);
         assert_eq!(
             retry.non_retryable_error_types(),
             vec![ERR_TYPE_INVALID_INPUT.to_string()]

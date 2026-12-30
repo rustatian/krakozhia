@@ -2,6 +2,7 @@
 
 mod activities;
 pub mod audit_pass;
+mod internal_http;
 pub mod kb_sync;
 pub mod lsp_sync;
 pub mod review;

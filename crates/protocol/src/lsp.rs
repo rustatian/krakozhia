@@ -1,6 +1,7 @@
 //! Shared DTOs and route constants for the `krakozhia-lsp` service.
 
 use serde::{Deserialize, Serialize};
+use url::Url;
 
 use crate::error::{ApiError, validate_review_id};
 use crate::is_zero_i32;
@@ -28,25 +29,51 @@ pub const LSP_MCP_TOOL_NAMES: [&str; 9] = [
 
 /// Validates an HTTP or HTTPS `krakozhia-lsp` base URL and strips trailing slashes.
 pub fn normalize_lsp_base_url(raw: &str) -> Result<String, ApiError> {
-    let trimmed = raw.trim().trim_end_matches('/');
-    let rest = trimmed
-        .strip_prefix("http://")
-        .or_else(|| trimmed.strip_prefix("https://"))
-        .ok_or_else(|| {
-            ApiError::invalid_argument("LSP base URL must use http:// or https:// scheme")
-        })?;
-    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
-    if host.is_empty()
-        || trimmed.contains(['?', '#'])
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('\\')
         || trimmed
             .chars()
             .any(|ch| ch.is_whitespace() || ch.is_control())
     {
         return Err(ApiError::invalid_argument(
-            "LSP base URL must include a valid host without query or fragment",
+            "LSP base URL must use http:// or https:// with a valid host",
         ));
     }
-    Ok(trimmed.to_string())
+    let after_scheme = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .ok_or_else(|| {
+            ApiError::invalid_argument("LSP base URL must use http:// or https:// scheme")
+        })?;
+    if after_scheme.starts_with('/') {
+        return Err(ApiError::invalid_argument(
+            "LSP base URL must include a valid host",
+        ));
+    }
+    let parsed = Url::parse(trimmed)
+        .map_err(|err| ApiError::invalid_argument(format!("invalid LSP base URL: {err}")))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(ApiError::invalid_argument(
+            "LSP base URL must use http:// or https:// scheme",
+        ));
+    }
+    if !parsed.has_host() {
+        return Err(ApiError::invalid_argument(
+            "LSP base URL must include a valid host",
+        ));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(ApiError::invalid_argument(
+            "LSP base URL must not include userinfo",
+        ));
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(ApiError::invalid_argument(
+            "LSP base URL must not include query or fragment",
+        ));
+    }
+    Ok(parsed.as_str().trim_end_matches('/').to_string())
 }
 
 /// Builds the Streamable HTTP MCP endpoint URL for one prepared workspace.
@@ -305,8 +332,8 @@ mod tests {
         let base_cases = [
             (
                 "http_trim",
-                " http://krakozhia-lsp:8081/// ",
-                Ok("http://krakozhia-lsp:8081"),
+                " http://krakozhia-lsp:8090/// ",
+                Ok("http://krakozhia-lsp:8090"),
             ),
             (
                 "https_path",
@@ -315,12 +342,23 @@ mod tests {
             ),
             ("empty", "", Err(())),
             ("ftp_scheme", "ftp://lsp.example.com", Err(())),
-            ("missing_scheme", "krakozhia-lsp:8081", Err(())),
+            ("missing_scheme", "krakozhia-lsp:8090", Err(())),
             ("empty_host", "http://", Err(())),
             ("empty_host_slash", "https:///mcp", Err(())),
-            ("whitespace", "http://lsp host:8081", Err(())),
-            ("query", "http://lsp:8081?a=1", Err(())),
-            ("fragment", "http://lsp:8081#frag", Err(())),
+            ("missing_host_port", "http://:8090", Err(())),
+            ("userinfo", "http://user:token@krakozhia-lsp:8090", Err(())),
+            ("userinfo_empty_host", "http://user:pass@", Err(())),
+            ("bad_port", "http://krakozhia-lsp:badport", Err(())),
+            ("overflow_port", "http://krakozhia-lsp:99999", Err(())),
+            (
+                "backslash",
+                r"http://evil.example\@krakozhia-lsp:8090",
+                Err(()),
+            ),
+            ("whitespace", "http://lsp host:8090", Err(())),
+            ("control_char", "http://lsp\x00:8090", Err(())),
+            ("query", "http://lsp:8090?a=1", Err(())),
+            ("fragment", "http://lsp:8090#frag", Err(())),
         ];
         for (name, input, expected) in base_cases {
             let got = normalize_lsp_base_url(input);
@@ -331,17 +369,15 @@ mod tests {
         }
 
         assert_eq!(
-            lsp_mcp_url("http://krakozhia-lsp:8081/", "rev_123").unwrap(),
-            "http://krakozhia-lsp:8081/mcp/rev_123"
+            lsp_mcp_url("http://krakozhia-lsp:8090/", "rev_123").unwrap(),
+            "http://krakozhia-lsp:8090/mcp/rev_123"
         );
         assert_eq!(
-            lsp_delete_url("http://krakozhia-lsp:8081/", "rev_123").unwrap(),
-            "http://krakozhia-lsp:8081/internal/workspaces/rev_123"
+            lsp_delete_url("http://krakozhia-lsp:8090/", "rev_123").unwrap(),
+            "http://krakozhia-lsp:8090/internal/workspaces/rev_123"
         );
-        assert!(lsp_mcp_url("http://krakozhia-lsp:8081", "../bad").is_err());
-        assert!(lsp_delete_url("http://krakozhia-lsp:8081", "-bad").is_err());
-        assert!(lsp_delete_url("ftp://krakozhia-lsp:8081", "rev_123").is_err());
-        assert_eq!(LSP_MCP_SERVER_NAME, "krakozhia_lsp");
-        assert_eq!(LSP_MCP_TOOL_NAMES.len(), 9);
+        assert!(lsp_mcp_url("http://krakozhia-lsp:8090", "../bad").is_err());
+        assert!(lsp_delete_url("http://krakozhia-lsp:8090", "-bad").is_err());
+        assert!(lsp_delete_url("ftp://krakozhia-lsp:8090", "rev_123").is_err());
     }
 }

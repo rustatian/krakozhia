@@ -340,8 +340,12 @@ async fn run_dedup_stage<O: AuditOps>(
         return DedupStageResult::default();
     }
 
+    let mut dedup_ctx = ctx.clone();
+    dedup_ctx.lsp_workspace_ready = false;
+    dedup_ctx.active_lsps = Vec::new();
+    dedup_ctx.static_diagnostics_md = String::new();
     let dedup_input = DeduplicateInput {
-        ctx: ctx.clone(),
+        ctx: dedup_ctx,
         findings: findings.to_vec(),
     };
     let warning = match check_payload_gate("Deduplicator", &dedup_input, GateAction::SkipActivity) {

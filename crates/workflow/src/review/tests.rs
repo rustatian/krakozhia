@@ -1246,7 +1246,6 @@ async fn stage_0b_runs_before_tiny_diff_and_planner_and_handles_warnings_and_can
     assert_eq!(tiny_req.languages, vec!["rust".to_string()]);
     for ctx in [
         tiny_ops.last_general_ctx.borrow().clone().unwrap(),
-        tiny_ops.last_dedup_ctx.borrow().clone().unwrap(),
         tiny_ops.last_verify_ctx.borrow().clone().unwrap(),
     ] {
         assert!(ctx.lsp_workspace_ready);
@@ -1256,6 +1255,10 @@ async fn stage_0b_runs_before_tiny_diff_and_planner_and_handles_warnings_and_can
                 .contains("clippy::needless_return")
         );
     }
+    let tiny_dedup_ctx = tiny_ops.last_dedup_ctx.borrow().clone().unwrap();
+    assert!(!tiny_dedup_ctx.lsp_workspace_ready);
+    assert!(tiny_dedup_ctx.active_lsps.is_empty());
+    assert!(tiny_dedup_ctx.static_diagnostics_md.is_empty());
     let tiny_warnings = tiny_ops.wf.borrow().snapshot_state().warnings;
     assert_eq!(tiny_warnings.len(), 8);
     assert!(
@@ -1295,12 +1298,15 @@ async fn stage_0b_runs_before_tiny_diff_and_planner_and_handles_warnings_and_can
     for ctx in [
         plan_ops.last_plan_ctx.borrow().clone().unwrap(),
         plan_ops.last_specialist_ctx.borrow().clone().unwrap(),
-        plan_ops.last_dedup_ctx.borrow().clone().unwrap(),
         plan_ops.last_verify_ctx.borrow().clone().unwrap(),
     ] {
         assert!(ctx.lsp_workspace_ready);
         assert!(ctx.static_diagnostics_md.contains("rust-analyzer"));
     }
+    let plan_dedup_ctx = plan_ops.last_dedup_ctx.borrow().clone().unwrap();
+    assert!(!plan_dedup_ctx.lsp_workspace_ready);
+    assert!(plan_dedup_ctx.active_lsps.is_empty());
+    assert!(plan_dedup_ctx.static_diagnostics_md.is_empty());
 
     // Prepare failure is non-fatal and records a warning.
     let fail_ops = FakeAuditOps::new(base_wf(now, true), now);
