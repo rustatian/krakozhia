@@ -13,8 +13,7 @@ use temporalio_macros::activities;
 use temporalio_sdk::activities::{ActivityContext, ActivityError};
 
 use crate::internal_http::{
-    MAX_ERROR_BODY_BYTES, build_no_redirect_client, classify_http_error, non_retryable_invalid,
-    read_bounded_body,
+    build_no_redirect_client, classify_http_error, non_retryable_invalid, read_bounded_body,
 };
 use crate::review::payload_gate::MAX_PAYLOAD_GATE_BYTES;
 
@@ -84,11 +83,7 @@ impl LspWorkspaceActivities {
             return Ok(Some(parsed));
         }
 
-        let body_bytes = read_bounded_body(resp, MAX_ERROR_BODY_BYTES, true)
-            .await
-            .unwrap_or_default();
-        let body = String::from_utf8_lossy(&body_bytes);
-        Err(classify_http_error("lsp prepare", status, &body))
+        Err(classify_http_error("lsp prepare", resp).await)
     }
 
     pub(crate) async fn send_delete(&self, review_id: &str) -> Result<bool, ActivityError> {
@@ -124,11 +119,7 @@ impl LspWorkspaceActivities {
             };
         }
 
-        let body_bytes = read_bounded_body(resp, MAX_ERROR_BODY_BYTES, true)
-            .await
-            .unwrap_or_default();
-        let body = String::from_utf8_lossy(&body_bytes);
-        Err(classify_http_error("lsp delete", status, &body))
+        Err(classify_http_error("lsp delete", resp).await)
     }
 }
 

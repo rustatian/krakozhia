@@ -8,9 +8,7 @@ use krakozhia_protocol::temporal::ACTIVITY_SYNC_REVIEW_TO_KB;
 use temporalio_macros::activities;
 use temporalio_sdk::activities::{ActivityContext, ActivityError};
 
-use crate::internal_http::{
-    MAX_ERROR_BODY_BYTES, build_no_redirect_client, classify_http_error, read_bounded_body,
-};
+use crate::internal_http::{build_no_redirect_client, classify_http_error, read_bounded_body};
 
 const KB_SYNC_HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 const KB_SYNC_MAX_RESPONSE_BYTES: usize = 64 * 1024;
@@ -80,11 +78,7 @@ impl KbSyncActivities {
                 }
             };
         }
-        let body_bytes = read_bounded_body(resp, MAX_ERROR_BODY_BYTES, true)
-            .await
-            .unwrap_or_default();
-        let body = String::from_utf8_lossy(&body_bytes);
-        Err(classify_http_error("kb sync", status, &body))
+        Err(classify_http_error("kb sync", resp).await)
     }
 }
 

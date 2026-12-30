@@ -53,16 +53,6 @@ pub fn normalize_lsp_base_url(raw: &str) -> Result<String, ApiError> {
     }
     let parsed = Url::parse(trimmed)
         .map_err(|err| ApiError::invalid_argument(format!("invalid LSP base URL: {err}")))?;
-    if !matches!(parsed.scheme(), "http" | "https") {
-        return Err(ApiError::invalid_argument(
-            "LSP base URL must use http:// or https:// scheme",
-        ));
-    }
-    if !parsed.has_host() {
-        return Err(ApiError::invalid_argument(
-            "LSP base URL must include a valid host",
-        ));
-    }
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err(ApiError::invalid_argument(
             "LSP base URL must not include userinfo",
