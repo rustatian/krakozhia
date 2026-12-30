@@ -35,7 +35,7 @@ impl LspLanguage {
         match self {
             Self::Rust => "rust-analyzer",
             Self::Go => "gopls",
-            Self::TypeScript => "typescript-language-server",
+            Self::TypeScript => "tsc",
             Self::C => "clangd",
             Self::Swift => "sourcekit-lsp",
         }

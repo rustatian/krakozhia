@@ -168,13 +168,14 @@ impl JsonRpcClient {
                 "lsp server process is not running".to_string(),
             ));
         }
-        self.request_unchecked(method, params, req_timeout).await
+        self.request_unchecked(method, Some(params), req_timeout)
+            .await
     }
 
     async fn request_unchecked(
         &self,
         method: &str,
-        params: Value,
+        params: Option<Value>,
         req_timeout: Duration,
     ) -> Result<Value, LspServiceError> {
         let deadline = Instant::now() + req_timeout;
@@ -191,12 +192,14 @@ impl JsonRpcClient {
             }
         }
 
-        let payload = json!({
+        let mut payload = json!({
             "jsonrpc": "2.0",
             "id": id,
             "method": method,
-            "params": params,
         });
+        if let Some(params) = params {
+            payload["params"] = params;
+        }
         if let Err(err) = self.enqueue_frame_until(&payload, deadline).await {
             self.pending.lock().await.remove(&id);
             return Err(err);
@@ -231,20 +234,23 @@ impl JsonRpcClient {
                 "lsp server process is not running".to_string(),
             ));
         }
-        self.notify_unchecked(method, params, send_timeout).await
+        self.notify_unchecked(method, Some(params), send_timeout)
+            .await
     }
 
     async fn notify_unchecked(
         &self,
         method: &str,
-        params: Value,
+        params: Option<Value>,
         send_timeout: Duration,
     ) -> Result<(), LspServiceError> {
-        let payload = json!({
+        let mut payload = json!({
             "jsonrpc": "2.0",
             "method": method,
-            "params": params,
         });
+        if let Some(params) = params {
+            payload["params"] = params;
+        }
         self.enqueue_frame_until(&payload, Instant::now() + send_timeout)
             .await
     }
@@ -324,11 +330,12 @@ impl JsonRpcClient {
         let _shutdown_guard = self.shutdown_lock.lock().await;
         let was_alive = self.alive.swap(false, Ordering::AcqRel);
         if was_alive {
+            // Omit params so strict LSP 3.17 servers such as TypeScript 7 accept shutdown and exit.
             let _ = self
-                .request_unchecked("shutdown", Value::Null, SHUTDOWN_RPC_TIMEOUT)
+                .request_unchecked("shutdown", None, SHUTDOWN_RPC_TIMEOUT)
                 .await;
             let _ = self
-                .notify_unchecked("exit", Value::Null, SHUTDOWN_RPC_TIMEOUT)
+                .notify_unchecked("exit", None, SHUTDOWN_RPC_TIMEOUT)
                 .await;
         }
         fail_all_pending(&self.pending, "lsp server shutting down").await;
@@ -907,5 +914,77 @@ while True:
 
         client.alive.store(false, Ordering::Release);
         client.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn shutdown_and_exit_omit_params_key() {
+        let tmp = TempDir::new().unwrap();
+        let report_file = tmp.path().join("shutdown-report.json");
+        let py_path = tmp.path().join("strict_shutdown.py");
+        std::fs::write(
+            &py_path,
+            r#"import json, sys
+report_file = sys.argv[1]
+def send(obj):
+    raw = json.dumps(obj).encode("utf-8")
+    sys.stdout.buffer.write(f"Content-Length: {len(raw)}\r\n\r\n".encode("ascii") + raw)
+    sys.stdout.buffer.flush()
+def read_msg():
+    content_len = None
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line:
+            return None
+        stripped = line.decode("ascii", errors="replace").strip()
+        if stripped == "":
+            break
+        if ":" in stripped:
+            name, value = stripped.split(":", 1)
+            if name.strip().lower() == "content-length":
+                content_len = int(value.strip())
+    if content_len is None:
+        return None
+    body = sys.stdin.buffer.read(content_len)
+    if not body:
+        return None
+    return json.loads(body.decode("utf-8"))
+shutdown_had_params = None
+exit_had_params = None
+while True:
+    msg = read_msg()
+    if msg is None:
+        break
+    method = msg.get("method")
+    if method == "shutdown":
+        shutdown_had_params = "params" in msg
+        if shutdown_had_params:
+            send({"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32602, "message": "InvalidParams"}})
+        else:
+            send({"jsonrpc": "2.0", "id": msg["id"], "result": None})
+    elif method == "exit":
+        exit_had_params = "params" in msg
+        with open(report_file, "w", encoding="utf-8") as fh:
+            json.dump({"shutdown_had_params": shutdown_had_params, "exit_had_params": exit_had_params}, fh)
+        sys.exit(0 if (shutdown_had_params is False and exit_had_params is False) else 1)
+"#,
+        )
+        .unwrap();
+
+        let client = JsonRpcClient::spawn(
+            "python3",
+            &[
+                py_path.to_string_lossy().into_owned(),
+                report_file.to_string_lossy().into_owned(),
+            ],
+            tmp.path(),
+            &[],
+        )
+        .unwrap();
+        client.shutdown().await;
+
+        let report: Value =
+            serde_json::from_str(&std::fs::read_to_string(&report_file).unwrap()).unwrap();
+        assert_eq!(report["shutdown_had_params"], json!(false));
+        assert_eq!(report["exit_had_params"], json!(false));
     }
 }

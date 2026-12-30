@@ -45,7 +45,7 @@ pub(super) fn spawn_spec(
         }),
         LspLanguage::TypeScript => Ok(SpawnSpec {
             program: cfg.binaries.typescript_server.clone(),
-            args: vec!["--stdio".to_string()],
+            args: vec!["--lsp".to_string(), "--stdio".to_string()],
             envs: cfg.pnpm_env(),
             init_options: json!({}),
         }),

@@ -18,19 +18,14 @@ use crate::workspace::paths::{MarkerSearchMode, find_ancestor_with_marker};
 
 const MAX_DIAGNOSTICS_RETURNED: usize = 200;
 
-struct TsProjectTarget {
-    root: PathBuf,
-    has_tsconfig: bool,
-    install_cmd: Option<NodeInstallCommand>,
-}
-
 #[derive(Default)]
 struct DiagnosticsPlan {
     canon_repo: Option<PathBuf>,
     rust_roots: Vec<PathBuf>,
     go_roots: Vec<PathBuf>,
     ts_files: Vec<String>,
-    ts_projects: Vec<TsProjectTarget>,
+    node_installs: Vec<(PathBuf, NodeInstallCommand)>,
+    tsc_roots: Vec<PathBuf>,
     k8s_files: Vec<String>,
 }
 
@@ -59,51 +54,12 @@ pub(crate) async fn run_static_diagnostics(
         let modified_lockfiles = modified_lockfiles.clone();
         let kubeconform_cache_dir = cfg.kubeconform_cache_dir();
         move || {
-            let canon_repo = fs::canonicalize(&repo_dir).ok();
-            let rust_roots = collect_project_roots(
+            build_diagnostics_plan(
                 &repo_dir,
                 &changed_files,
-                &["rs"],
-                &["Cargo.toml"],
-                MarkerSearchMode::Highest,
-            );
-            let go_roots = collect_project_roots(
-                &repo_dir,
-                &changed_files,
-                &["go"],
-                &["go.mod"],
-                MarkerSearchMode::Nearest,
-            );
-            let ts_files = filter_by_ext(&changed_files, &["ts", "tsx", "js", "jsx", "mjs", "cjs"]);
-            let ts_projects = if ts_files.is_empty() {
-                Vec::new()
-            } else {
-                collect_roots_from_files(
-                    &repo_dir,
-                    &ts_files,
-                    &["tsconfig.json", "package.json"],
-                    MarkerSearchMode::Nearest,
-                )
-                .into_iter()
-                .map(|root| TsProjectTarget {
-                    has_tsconfig: root.join("tsconfig.json").is_file(),
-                    install_cmd: plan_node_install_command(&repo_dir, &root, &modified_lockfiles),
-                    root,
-                })
-                .collect()
-            };
-            let k8s_files = filter_kubeconform_candidates(&repo_dir, &changed_files);
-            if !k8s_files.is_empty() {
-                let _ = fs::create_dir_all(&kubeconform_cache_dir);
-            }
-            DiagnosticsPlan {
-                canon_repo,
-                rust_roots,
-                go_roots,
-                ts_files,
-                ts_projects,
-                k8s_files,
-            }
+                &modified_lockfiles,
+                &kubeconform_cache_dir,
+            )
         }
     })
     .await
@@ -126,13 +82,11 @@ pub(crate) async fn run_static_diagnostics(
     }
 
     if !plan.ts_files.is_empty() {
-        for project in &plan.ts_projects {
-            if let Some(cmd) = &project.install_cmd {
-                run_node_install(&ctx, &project.root, cmd, &mut warnings).await;
-            }
-            if project.has_tsconfig {
-                run_tsc(&ctx, &project.root, &mut raw_diags, &mut warnings).await;
-            }
+        for (root, cmd) in &plan.node_installs {
+            run_node_install(&ctx, root, cmd, &mut warnings).await;
+        }
+        for root in &plan.tsc_roots {
+            run_tsc(&ctx, root, &mut raw_diags, &mut warnings).await;
         }
         run_file_linter(
             &ctx,
@@ -391,6 +345,85 @@ fn filter_kubeconform_candidates(repo_dir: &Path, files: &[String]) -> Vec<Strin
         .collect()
 }
 
+fn build_diagnostics_plan(
+    repo_dir: &Path,
+    changed_files: &[String],
+    modified_lockfiles: &HashSet<String>,
+    kubeconform_cache_dir: &Path,
+) -> DiagnosticsPlan {
+    let canon_repo = fs::canonicalize(repo_dir).ok();
+    let rust_roots = collect_project_roots(
+        repo_dir,
+        changed_files,
+        &["rs"],
+        &["Cargo.toml"],
+        MarkerSearchMode::Highest,
+    );
+    let go_roots = collect_project_roots(
+        repo_dir,
+        changed_files,
+        &["go"],
+        &["go.mod"],
+        MarkerSearchMode::Nearest,
+    );
+    let ts_files = filter_by_ext(changed_files, &["ts", "tsx", "js", "jsx", "mjs", "cjs"]);
+    let (node_installs, tsc_roots) = if ts_files.is_empty() {
+        (Vec::new(), Vec::new())
+    } else {
+        let installs = collect_roots_from_files(
+            repo_dir,
+            &ts_files,
+            &["pnpm-lock.yaml", "package-lock.json"],
+            MarkerSearchMode::Nearest,
+        )
+        .into_iter()
+        .filter_map(|root| {
+            let cmd = plan_node_install_command(repo_dir, &root, modified_lockfiles)?;
+            Some((root, cmd))
+        })
+        .collect();
+        let tsc = collect_roots_from_files(
+            repo_dir,
+            &ts_files,
+            &["tsconfig.json"],
+            MarkerSearchMode::Nearest,
+        )
+        .into_iter()
+        .filter(|root| !is_empty_files_base_tsconfig(&root.join("tsconfig.json")))
+        .collect();
+        (installs, tsc)
+    };
+    let k8s_files = filter_kubeconform_candidates(repo_dir, changed_files);
+    if !k8s_files.is_empty() {
+        let _ = fs::create_dir_all(kubeconform_cache_dir);
+    }
+    DiagnosticsPlan {
+        canon_repo,
+        rust_roots,
+        go_roots,
+        ts_files,
+        node_installs,
+        tsc_roots,
+        k8s_files,
+    }
+}
+
+fn is_empty_files_base_tsconfig(path: &Path) -> bool {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return false;
+    };
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return false;
+    };
+    let Some(obj) = parsed.as_object() else {
+        return false;
+    };
+    obj.get("files")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(Vec::is_empty)
+        && !obj.contains_key("include")
+}
+
 fn collect_project_roots(
     repo_dir: &Path,
     changed_files: &[String],
@@ -539,5 +572,52 @@ mod tests {
             MarkerSearchMode::Highest,
         );
         assert_eq!(roots, vec![tmp.path().join("backend")]);
+    }
+
+    #[test]
+    fn plan_diagnostics_separates_lockfile_roots_and_skips_empty_base_tsconfig() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path();
+        fs::create_dir_all(repo.join("web")).unwrap();
+        fs::write(repo.join("pnpm-lock.yaml"), "lockfileVersion: '9.0'\n").unwrap();
+        fs::write(repo.join("tsconfig.json"), r#"{ "files": [] }"#).unwrap();
+        fs::write(repo.join("root.ts"), "export const x = 1;\n").unwrap();
+        fs::write(repo.join("web/tsconfig.json"), r#"{ "include": ["."] }"#).unwrap();
+        fs::write(repo.join("web/app.ts"), "export const y = 2;\n").unwrap();
+
+        let plan = build_diagnostics_plan(
+            repo,
+            &["root.ts".to_string(), "web/app.ts".to_string()],
+            &HashSet::new(),
+            &repo.join("kubeconform"),
+        );
+        assert_eq!(plan.node_installs.len(), 1);
+        assert_eq!(plan.node_installs[0].0, repo);
+        assert_eq!(plan.node_installs[0].1.program, "pnpm");
+        assert_eq!(plan.tsc_roots, vec![repo.join("web")]);
+    }
+
+    #[test]
+    fn is_empty_files_base_tsconfig_matches_only_empty_files_without_include() {
+        let tmp = TempDir::new().unwrap();
+        let cases = [
+            ("base.json", r#"{ "files": [] }"#, true),
+            (
+                "with-include.json",
+                r#"{ "files": [], "include": ["src"] }"#,
+                false,
+            ),
+            ("no-files.json", r#"{ "compilerOptions": {} }"#, false),
+            (
+                "commented.json",
+                "{\n  // comment\n  \"files\": []\n}\n",
+                false,
+            ),
+        ];
+        for (name, content, expected) in cases {
+            let path = tmp.path().join(name);
+            fs::write(&path, content).unwrap();
+            assert_eq!(is_empty_files_base_tsconfig(&path), expected, "{name}");
+        }
     }
 }
