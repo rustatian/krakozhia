@@ -147,6 +147,8 @@
         "**/workflows/**",
         "**/*workflow*",
         "**/activities/**",
+        "**/activities.go",
+        "**/activities.rs",
         "**/activity.go",
         "**/activity.rs"
       ],
