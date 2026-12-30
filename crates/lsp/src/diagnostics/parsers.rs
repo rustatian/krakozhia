@@ -171,7 +171,7 @@ pub(crate) fn parse_golangci_lint_json(
     #[derive(Deserialize)]
     struct Report {
         #[serde(rename = "Issues", default)]
-        issues: Vec<Issue>,
+        issues: Option<Vec<Issue>>,
     }
     #[derive(Deserialize)]
     struct Issue {
@@ -202,6 +202,7 @@ pub(crate) fn parse_golangci_lint_json(
     let mut norm = PathNormalizer::new(base_dir, repo_dir, canon_repo);
     Ok(report
         .issues
+        .unwrap_or_default()
         .into_iter()
         .filter_map(|issue| {
             let path = norm.normalize(&issue.pos.filename)?;
@@ -875,6 +876,11 @@ mod tests {
             ),
             ("empty stdout", "", Ok(Vec::new())),
             ("whitespace stdout", "   \n\t  ", Ok(Vec::new())),
+            (
+                "null issues field",
+                r#"{"Issues":null,"Report":{}}"#,
+                Ok(Vec::new()),
+            ),
             (
                 "mixed text and json stdout",
                 "main.go:7:14: bad format (govet)\n{\"Issues\":[]}\n",

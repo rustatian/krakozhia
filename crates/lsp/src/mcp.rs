@@ -285,7 +285,7 @@ impl LspMcpServer {
         if LspLanguage::from_file_path(&req.path) != Some(LspLanguage::Rust) {
             return self.finish_tool::<serde_json::Value>(
                 ToolLogContext {
-                    workspace_id: workspace_id_label(&parts),
+                    workspace_id: workspace_id_from_parts(&parts).unwrap_or("<missing>"),
                     tool: "lsp_expand_macro",
                     path: Some(&req.path),
                 },
@@ -380,6 +380,9 @@ impl ServerHandler for LspMcpServer {
     }
 }
 
+const MAX_LOG_PATH_BYTES: usize = 256;
+const MAX_LOG_ERROR_BYTES: usize = 1024;
+
 struct ToolLogContext<'a> {
     workspace_id: &'a str,
     tool: &'a str,
@@ -399,15 +402,18 @@ impl LspMcpServer {
         F: FnOnce(Arc<WorkspaceEntry>) -> Fut,
         Fut: Future<Output = Result<T, LspServiceError>>,
     {
+        let ws_id = workspace_id_from_parts(parts);
         let res = async {
-            let ws_id = workspace_id_from_parts(parts)?;
-            let (entry, _guard) = self.manager.acquire_workspace_read(&ws_id).await?;
+            let ws_id = ws_id.ok_or_else(|| {
+                LspServiceError::InvalidArgument("missing workspace_id".to_string())
+            })?;
+            let (entry, _guard) = self.manager.acquire_workspace_read(ws_id).await?;
             op(entry).await
         }
         .await;
         self.finish_tool(
             ToolLogContext {
-                workspace_id: workspace_id_label(parts),
+                workspace_id: ws_id.unwrap_or("<missing>"),
                 tool,
                 path,
             },
@@ -453,12 +459,20 @@ impl LspMcpServer {
                 Ok(CallToolResult::structured(json))
             }
             Err(err) => {
+                let log_path = krakozhia_protocol::sanitize_inline(
+                    log_ctx.path.unwrap_or(""),
+                    Some(MAX_LOG_PATH_BYTES),
+                );
+                let log_error = krakozhia_protocol::sanitize_inline(
+                    &err.to_string(),
+                    Some(MAX_LOG_ERROR_BYTES),
+                );
                 tracing::warn!(
                     workspace_id = log_ctx.workspace_id,
                     tool = log_ctx.tool,
-                    path = log_ctx.path.unwrap_or(""),
+                    path = log_path.as_str(),
                     error_kind = err.kind(),
-                    error = %err,
+                    error = log_error.as_str(),
                     "lsp mcp tool call failed"
                 );
                 self.metrics.inc_tool_call(log_ctx.tool, "error");
@@ -470,56 +484,64 @@ impl LspMcpServer {
     }
 }
 
-fn workspace_id_label(parts: &Parts) -> &str {
+fn workspace_id_from_parts(parts: &Parts) -> Option<&str> {
     parts
         .extensions
         .get::<WorkspaceId>()
-        .map_or("<missing>", |id| id.0.as_str())
-}
-
-fn workspace_id_from_parts(parts: &Parts) -> Result<String, LspServiceError> {
-    parts
-        .extensions
-        .get::<WorkspaceId>()
-        .map(|id| id.0.clone())
-        .ok_or_else(|| LspServiceError::InvalidArgument("missing workspace_id".to_string()))
+        .map(|id| id.0.as_str())
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::io;
     use std::sync::{Arc, Mutex};
 
     use krakozhia_artifacts::{ArtifactError, ArtifactStore};
+    use tracing::field::{Field, Visit};
+    use tracing::{Event, Level, Subscriber};
+    use tracing_subscriber::layer::{Context, Layer, SubscriberExt as _};
 
     use super::*;
     use crate::config::LspConfig;
 
+    #[derive(Debug, Clone)]
+    struct CapturedEvent {
+        level: Level,
+        fields: BTreeMap<String, String>,
+    }
+
+    #[derive(Default)]
+    struct FieldCollector(BTreeMap<String, String>);
+
+    impl Visit for FieldCollector {
+        fn record_str(&mut self, field: &Field, value: &str) {
+            self.0.insert(field.name().to_string(), value.to_string());
+        }
+
+        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+            self.0
+                .insert(field.name().to_string(), format!("{value:?}"));
+        }
+    }
+
     #[derive(Clone, Default)]
-    struct SharedLogBuf(Arc<Mutex<Vec<u8>>>);
+    struct CaptureLayer(Arc<Mutex<Vec<CapturedEvent>>>);
 
-    impl SharedLogBuf {
-        fn contents(&self) -> String {
-            String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+    impl CaptureLayer {
+        fn events(&self) -> Vec<CapturedEvent> {
+            self.0.lock().unwrap().clone()
         }
     }
 
-    impl io::Write for SharedLogBuf {
-        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(buf);
-            Ok(buf.len())
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
-    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for SharedLogBuf {
-        type Writer = Self;
-
-        fn make_writer(&'a self) -> Self::Writer {
-            self.clone()
+    impl<S: Subscriber> Layer<S> for CaptureLayer {
+        fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
+            let mut collector = FieldCollector::default();
+            event.record(&mut collector);
+            self.0.lock().unwrap().push(CapturedEvent {
+                level: *event.metadata().level(),
+                fields: collector.0,
+            });
         }
     }
 
@@ -570,13 +592,13 @@ mod tests {
             (
                 "io",
                 LspServiceError::Io(io::Error::new(io::ErrorKind::PermissionDenied, "secret")),
-                "secret",
+                "io error: secret",
                 "workspace filesystem error",
             ),
             (
                 "artifact",
                 LspServiceError::Artifact(ArtifactError::NotFound("reviews/x.tar.zst".to_string())),
-                "reviews/x.tar.zst",
+                "artifact not found: reviews/x.tar.zst",
                 "snapshot artifact not found",
             ),
         ];
@@ -585,12 +607,8 @@ mod tests {
             assert_eq!(err.kind(), expected_kind);
             let metrics = Arc::new(MetricsRegistry::new());
             let server = test_server(Arc::clone(&metrics));
-            let buf = SharedLogBuf::default();
-            let subscriber = tracing_subscriber::fmt()
-                .with_ansi(false)
-                .without_time()
-                .with_writer(buf.clone())
-                .finish();
+            let layer = CaptureLayer::default();
+            let subscriber = tracing_subscriber::registry().with(layer.clone());
             let ctx = ToolLogContext {
                 workspace_id: "rev-0123456789ab",
                 tool: "lsp_references",
@@ -603,28 +621,42 @@ mod tests {
             .unwrap();
 
             assert_eq!(result.is_error, Some(true));
-            let serialized = serde_json::to_string(&result.content).unwrap();
-            assert!(
-                serialized.contains(expected_client_msg),
-                "case {expected_kind}: expected {expected_client_msg:?} in {serialized}"
+            assert_eq!(result.content.len(), 1, "case {expected_kind}");
+            let client_text = result.content[0]
+                .as_text()
+                .expect("expected text content block")
+                .text
+                .as_str();
+            assert_eq!(client_text, expected_client_msg, "case {expected_kind}");
+
+            let events = layer.events();
+            assert_eq!(events.len(), 1, "case {expected_kind}: {events:?}");
+            assert_eq!(events[0].level, Level::WARN, "case {expected_kind}");
+            assert_eq!(
+                events[0].fields.get("workspace_id").map(String::as_str),
+                Some("rev-0123456789ab")
             );
-            let log_output = buf.contents();
-            assert!(
-                log_output.contains("WARN"),
-                "case {expected_kind}: missing WARN in {log_output:?}"
+            assert_eq!(
+                events[0].fields.get("tool").map(String::as_str),
+                Some("lsp_references")
             );
-            for needle in [
-                "rev-0123456789ab",
-                "lsp_references",
-                "src/lib.rs",
-                expected_kind,
-                expected_log_msg,
-            ] {
-                assert!(
-                    log_output.contains(needle),
-                    "case {expected_kind}: missing {needle:?} in {log_output:?}"
-                );
-            }
+            assert_eq!(
+                events[0].fields.get("path").map(String::as_str),
+                Some("src/lib.rs")
+            );
+            assert_eq!(
+                events[0].fields.get("error_kind").map(String::as_str),
+                Some(expected_kind)
+            );
+            assert_eq!(
+                events[0].fields.get("error").map(String::as_str),
+                Some(expected_log_msg)
+            );
+            assert_eq!(
+                events[0].fields.get("message").map(String::as_str),
+                Some("lsp mcp tool call failed")
+            );
+
             let rendered = metrics.render(0, 0);
             assert!(
                 rendered.contains(
@@ -636,12 +668,8 @@ mod tests {
 
         let metrics = Arc::new(MetricsRegistry::new());
         let server = test_server(Arc::clone(&metrics));
-        let buf = SharedLogBuf::default();
-        let subscriber = tracing_subscriber::fmt()
-            .with_ansi(false)
-            .without_time()
-            .with_writer(buf.clone())
-            .finish();
+        let layer = CaptureLayer::default();
+        let subscriber = tracing_subscriber::registry().with(layer.clone());
         let ok_res = tracing::subscriber::with_default(subscriber, || {
             server.finish_tool(
                 ToolLogContext {
@@ -655,14 +683,54 @@ mod tests {
         .unwrap();
         assert_ne!(ok_res.is_error, Some(true));
         assert!(
-            buf.contents().is_empty(),
-            "unexpected ok log: {}",
-            buf.contents()
+            layer.events().is_empty(),
+            "unexpected ok event: {:?}",
+            layer.events()
         );
         assert!(
             metrics
                 .render(0, 0)
                 .contains("krakozhia_lsp_tool_calls_total{tool=\"lsp_hover\",outcome=\"ok\"} 1")
         );
+    }
+
+    #[test]
+    fn finish_tool_sanitizes_and_caps_logged_path_and_error() {
+        let metrics = Arc::new(MetricsRegistry::new());
+        let server = test_server(metrics);
+        let layer = CaptureLayer::default();
+        let subscriber = tracing_subscriber::registry().with(layer.clone());
+        let raw_path = format!("src/\n`bad`\x07\"/{}", "p".repeat(320));
+        let raw_error = format!("line1\n\x1b[31mred\x1b[0m\t\"q\" {}", "e".repeat(1200));
+        let expected_path =
+            krakozhia_protocol::sanitize_inline(&raw_path, Some(MAX_LOG_PATH_BYTES));
+        let expected_error =
+            krakozhia_protocol::sanitize_inline(&raw_error, Some(MAX_LOG_ERROR_BYTES));
+
+        let _ = tracing::subscriber::with_default(subscriber, || {
+            server.finish_tool::<serde_json::Value>(
+                ToolLogContext {
+                    workspace_id: "rev-0123456789ab",
+                    tool: "lsp_references",
+                    path: Some(&raw_path),
+                },
+                Err(LspServiceError::Internal(raw_error.clone())),
+            )
+        })
+        .unwrap();
+
+        let events = layer.events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].level, Level::WARN);
+        let logged_path = events[0].fields.get("path").unwrap();
+        let logged_error = events[0].fields.get("error").unwrap();
+        assert_eq!(logged_path, &expected_path);
+        assert_eq!(logged_error, &expected_error);
+        assert!(logged_path.len() <= MAX_LOG_PATH_BYTES);
+        assert!(logged_error.len() <= MAX_LOG_ERROR_BYTES);
+        assert!(logged_path.ends_with("..."));
+        assert!(logged_error.ends_with("..."));
+        assert!(!logged_path.contains('\n') && !logged_path.contains('\x07'));
+        assert!(!logged_error.contains('\n') && !logged_error.contains('\x1b'));
     }
 }
