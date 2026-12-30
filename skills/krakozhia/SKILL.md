@@ -16,7 +16,7 @@ Use the `krakozhia` CLI for code reviews and skills bundle uploads, and `krakozh
 
 ## Other Commands
 
-- **Build, install, test:** `make build-push` (or `make build-push-kb`, `make build-push-workflow`, `make build-push-worker`) builds `linux/amd64` Fedora 45 images on BuildKit (`wodka`) for `registry.lab.rustatian.me/krakozhia` (`TAG` defaults to the exact Git tag on `HEAD`, else `sha-<short>`). `make install` (or `install-cli`, `install-ktui`) installs local binaries; `make sync-skills` uploads `skills/bundle.tar.zst`; `KRAKOZHIA_TEST_DSN=<pg19-dsn> make test` runs workspace and PG19 tests (including `review-skills/manifest.json` validation); `ktui [review_id]` opens reviews inside Rex (`OSC 7501`, `OSC 7577`).
+- **Build, install, test:** `make build-push` (or `make build-push-kb`, `make build-push-workflow`, `make build-push-worker`, `make build-push-lsp`) builds `linux/amd64` Fedora 45 images on BuildKit (`wodka`) for `registry.lab.rustatian.me/krakozhia` (`TAG` defaults to the exact Git tag on `HEAD`, else `sha-<short>`). `make install` (or `install-cli`, `install-ktui`) installs local binaries; `make sync-skills` uploads `skills/bundle.tar.zst`; `KRAKOZHIA_TEST_DSN=<pg19-dsn> make test` runs workspace and PG19 tests (including `review-skills/manifest.json` validation); `ktui [review_id]` opens reviews inside Rex (`OSC 7501`, `OSC 7577`).
 - **Reconnect:** `krakozhia watch <id>` re-attaches after restart and prints pretty JSON on `fixes_approved`, `approved`, or `failed`.
 - **Skills bundle:** `krakozhia skills upload [--manifest review-skills/manifest.json] [--dry-run]` validates frontmatter, `GLOBAL_RULES.md`, and `repo_patterns`, then uploads `skills/bundle.tar.zst`. Workers refresh by RustFS ETag and write `GLOBAL_RULES.md` to `$HOME/.gemini/AGENTS.md`.
 - **Knowledge Base (11 MCP tools):** `kb_list_projects`, `kb_upsert_project`, `kb_save_doc`, `kb_get_doc`, `kb_list_docs`, `kb_search`, `kb_record_benchmark`, `kb_query_benchmarks`, `kb_get_review`, `kb_search_reviews`, `kb_review_stats` on `/mcp`. Hybrid search uses `gemini-embedding-2` (1536-dim `pgvector` HNSW), `tsvector` FTS, and `pg_trgm` with RRF fusion. Use the lowercase GitHub repo short name as `slug`, set `parent_slug` (`rapira`, `roadrunner`) for hierarchy, keep `repo_full_name` (`owner/repo`) unique, reserve `general` for non-repo entries, and call `kb_list_projects` when unsure. Keep personal `AGENTS.md`, rules, hooks, and host skills in `dotfiles/ai/`, and remote review skills in `review-skills/`, not KB docs.
@@ -29,10 +29,11 @@ Use immutable SemVer Git tags (`vX.Y.Z`). Keep `[workspace.package].version` in 
 | What changed | Build and local action | Cluster manifest target (`rustatian/infrastructure`) |
 | --- | --- | --- |
 | `crates/protocol` | Cut tag, `make build-push`, `make install` | Pin tag in `02-deployment.yaml`, `04-workflow.yaml`, and `05-worker.yaml` (`seed-cli-auth` and `worker`) |
-| `crates/artifacts` | Cut tag, `make build-push-worker`, `make install-cli` | Pin tag in `05-worker.yaml` (`seed-cli-auth` and `worker`) |
+| `crates/artifacts` | Cut tag, `make build-push-worker`, `make build-push-lsp`, `make install-cli` | Pin tag in `05-worker.yaml` (`seed-cli-auth` and `worker`) |
 | `crates/kb` or `Dockerfile` (`kb`) | Cut tag, `make build-push-kb` | Pin tag in `02-deployment.yaml` |
 | `crates/workflow` or `Dockerfile` (`workflow`) | Cut tag, `make build-push-workflow` | Pin tag in `04-workflow.yaml` |
 | `crates/worker` or `deploy/docker/Dockerfile.worker` | Cut tag, `make build-push-worker` | Pin tag in `05-worker.yaml` (`seed-cli-auth` and `worker`) |
+| `crates/lsp` or `deploy/docker/Dockerfile.lsp` | Cut tag, `make build-push-lsp` | None (image build only) |
 | `crates/cli` | Cut tag, `make install-cli` | None (local binary only) |
 | `crates/ktui` | Cut tag, `make install-ktui` | None (local binary only) |
 | `review-skills/**` | Run `make sync-skills` | None (uploads `skills/bundle.tar.zst` with `GLOBAL_RULES.md` to RustFS; workers refresh by ETag) |

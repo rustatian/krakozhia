@@ -1,3 +1,5 @@
+ARG RUST_VERSION=1.101.0
+
 FROM registry.fedoraproject.org/fedora-minimal:45 AS rust-build
 WORKDIR /src
 ENV CARGO_HOME=/usr/local/cargo
@@ -20,7 +22,7 @@ RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry \
 
 FROM registry.fedoraproject.org/fedora-minimal:45 AS rust-toolchain
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
-ARG RUST_VERSION=1.101.0
+ARG RUST_VERSION
 ARG RUST_DIST_DATE=2026-12-24
 ARG RUST_SHA256=1ca5a637c974ee38f38baf6d2bc697d87dc9c221579982d00b44a179f67a8858
 ARG RUST_SRC_SHA256=3b07a7dead424a5f21ed8a09e5b6547180db934f1236b89ad3cd72a2df677256
@@ -142,12 +144,17 @@ ARG HADOLINT_VERSION=2.19.0
 ARG HADOLINT_SHA256=be87c92c3ffa61ebaaa241784b133250fdc024f3c15c3b86a02137d967af599c
 ARG RUFF_VERSION=0.17.8
 ARG RUFF_SHA256=eb8f0373b712c82e328f85665d1db98ca3442c7e3a7bf6ba64bc9cbaaf94d5d5
+ARG PNPM_VERSION=10.34.10
+ARG PNPM_SHA256=e1e379211d52c551571212c14ec5def5de6634ca3833e522088ae0ef9b796bc9
+ARG TYPESCRIPT_VERSION=7.1.2
+ARG TYPESCRIPT_SHA256=872601793d27fede54afa4842ee90c697f2c7406e08481a67b78ed0e8474a79a
+ARG TYPESCRIPT_LINUX_X64_SHA256=aebf2043dea481bfe914e5c5243c3cd988ab3b390a412340de0f96583938e866
 
 # hadolint ignore=DL3041
 RUN microdnf install -y --setopt=install_weak_deps=0 ca-certificates git tar gzip unzip \
  && microdnf clean all \
  && rm -rf /var/cache/dnf /var/cache/libdnf5 \
- && mkdir -p /out/bin
+ && mkdir -p /out/bin /opt/node-tools/pnpm /opt/node-tools/node_modules/typescript /opt/node-tools/node_modules/@typescript/typescript-linux-x64
 
 ENV GOTOOLCHAIN=local \
     GOPATH=/go \
@@ -194,12 +201,26 @@ RUN --mount=type=cache,id=go-mod-lsp,target=/go/pkg/mod \
  && echo "${RUFF_SHA256}  /tmp/ruff.tar.gz" | sha256sum -c - \
  && tar -xzf /tmp/ruff.tar.gz -C /tmp ruff-x86_64-unknown-linux-gnu/ruff \
  && install -m 0755 /tmp/ruff-x86_64-unknown-linux-gnu/ruff /out/bin/ruff \
- && rm -rf /tmp/ruff.tar.gz /tmp/ruff-x86_64-unknown-linux-gnu
+ && rm -rf /tmp/ruff.tar.gz /tmp/ruff-x86_64-unknown-linux-gnu \
+ && curl -fsSL "https://registry.npmjs.org/pnpm/-/pnpm-${PNPM_VERSION}.tgz" -o /tmp/pnpm.tgz \
+ && echo "${PNPM_SHA256}  /tmp/pnpm.tgz" | sha256sum -c - \
+ && tar -xzf /tmp/pnpm.tgz --strip-components=1 -C /opt/node-tools/pnpm \
+ && chmod 0755 /opt/node-tools/pnpm/bin/pnpm.cjs /opt/node-tools/pnpm/bin/pnpx.cjs \
+ && rm -f /tmp/pnpm.tgz \
+ && curl -fsSL "https://registry.npmjs.org/typescript/-/typescript-${TYPESCRIPT_VERSION}.tgz" -o /tmp/typescript.tgz \
+ && echo "${TYPESCRIPT_SHA256}  /tmp/typescript.tgz" | sha256sum -c - \
+ && tar -xzf /tmp/typescript.tgz --strip-components=1 -C /opt/node-tools/node_modules/typescript \
+ && chmod 0755 /opt/node-tools/node_modules/typescript/bin/tsc \
+ && rm -f /tmp/typescript.tgz \
+ && curl -fsSL "https://registry.npmjs.org/@typescript/typescript-linux-x64/-/typescript-linux-x64-${TYPESCRIPT_VERSION}.tgz" -o /tmp/typescript-linux-x64.tgz \
+ && echo "${TYPESCRIPT_LINUX_X64_SHA256}  /tmp/typescript-linux-x64.tgz" | sha256sum -c - \
+ && tar -xzf /tmp/typescript-linux-x64.tgz --strip-components=1 -C /opt/node-tools/node_modules/@typescript/typescript-linux-x64 \
+ && chmod 0755 /opt/node-tools/node_modules/@typescript/typescript-linux-x64/lib/tsc \
+ && rm -f /tmp/typescript-linux-x64.tgz
 
 FROM registry.fedoraproject.org/fedora-minimal:45
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
-ARG PNPM_VERSION=10.34.10
-ARG TYPESCRIPT_VERSION=7.1.2
+ARG RUST_VERSION
 
 # hadolint ignore=DL3041
 RUN microdnf install -y --setopt=install_weak_deps=0 \
@@ -218,17 +239,19 @@ RUN microdnf install -y --setopt=install_weak_deps=0 \
       if [ ! -e "/usr/bin/${target}" ] && [ -x "/usr/bin/${src}" ]; then \
         ln -s "/usr/bin/${src}" "/usr/local/bin/${target}"; \
       fi; \
-    done \
- && PATH="/usr/local/bin:/usr/bin:/bin" npm install -g --prefix /usr/local "pnpm@${PNPM_VERSION}" "typescript@${TYPESCRIPT_VERSION}" \
- && rm -rf /root/.npm
+    done
 
 COPY --from=rust-build /out/krakozhia-lsp /usr/local/bin/krakozhia-lsp
 COPY --from=rust-toolchain /opt/rust /opt/rust
 COPY --from=php-zts /opt/php-zts /opt/php-zts
 COPY --from=tools /usr/local/go /usr/local/go
+COPY --from=tools /opt/node-tools /opt/node-tools
 COPY --from=tools /out/bin/ /usr/local/bin/
 
-RUN printf '%s\n' /opt/php-zts/lib /opt/rust/lib > /etc/ld.so.conf.d/krakozhia-lsp.conf \
+RUN ln -s /opt/node-tools/pnpm/bin/pnpm.cjs /usr/local/bin/pnpm \
+ && ln -s /opt/node-tools/pnpm/bin/pnpx.cjs /usr/local/bin/pnpx \
+ && ln -s /opt/node-tools/node_modules/typescript/bin/tsc /usr/local/bin/tsc \
+ && printf '%s\n' /opt/php-zts/lib /opt/rust/lib > /etc/ld.so.conf.d/krakozhia-lsp.conf \
  && ldconfig \
  && groupadd --gid 65532 lsp \
  && useradd --uid 65532 --gid 65532 --home-dir /cache/home --no-create-home --shell /bin/sh lsp \
@@ -247,7 +270,6 @@ ENV PATH=/opt/rust/bin:/usr/local/go/bin:/opt/php-zts/bin:/usr/local/bin:/usr/bi
     TMPDIR=/tmp \
     GOTOOLCHAIN=local \
     PHP_CONFIG=/opt/php-zts/bin/php-config \
-    LD_LIBRARY_PATH=/opt/php-zts/lib:/opt/rust/lib \
     LIBCLANG_PATH=/usr/lib64 \
     KRAKOZHIA_LISTEN=0.0.0.0:8090 \
     KRAKOZHIA_LSP_CACHE_DIR=/cache \
@@ -257,11 +279,13 @@ USER 65532:65532
 WORKDIR /cache
 
 RUN test -x /usr/local/bin/krakozhia-lsp \
- && ! ldd /usr/local/bin/krakozhia-lsp | grep -q 'not found' \
- && ! ldd /opt/php-zts/lib/libphp.so | grep -q 'not found' \
+ && lsp_ldd="$(ldd /usr/local/bin/krakozhia-lsp)" \
+ && ! grep -Fq 'not found' <<< "${lsp_ldd}" \
+ && php_ldd="$(ldd /opt/php-zts/lib/libphp.so)" \
+ && ! grep -Fq 'not found' <<< "${php_ldd}" \
  && rustc_ver="$(rustc --version)" \
  && printf '%s\n' "${rustc_ver}" \
- && grep -q '1\.101\.0' <<< "${rustc_ver}" \
+ && grep -Fq "${RUST_VERSION}" <<< "${rustc_ver}" \
  && cargo --version \
  && cargo clippy --version \
  && rustfmt --version \

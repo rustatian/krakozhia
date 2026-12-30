@@ -582,19 +582,30 @@ mod tests {
         fs::write(repo.join("pnpm-lock.yaml"), "lockfileVersion: '9.0'\n").unwrap();
         fs::write(repo.join("tsconfig.json"), r#"{ "files": [] }"#).unwrap();
         fs::write(repo.join("root.ts"), "export const x = 1;\n").unwrap();
+        fs::write(repo.join("web/package.json"), r#"{ "name": "web" }"#).unwrap();
         fs::write(repo.join("web/tsconfig.json"), r#"{ "include": ["."] }"#).unwrap();
         fs::write(repo.join("web/app.ts"), "export const y = 2;\n").unwrap();
 
-        let plan = build_diagnostics_plan(
+        let web_only = build_diagnostics_plan(
+            repo,
+            &["web/app.ts".to_string()],
+            &HashSet::new(),
+            &repo.join("kubeconform"),
+        );
+        assert_eq!(web_only.node_installs.len(), 1);
+        assert_eq!(web_only.node_installs[0].0, repo);
+        assert_eq!(web_only.node_installs[0].1.program, "pnpm");
+        assert_eq!(web_only.tsc_roots, vec![repo.join("web")]);
+
+        let with_root = build_diagnostics_plan(
             repo,
             &["root.ts".to_string(), "web/app.ts".to_string()],
             &HashSet::new(),
             &repo.join("kubeconform"),
         );
-        assert_eq!(plan.node_installs.len(), 1);
-        assert_eq!(plan.node_installs[0].0, repo);
-        assert_eq!(plan.node_installs[0].1.program, "pnpm");
-        assert_eq!(plan.tsc_roots, vec![repo.join("web")]);
+        assert_eq!(with_root.node_installs.len(), 1);
+        assert_eq!(with_root.node_installs[0].0, repo);
+        assert_eq!(with_root.tsc_roots, vec![repo.join("web")]);
     }
 
     #[test]

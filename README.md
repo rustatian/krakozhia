@@ -52,7 +52,7 @@ Run `krakozhia help` or `ktui --help` for all options:
 
 - `make test`: run `cargo fmt --check`, `cargo clippy`, and `cargo test --workspace`.
 - `make sync-skills`: upload `skills/bundle.tar.zst` to RustFS.
-- `make build-push`: build and push `kb`, `workflow`, and `worker` `linux/amd64` images to Zot (`TAG` defaults to the exact Git tag on `HEAD`; per-image targets are `build-push-kb`, `build-push-workflow`, and `build-push-worker`).
+- `make build-push`: build and push `kb`, `workflow`, `worker`, and `lsp` `linux/amd64` images to Zot (`TAG` defaults to the exact Git tag on `HEAD`; per-image targets are `build-push-kb`, `build-push-workflow`, `build-push-worker`, and `build-push-lsp`).
 - `make install`: install `krakozhia` and `ktui` locally (per-binary targets are `install-cli` and `install-ktui`).
 
 To include PostgreSQL integration tests, set `KRAKOZHIA_TEST_DSN` to a `pgvector/pgvector:pg19` instance:
