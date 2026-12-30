@@ -102,45 +102,37 @@ impl CanonicalRoots {
                 in_workspace: true,
             });
         }
-        if self.matches_resolved_root(&canon_file) {
+        if self.matches_or_refresh_allow_root(&canon_file, probed_unresolved) {
             return Some(NormalizedPath {
                 path: canon_file.to_string_lossy().into_owned(),
                 in_workspace: false,
             });
         }
-        if !*probed_unresolved {
-            *probed_unresolved = true;
-            if self.refresh_unresolved_roots() && self.matches_resolved_root(&canon_file) {
-                return Some(NormalizedPath {
-                    path: canon_file.to_string_lossy().into_owned(),
-                    in_workspace: false,
-                });
-            }
-        }
         None
     }
 
-    fn matches_resolved_root(&self, canon_file: &Path) -> bool {
-        let state = self
-            .allow_state
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state
-            .resolved
-            .iter()
-            .any(|allow| canon_file.starts_with(allow))
-    }
-
-    /// Probes unresolved roots outside any lock and acquires the write lock only when one resolves.
-    fn refresh_unresolved_roots(&self) -> bool {
+    /// Checks resolved roots and, at most once per batch, probes missing roots outside any lock.
+    fn matches_or_refresh_allow_root(
+        &self,
+        canon_file: &Path,
+        probed_unresolved: &mut bool,
+    ) -> bool {
         let candidates = {
             let state = self
                 .allow_state
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if state.unresolved.is_empty() {
+            if state
+                .resolved
+                .iter()
+                .any(|allow| canon_file.starts_with(allow))
+            {
+                return true;
+            }
+            if *probed_unresolved || state.unresolved.is_empty() {
                 return false;
             }
+            *probed_unresolved = true;
             state.unresolved.clone()
         };
         let mut newly_resolved = Vec::new();
@@ -162,7 +154,10 @@ impl CanonicalRoots {
             }
             state.unresolved.retain(|entry| entry != &raw);
         }
-        true
+        state
+            .resolved
+            .iter()
+            .any(|allow| canon_file.starts_with(allow))
     }
 }
 

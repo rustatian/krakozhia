@@ -756,20 +756,55 @@ mod tests {
     async fn server_request_replies_succeed_while_client_queue_is_full() {
         let tmp = TempDir::new().unwrap();
         let go_file = tmp.path().join("go");
+        let drain_file = tmp.path().join("drain");
+        let reply_log_file = tmp.path().join("reply.json");
         let py_path = tmp.path().join("stall_stdin_emit_reply.py");
         std::fs::write(
             &py_path,
             r#"import json, os, sys, time
-go_file = sys.argv[1]
+go_file, drain_file, reply_log_file = sys.argv[1], sys.argv[2], sys.argv[3]
 def send(obj):
     raw = json.dumps(obj).encode("utf-8")
     sys.stdout.buffer.write(f"Content-Length: {len(raw)}\r\n\r\n".encode("ascii") + raw)
     sys.stdout.buffer.flush()
+def read_msg():
+    content_len = None
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line:
+            return None
+        stripped = line.decode("ascii", errors="replace").strip()
+        if stripped == "":
+            break
+        if ":" in stripped:
+            name, value = stripped.split(":", 1)
+            if name.strip().lower() == "content-length":
+                content_len = int(value.strip())
+    if content_len is None:
+        return None
+    body = sys.stdin.buffer.read(content_len)
+    if not body:
+        return None
+    return json.loads(body.decode("utf-8"))
 while not os.path.exists(go_file):
     time.sleep(0.01)
 send({"jsonrpc": "2.0", "id": 77, "method": "workspace/configuration", "params": {"items": [{}]}})
-send({"jsonrpc": "2.0", "method": "$/progress", "params": {"token": "sync", "value": {"kind": "end"}}})
-time.sleep(30)
+send({"jsonrpc": "2.0", "method": "experimental/serverStatus", "params": {"quiescent": True}})
+while not os.path.exists(drain_file):
+    time.sleep(0.01)
+pad_count = 0
+while True:
+    msg = read_msg()
+    if msg is None:
+        break
+    if msg.get("method") == "custom/pad":
+        pad_count += 1
+    elif msg.get("id") == 77:
+        tmp_path = reply_log_file + ".tmp"
+        with open(tmp_path, "w", encoding="utf-8") as fh:
+            json.dump({"id": msg["id"], "result": msg.get("result"), "pads_before_reply": pad_count}, fh)
+        os.replace(tmp_path, reply_log_file)
+        break
 "#,
         )
         .unwrap();
@@ -779,12 +814,15 @@ time.sleep(30)
             &[
                 py_path.to_string_lossy().into_owned(),
                 go_file.to_string_lossy().into_owned(),
+                drain_file.to_string_lossy().into_owned(),
+                reply_log_file.to_string_lossy().into_owned(),
             ],
             tmp.path(),
             &[],
         )
         .unwrap();
         let payload = json!({ "blob": "x".repeat(32 * 1024) });
+        let mut sent_pads = 0usize;
         let mut filled = false;
         for _ in 0..200 {
             if matches!(
@@ -796,12 +834,29 @@ time.sleep(30)
                 filled = true;
                 break;
             }
+            sent_pads += 1;
         }
         assert!(filled, "expected stalled child stdin to fill writer queue");
+        assert!(sent_pads > 0);
 
         std::fs::write(&go_file, b"go").unwrap();
-        assert!(client.wait_quiescent(Duration::from_secs(2), false).await);
+        assert!(client.wait_quiescent(Duration::from_secs(2), true).await);
+        assert!(client.is_quiescent(true).await);
         assert!(client.is_alive());
+
+        std::fs::write(&drain_file, b"drain").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !reply_log_file.is_file() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let reply: Value =
+            serde_json::from_str(&std::fs::read_to_string(&reply_log_file).unwrap()).unwrap();
+        assert_eq!(reply["id"], 77);
+        assert_eq!(reply["result"], json!([null]));
+        assert!(
+            reply["pads_before_reply"].as_u64().unwrap() < sent_pads as u64,
+            "expected reply id 77 before all {sent_pads} pad frames, got: {reply}"
+        );
 
         client.alive.store(false, Ordering::Release);
         client.shutdown().await;

@@ -637,17 +637,29 @@ mod tests {
             (
                 OutputCapture::None,
                 "[ ! -p /dev/stdout ] && [ ! -p /dev/stderr ] && printf 'x' && printf 'y' >&2",
+                b"".as_slice(),
+                b"".as_slice(),
             ),
             (
                 OutputCapture::Stdout,
                 "[ -p /dev/stdout ] && [ ! -p /dev/stderr ] && printf 'x' && printf 'y' >&2",
+                b"x".as_slice(),
+                b"".as_slice(),
             ),
             (
                 OutputCapture::Stderr,
                 "[ ! -p /dev/stdout ] && [ -p /dev/stderr ] && printf 'x' && printf 'y' >&2",
+                b"".as_slice(),
+                b"y".as_slice(),
+            ),
+            (
+                OutputCapture::Both,
+                "[ -p /dev/stdout ] && [ -p /dev/stderr ] && printf 'x' && printf 'y' >&2",
+                b"x".as_slice(),
+                b"y".as_slice(),
             ),
         ];
-        for (capture, script) in cases {
+        for (capture, script, expected_stdout, expected_stderr) in cases {
             let mut warnings = Vec::new();
             let res = exec_optional(
                 "sh",
@@ -664,12 +676,10 @@ mod tests {
             };
             assert_eq!(output.exit_code, Some(0), "script failed: {script}");
             assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
-            if matches!(capture, OutputCapture::None) {
-                assert!(output.stdout.is_empty());
-                assert!(output.stderr.is_empty());
-                assert!(!output.stdout_truncated);
-                assert!(!output.stderr_truncated);
-            }
+            assert_eq!(output.stdout, expected_stdout);
+            assert_eq!(output.stderr, expected_stderr);
+            assert!(!output.stdout_truncated);
+            assert!(!output.stderr_truncated);
         }
     }
 }
