@@ -161,13 +161,13 @@ pub(crate) fn parse_cargo_clippy_json(
     out
 }
 
-/// Parses `golangci-lint run --output.json.path stdout --show-stats=false` v2 JSON output.
+/// Parses `golangci-lint run --output.json.path <file> --output.text.path= --show-stats=false` v2 JSON output.
 pub(crate) fn parse_golangci_lint_json(
     stdout: &str,
     base_dir: &Path,
     repo_dir: &Path,
     canon_repo: Option<&Path>,
-) -> Vec<StaticDiagnostic> {
+) -> Result<Vec<StaticDiagnostic>, serde_json::Error> {
     #[derive(Deserialize)]
     struct Report {
         #[serde(rename = "Issues", default)]
@@ -194,11 +194,13 @@ pub(crate) fn parse_golangci_lint_json(
         column: i32,
     }
 
-    let Ok(report) = serde_json::from_str::<Report>(stdout.trim()) else {
-        return Vec::new();
-    };
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let report: Report = serde_json::from_str(trimmed)?;
     let mut norm = PathNormalizer::new(base_dir, repo_dir, canon_repo);
-    report
+    Ok(report
         .issues
         .into_iter()
         .filter_map(|issue| {
@@ -221,7 +223,7 @@ pub(crate) fn parse_golangci_lint_json(
                 message: clean_msg(&issue.text),
             })
         })
-        .collect()
+        .collect())
 }
 
 /// Parses `go vet -json` JSON output from stdout (Go 1.26+ writes JSON diagnostics to stdout).
@@ -775,7 +777,7 @@ mod tests {
         assert_eq!(c[0].code, "clippy::eq_op");
 
         let golangci = r#"{"Issues":[{"FromLinter":"govet","Text":"bad format","Severity":"","Pos":{"Filename":"./main.go","Line":7,"Column":14}}]}"#;
-        let g = parse_golangci_lint_json(golangci, sub, root, None);
+        let g = parse_golangci_lint_json(golangci, sub, root, None).unwrap();
         assert_eq!(g.len(), 1);
         assert_eq!(g[0].path, "services/api/main.go");
         assert_eq!(g[0].severity, StaticDiagnosticSeverity::Warning);
@@ -851,5 +853,44 @@ mod tests {
             Some("src/lib.rs".to_string())
         );
         assert_eq!(norm.cache.len(), 2);
+    }
+
+    #[test]
+    fn parse_golangci_lint_json_distinguishes_valid_empty_and_mixed_output() {
+        let root = Path::new("/work/repo");
+        let sub = Path::new("/work/repo/services/api");
+        let cases = [
+            (
+                "valid report with issue",
+                r#"{"Issues":[{"FromLinter":"govet","Text":"bad format","Severity":"error","Pos":{"Filename":"./main.go","Line":7,"Column":14}}]}"#,
+                Ok(vec![StaticDiagnostic {
+                    tool: "golangci-lint".to_string(),
+                    severity: StaticDiagnosticSeverity::Error,
+                    path: "services/api/main.go".to_string(),
+                    line: 7,
+                    column: 14,
+                    code: "govet".to_string(),
+                    message: "bad format".to_string(),
+                }]),
+            ),
+            ("empty stdout", "", Ok(Vec::new())),
+            ("whitespace stdout", "   \n\t  ", Ok(Vec::new())),
+            (
+                "mixed text and json stdout",
+                "main.go:7:14: bad format (govet)\n{\"Issues\":[]}\n",
+                Err(()),
+            ),
+        ];
+        for (name, input, expected) in cases {
+            let actual = parse_golangci_lint_json(input, sub, root, None);
+            match expected {
+                Ok(diags) => {
+                    assert_eq!(actual.unwrap(), diags, "case {name}");
+                }
+                Err(()) => {
+                    assert!(actual.is_err(), "expected parse error for case {name}");
+                }
+            }
+        }
     }
 }

@@ -24,6 +24,19 @@ pub enum LspServiceError {
 }
 
 impl LspServiceError {
+    /// Returns a low-cardinality error category label for structured logs.
+    pub const fn kind(&self) -> &'static str {
+        match self {
+            Self::InvalidArgument(_) => "invalid_argument",
+            Self::NotFound(_) => "not_found",
+            Self::Unavailable(_) => "unavailable",
+            Self::Timeout(_) => "timeout",
+            Self::Internal(_) => "internal",
+            Self::Artifact(_) => "artifact",
+            Self::Io(_) => "io",
+        }
+    }
+
     /// Returns the HTTP status code representing this error.
     pub const fn http_status(&self) -> StatusCode {
         match self {

@@ -160,46 +160,102 @@ pub(super) async fn run_cargo_clippy(
     }
 }
 
+struct GolangciReportOutcome {
+    diagnostics: Vec<StaticDiagnostic>,
+    warning: Option<String>,
+}
+
 pub(super) async fn run_go_checks(
     ctx: &RunnerContext<'_>,
     project_root: &Path,
     out: &mut Vec<StaticDiagnostic>,
     warnings: &mut Vec<String>,
 ) {
+    run_go_checks_with_bins(ctx, project_root, "golangci-lint", "go", out, warnings).await;
+}
+
+async fn run_go_checks_with_bins(
+    ctx: &RunnerContext<'_>,
+    project_root: &Path,
+    golangci_bin: &str,
+    go_bin: &str,
+    out: &mut Vec<StaticDiagnostic>,
+    warnings: &mut Vec<String>,
+) {
     let envs = ctx.cfg.go_env();
+    let report_dir = match tokio::task::spawn_blocking(|| {
+        tempfile::Builder::new()
+            .prefix("krakozhia-golangci-")
+            .tempdir()
+    })
+    .await
+    {
+        Ok(Ok(dir)) => dir,
+        Ok(Err(err)) => {
+            warnings.push(format!(
+                "failed to create temp dir for golangci-lint report: {err}"
+            ));
+            return;
+        }
+        Err(err) => {
+            warnings.push(format!(
+                "failed to create temp dir for golangci-lint report: {err}"
+            ));
+            return;
+        }
+    };
+    let report_path = report_dir.path().join("report.json");
     let lint_args = vec![
         "run".to_string(),
         "--output.json.path".to_string(),
-        "stdout".to_string(),
+        report_path.to_string_lossy().into_owned(),
+        "--output.text.path=".to_string(),
         "--show-stats=false".to_string(),
     ];
     match exec_optional(
-        "golangci-lint",
+        golangci_bin,
         &lint_args,
         project_root,
         &envs,
         ctx.cfg.diagnostic_timeout,
-        OutputCapture::Stdout,
+        OutputCapture::Stderr,
         warnings,
     )
     .await
     {
         ExecResult::Ran(output) => {
-            if output.stdout_truncated {
-                warnings.push("golangci-lint output truncated at 8 MiB".to_string());
-            }
-            ctx.parse_project_stdout(
-                project_root,
-                output.stdout,
-                parsers::parse_golangci_lint_json,
-                out,
-            )
+            let base_dir = project_root.to_path_buf();
+            let repo_dir = ctx.repo_dir.to_path_buf();
+            let canon_repo = ctx.canon_repo.map(Path::to_path_buf);
+            let outcome = tokio::task::spawn_blocking(move || {
+                let res = read_golangci_report(
+                    &report_path,
+                    &output,
+                    &base_dir,
+                    &repo_dir,
+                    canon_repo.as_deref(),
+                );
+                drop(report_dir);
+                res
+            })
             .await;
+            match outcome {
+                Ok(parsed) => {
+                    out.extend(parsed.diagnostics);
+                    if let Some(warning) = parsed.warning {
+                        warnings.push(warning);
+                    }
+                }
+                Err(err) => {
+                    warnings.push(format!("failed to read golangci-lint JSON report: {err}"));
+                }
+            }
         }
         ExecResult::NotFound => {
+            let _ = tokio::task::spawn_blocking(move || drop(report_dir)).await;
             let vet_args = vec!["vet".to_string(), "-json".to_string(), "./...".to_string()];
             if let ExecResult::Ran(output) = exec_optional(
-                "go",
+                go_bin,
                 &vet_args,
                 project_root,
                 &envs,
@@ -221,7 +277,82 @@ pub(super) async fn run_go_checks(
                 .await;
             }
         }
-        ExecResult::OtherFailure => {}
+        ExecResult::OtherFailure => {
+            let _ = tokio::task::spawn_blocking(move || drop(report_dir)).await;
+        }
+    }
+}
+
+fn read_golangci_report(
+    report_path: &Path,
+    output: &CommandOutput,
+    base_dir: &Path,
+    repo_dir: &Path,
+    canon_repo: Option<&Path>,
+) -> GolangciReportOutcome {
+    use std::io::Read as _;
+
+    let file = match std::fs::File::open(report_path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let warning = match output.exit_code {
+                Some(code) if code != 0 => {
+                    let stderr_text = String::from_utf8_lossy(&output.stderr);
+                    let detail: String = stderr_text
+                        .lines()
+                        .map(str::trim)
+                        .find(|line| !line.is_empty())
+                        .map(|line| line.chars().take(200).collect())
+                        .unwrap_or_default();
+                    if detail.is_empty() {
+                        Some(format!(
+                            "golangci-lint exited with status {code} without writing JSON report"
+                        ))
+                    } else {
+                        Some(format!(
+                            "golangci-lint exited with status {code} without writing JSON report: {detail}"
+                        ))
+                    }
+                }
+                Some(_) | None => None,
+            };
+            return GolangciReportOutcome {
+                diagnostics: Vec::new(),
+                warning,
+            };
+        }
+        Err(err) => {
+            return GolangciReportOutcome {
+                diagnostics: Vec::new(),
+                warning: Some(format!("failed to read golangci-lint JSON report: {err}")),
+            };
+        }
+    };
+
+    let limit = (MAX_DIAG_STDOUT_BYTES as u64) + 1;
+    let mut bytes = Vec::new();
+    if let Err(err) = file.take(limit).read_to_end(&mut bytes) {
+        return GolangciReportOutcome {
+            diagnostics: Vec::new(),
+            warning: Some(format!("failed to read golangci-lint JSON report: {err}")),
+        };
+    }
+    if bytes.len() > MAX_DIAG_STDOUT_BYTES {
+        return GolangciReportOutcome {
+            diagnostics: Vec::new(),
+            warning: Some("golangci-lint output truncated at 8 MiB".to_string()),
+        };
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    match parsers::parse_golangci_lint_json(&text, base_dir, repo_dir, canon_repo) {
+        Ok(diagnostics) => GolangciReportOutcome {
+            diagnostics,
+            warning: None,
+        },
+        Err(err) => GolangciReportOutcome {
+            diagnostics: Vec::new(),
+            warning: Some(format!("golangci-lint JSON parse failed: {err}")),
+        },
     }
 }
 
@@ -680,6 +811,175 @@ mod tests {
             assert_eq!(output.stderr, expected_stderr);
             assert!(!output.stdout_truncated);
             assert!(!output.stderr_truncated);
+        }
+    }
+
+    fn write_exec_script(dir: &Path, name: &str, body: &str) -> String {
+        let path = dir.join(name);
+        fs::write(&path, body).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        path.to_str().unwrap().to_string()
+    }
+
+    #[tokio::test]
+    async fn run_go_checks_with_bins_isolates_report_and_warns_on_failures() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let cfg = LspConfig::from_lookup(|_| None).unwrap();
+        let ctx = RunnerContext {
+            cfg: &cfg,
+            repo_dir: &repo,
+            canon_repo: None,
+        };
+
+        let missing_bin = tmp.path().join("does-not-exist-golangci");
+        let missing_bin = missing_bin.to_str().unwrap();
+
+        let valid_args_file = tmp.path().join("valid-args.txt");
+        let valid_gl = write_exec_script(
+            tmp.path(),
+            "gl-valid.sh",
+            &format!(
+                "#!/bin/sh\n\
+                 printf '%s\\n' \"$@\" > '{}'\n\
+                 out=''\n\
+                 while [ $# -gt 0 ]; do\n\
+                   if [ \"$1\" = '--output.json.path' ]; then out=\"$2\"; shift 2; continue; fi\n\
+                   shift\n\
+                 done\n\
+                 printf 'main.go:1:1: text noise on stdout\\n'\n\
+                 printf '%s' '{{\"Issues\":[{{\"FromLinter\":\"govet\",\"Text\":\"bad fmt\",\"Severity\":\"\",\"Pos\":{{\"Filename\":\"./main.go\",\"Line\":7,\"Column\":14}}}}]}}' > \"$out\"\n\
+                 exit 1\n",
+                valid_args_file.display()
+            ),
+        );
+        let invalid_gl = write_exec_script(
+            tmp.path(),
+            "gl-invalid.sh",
+            "#!/bin/sh\n\
+             out=''\n\
+             while [ $# -gt 0 ]; do\n\
+               if [ \"$1\" = '--output.json.path' ]; then out=\"$2\"; shift 2; continue; fi\n\
+               shift\n\
+             done\n\
+             printf 'not valid json\\n' > \"$out\"\n\
+             exit 1\n",
+        );
+        let huge_gl = write_exec_script(
+            tmp.path(),
+            "gl-huge.sh",
+            &format!(
+                "#!/bin/sh\n\
+                 out=''\n\
+                 while [ $# -gt 0 ]; do\n\
+                   if [ \"$1\" = '--output.json.path' ]; then out=\"$2\"; shift 2; continue; fi\n\
+                   shift\n\
+                 done\n\
+                 head -c {} /dev/zero > \"$out\"\n\
+                 exit 1\n",
+                MAX_DIAG_STDOUT_BYTES + 16
+            ),
+        );
+        let exit3_gl = write_exec_script(
+            tmp.path(),
+            "gl-exit3.sh",
+            "#!/bin/sh\n\
+             printf '\\nconfig load error: unknown key\\nsecond line\\n' >&2\n\
+             exit 3\n",
+        );
+        let mock_go = write_exec_script(
+            tmp.path(),
+            "mock-go.sh",
+            &format!(
+                "#!/bin/sh\n\
+                 printf '%s' '{{\"example.com/p\":{{\"printf\":[{{\"posn\":\"{}/main.go:3:9\",\"message\":\"bad printf\"}}]}}}}'\n",
+                repo.display()
+            ),
+        );
+
+        let mut diags = Vec::new();
+        let mut warnings = Vec::new();
+        run_go_checks_with_bins(
+            &ctx,
+            &repo,
+            &valid_gl,
+            missing_bin,
+            &mut diags,
+            &mut warnings,
+        )
+        .await;
+        let recorded_args = fs::read_to_string(&valid_args_file).unwrap();
+        assert!(recorded_args.contains("--output.text.path=\n"));
+        assert!(recorded_args.contains("--output.json.path\n"));
+        assert_eq!(diags.len(), 1);
+        assert_eq!(diags[0].tool, "golangci-lint");
+        assert_eq!(diags[0].path, "main.go");
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+
+        let cases = [
+            (
+                "invalid json",
+                invalid_gl.as_str(),
+                missing_bin,
+                0usize,
+                None,
+                Some("golangci-lint JSON parse failed"),
+                Some("truncated"),
+            ),
+            (
+                "oversized report",
+                huge_gl.as_str(),
+                missing_bin,
+                0usize,
+                None,
+                Some("golangci-lint output truncated at 8 MiB"),
+                Some("JSON parse failed"),
+            ),
+            (
+                "exit 3 without report",
+                exit3_gl.as_str(),
+                missing_bin,
+                0usize,
+                None,
+                Some(
+                    "golangci-lint exited with status 3 without writing JSON report: config load error: unknown key",
+                ),
+                None,
+            ),
+            (
+                "missing golangci falls back to go vet",
+                missing_bin,
+                mock_go.as_str(),
+                1usize,
+                Some("go-vet"),
+                Some("is not installed"),
+                None,
+            ),
+        ];
+
+        for (name, gl_bin, go_bin, expected_len, expected_tool, expected_warn, forbidden_warn) in
+            cases
+        {
+            let mut diags = Vec::new();
+            let mut warnings = Vec::new();
+            run_go_checks_with_bins(&ctx, &repo, gl_bin, go_bin, &mut diags, &mut warnings).await;
+            assert_eq!(diags.len(), expected_len, "case {name}: {diags:?}");
+            if let Some(tool) = expected_tool {
+                assert_eq!(diags[0].tool, tool, "case {name}");
+            }
+            if let Some(needle) = expected_warn {
+                assert!(
+                    warnings.iter().any(|w| w.contains(needle)),
+                    "case {name}: expected warning containing {needle:?}, got {warnings:?}"
+                );
+            }
+            if let Some(needle) = forbidden_warn {
+                assert!(
+                    warnings.iter().all(|w| !w.contains(needle)),
+                    "case {name}: unexpected warning containing {needle:?} in {warnings:?}"
+                );
+            }
         }
     }
 }
