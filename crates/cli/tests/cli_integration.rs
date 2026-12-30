@@ -110,6 +110,50 @@ async fn gitdiff_rejects_lockfile_only_branch() {
 }
 
 #[tokio::test]
+async fn gitdiff_handles_rename_from_source_to_lockfile() {
+    let repo = init_test_repo();
+    fs::write(repo.path().join("sample.json"), "{\"ok\":true}\n").expect("write sample.json");
+    run_git(repo.path(), &["add", "sample.json"]);
+    run_git(repo.path(), &["commit", "-m", "chore: add sample.json"]);
+    let base_sha = run_git(repo.path(), &["rev-parse", "HEAD"]);
+
+    run_git(repo.path(), &["checkout", "-b", "chore/rename-to-lock"]);
+    run_git(repo.path(), &["mv", "sample.json", "package-lock.json"]);
+    run_git(repo.path(), &["commit", "-m", "chore: move to lockfile"]);
+
+    let repo_ctx = resolve_repo_context(Some(repo.path()))
+        .await
+        .expect("resolve repo context");
+    let snap = collect_review_snapshot(
+        repo_ctx,
+        &ReviewOptions {
+            base: Some(base_sha),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("rename from non-lockfile to lockfile must remain reviewable");
+
+    assert_eq!(snap.snapshot_input.meta.changed_files.len(), 1);
+    let entry = &snap.snapshot_input.meta.changed_files[0];
+    assert_eq!(entry.path, "sample.json");
+    assert_eq!(
+        entry.change_type,
+        krakozhia_protocol::review::FileChangeType::Deleted
+    );
+    assert_eq!(snap.added_lines, 0);
+    assert_eq!(snap.deleted_lines, 1);
+    assert!(
+        snap.snapshot_input
+            .before_files
+            .iter()
+            .any(|f| f.rel_path == "sample.json" && f.content == b"{\"ok\":true}\n")
+    );
+    assert!(snap.snapshot_input.diff_patch.contains("--- a/sample.json"));
+    assert!(!snap.snapshot_input.diff_patch.contains("package-lock.json"));
+}
+
+#[tokio::test]
 async fn gitdiff_collects_full_repo_before_diff_and_skips_ignored_and_oversized() {
     let repo = init_test_repo();
     fs::write(repo.path().join("Cargo.lock"), "version = 3\n").expect("write base Cargo.lock");

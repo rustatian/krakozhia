@@ -9,9 +9,7 @@ use krakozhia_artifacts::{
     snapshot_file_size_limit,
 };
 use krakozhia_protocol::review::FileChangeType;
-use krakozhia_protocol::skill::{
-    REVIEW_LOCKFILES, is_review_lockfile, is_untrusted_agent_config_path,
-};
+use krakozhia_protocol::skill::{REVIEW_LOCKFILES, is_untrusted_agent_config_path};
 
 use super::cat_file::{CatFileTarget, run_cat_file_batch, run_git_bytes_bounded};
 use super::parse::{GitDiffEntry, GitNumstatEntry, parse_git_null_list};
@@ -107,9 +105,6 @@ pub(super) async fn collect_before_files(
             omitted_by_path.insert(entry.path.clone(), "submodule".to_string());
             continue;
         }
-        if is_review_lockfile(&entry.path) {
-            continue;
-        }
         if is_untrusted_agent_config_path(&entry.path)
             || (!entry.old_path.is_empty() && is_untrusted_agent_config_path(&entry.old_path))
         {
@@ -151,6 +146,16 @@ pub(super) async fn collect_before_files(
     })
 }
 
+/// Appends `-- .` and `:(exclude)` pathspecs so Git omits all `REVIEW_LOCKFILES` consistently.
+pub(super) fn push_lockfile_exclude_pathspecs(args: &mut Vec<String>) {
+    args.push("--".to_string());
+    args.push(".".to_string());
+    for name in REVIEW_LOCKFILES {
+        args.push(format!(":(exclude){name}"));
+        args.push(format!(":(exclude,glob)**/{name}"));
+    }
+}
+
 /// Runs a bounded `git diff` between `base_sha` and `head_sha`, excluding lockfiles.
 pub(super) async fn collect_diff_patch(
     repo_root: &Path,
@@ -171,13 +176,8 @@ pub(super) async fn collect_diff_patch(
         "--no-color".to_string(),
         base_sha.to_string(),
         head_sha.to_string(),
-        "--".to_string(),
-        ".".to_string(),
     ];
-    for name in REVIEW_LOCKFILES {
-        owned_args.push(format!(":(exclude){name}"));
-        owned_args.push(format!(":(exclude,glob)**/{name}"));
-    }
+    push_lockfile_exclude_pathspecs(&mut owned_args);
     let diff_args: Vec<&str> = owned_args.iter().map(String::as_str).collect();
     let raw_patch = run_git_bytes_bounded(repo_root, &diff_args, MAX_SNAPSHOT_METADATA_BYTES)
         .await

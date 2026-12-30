@@ -7,7 +7,6 @@ use anyhow::{Context, Result, bail};
 use krakozhia_artifacts::{MAX_SNAPSHOT_ENTRIES, MAX_SNAPSHOT_TOTAL_BYTES, RepoSnapshotInput};
 use krakozhia_protocol::lang::infer_review_language;
 use krakozhia_protocol::review::{RevisionChangedFile, RevisionSnapshotMeta};
-use krakozhia_protocol::skill::is_review_lockfile;
 use krakozhia_protocol::temporal::{
     AuditManifestGate, MAX_GATE_TOUCHED_PATHS, is_infra_path, is_perf_systems_path,
 };
@@ -24,6 +23,7 @@ mod refs;
 
 use self::files::{
     BatchBudget, collect_before_files, collect_commit_repo_files, collect_diff_patch,
+    push_lockfile_exclude_pathspecs,
 };
 use self::parse::{GitDiffEntry, GitNumstatEntry, parse_git_numstat, parse_git_raw};
 use self::refs::{resolve_git_review_refs, resolve_workspace, run_git_bytes, run_git_trimmed};
@@ -121,6 +121,18 @@ pub async fn collect_review_snapshot(
         run_git_raw_and_numstat(&repo_ctx.repo_root, &refs.base_sha, &refs.head_sha).await?;
 
     if entries.is_empty() {
+        let has_unfiltered_changes = run_git_bytes(
+            &repo_ctx.repo_root,
+            &["diff", "--name-only", "-z", &refs.base_sha, &refs.head_sha],
+        )
+        .await
+        .is_ok_and(|out| !out.is_empty());
+        if has_unfiltered_changes {
+            bail!(
+                "no reviewable changes found against {} (only excluded lockfiles changed)",
+                refs.base_ref
+            );
+        }
         let dirty = run_git_trimmed(&repo_ctx.repo_root, &["status", "--porcelain"])
             .await
             .unwrap_or_default();
@@ -131,12 +143,6 @@ pub async fn collect_review_snapshot(
             );
         }
         bail!("no changes found against {}", refs.base_ref);
-    }
-    if entries.iter().all(|entry| is_review_lockfile(&entry.path)) {
-        bail!(
-            "no reviewable changes found against {} (only excluded lockfiles changed)",
-            refs.base_ref
-        );
     }
 
     let title = match run_git_trimmed(
@@ -236,29 +242,35 @@ async fn run_git_raw_and_numstat(
     base_sha: &str,
     head_sha: &str,
 ) -> Result<GitRawAndNumstat> {
-    let raw_args = [
-        "-c",
-        "core.quotePath=false",
-        "diff",
-        "--no-ext-diff",
-        "--find-renames",
-        "-z",
-        "--raw",
-        "--no-abbrev",
-        base_sha,
-        head_sha,
+    let mut raw_owned = vec![
+        "-c".to_string(),
+        "core.quotePath=false".to_string(),
+        "diff".to_string(),
+        "--no-ext-diff".to_string(),
+        "--find-renames".to_string(),
+        "-z".to_string(),
+        "--raw".to_string(),
+        "--no-abbrev".to_string(),
+        base_sha.to_string(),
+        head_sha.to_string(),
     ];
-    let numstat_args = [
-        "-c",
-        "core.quotePath=false",
-        "diff",
-        "--no-ext-diff",
-        "--find-renames",
-        "-z",
-        "--numstat",
-        base_sha,
-        head_sha,
+    push_lockfile_exclude_pathspecs(&mut raw_owned);
+    let raw_args: Vec<&str> = raw_owned.iter().map(String::as_str).collect();
+
+    let mut numstat_owned = vec![
+        "-c".to_string(),
+        "core.quotePath=false".to_string(),
+        "diff".to_string(),
+        "--no-ext-diff".to_string(),
+        "--find-renames".to_string(),
+        "-z".to_string(),
+        "--numstat".to_string(),
+        base_sha.to_string(),
+        head_sha.to_string(),
     ];
+    push_lockfile_exclude_pathspecs(&mut numstat_owned);
+    let numstat_args: Vec<&str> = numstat_owned.iter().map(String::as_str).collect();
+
     let raw_diff = run_git_bytes(repo_root, &raw_args)
         .await
         .context("git diff --raw")?;
@@ -286,9 +298,6 @@ fn assemble_changed_files(
     let mut deleted_lines = 0i32;
 
     for entry in entries {
-        if is_review_lockfile(&entry.path) {
-            continue;
-        }
         let stat = numstats.get(&entry.path).copied().unwrap_or_default();
         let omitted_reason =
             if is_non_file_mode(&entry.old_mode) || is_non_file_mode(&entry.new_mode) {
