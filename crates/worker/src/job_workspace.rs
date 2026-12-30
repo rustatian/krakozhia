@@ -532,24 +532,6 @@ mod tests {
 
     #[test]
     fn repo_manifest_routes_active_stacks_accurately() {
-        #[derive(serde::Deserialize)]
-        struct TestManifest {
-            skills: Vec<TestSkillEntry>,
-        }
-
-        #[derive(serde::Deserialize)]
-        struct TestSkillEntry {
-            name: String,
-            #[serde(default)]
-            repo_patterns: Vec<String>,
-            #[serde(default)]
-            languages: Vec<String>,
-            #[serde(default)]
-            path_patterns: Vec<String>,
-            #[serde(default)]
-            lenses: Vec<String>,
-        }
-
         struct RouteCase {
             name: &'static str,
             repo: &'static str,
@@ -563,26 +545,16 @@ mod tests {
         let manifest_path =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../review-skills/manifest.json");
         let raw = fs::read_to_string(&manifest_path).expect("read review-skills manifest");
-        let parsed: TestManifest = serde_json::from_str(&raw).expect("parse manifest");
+        let parsed: krakozhia_protocol::skill::BundleManifestFile =
+            serde_json::from_str(&raw).expect("parse manifest");
         let manifest = SkillsBundleManifest {
             skills: parsed
                 .skills
                 .into_iter()
-                .map(|entry| SkillsBundleEntry {
-                    name: entry.name,
-                    description: String::new(),
-                    repo_patterns: krakozhia_protocol::skill::normalize_repo_patterns(
-                        &entry.repo_patterns,
-                    )
-                    .expect("normalize repo_patterns"),
-                    languages: krakozhia_protocol::lang::normalize_languages(&entry.languages)
-                        .expect("normalize languages"),
-                    path_patterns: krakozhia_protocol::skill::normalize_path_patterns(
-                        &entry.path_patterns,
-                    )
-                    .expect("normalize path_patterns"),
-                    lenses: entry.lenses,
-                    content_hash: String::new(),
+                .map(|entry| {
+                    entry
+                        .to_bundle_entry(String::new(), String::new())
+                        .expect("normalize manifest skill entry")
                 })
                 .collect(),
         };
@@ -607,12 +579,9 @@ mod tests {
                 must_exclude: &[],
             },
             RouteCase {
-                name: "infra_numbered_k8s_manifests",
+                name: "infra_manifests_worker_yaml",
                 repo: "rustatian/infrastructure",
-                paths: &[
-                    "k8s/applications/krakozhia/manifests/02-deployment.yaml",
-                    "05-worker.yaml",
-                ],
+                paths: &["k8s/applications/krakozhia/manifests/05-worker.yaml"],
                 gate_langs: &[],
                 lens: Some("infra-ops"),
                 must_include: &["kubernetes-skill"],
@@ -727,9 +696,18 @@ mod tests {
                 must_exclude: &[],
             },
             RouteCase {
-                name: "dockerfiles_both_naming_styles",
+                name: "dockerfile_suffix_style",
                 repo: "rapira-rs/benchmarks",
-                paths: &["tests/box.Dockerfile", "deploy/docker/Dockerfile.worker"],
+                paths: &["tests/box.Dockerfile"],
+                gate_langs: &[],
+                lens: Some("infra-ops"),
+                must_include: &["dockerfile-rules"],
+                must_exclude: &[],
+            },
+            RouteCase {
+                name: "dockerfile_prefix_style",
+                repo: "rustatian/krakozhia",
+                paths: &["deploy/docker/Dockerfile.worker"],
                 gate_langs: &[],
                 lens: Some("infra-ops"),
                 must_include: &["dockerfile-rules"],
@@ -745,12 +723,80 @@ mod tests {
                 must_exclude: &[],
             },
             RouteCase {
+                name: "talconfig_root_yaml",
+                repo: "rustatian/infrastructure",
+                paths: &["talconfig.yaml"],
+                gate_langs: &[],
+                lens: Some("infra-ops"),
+                must_include: &["siderolabs"],
+                must_exclude: &[],
+            },
+            RouteCase {
+                name: "gcp_iam_tf_not_aws",
+                repo: "rustatian/redlamp.me",
+                paths: &["infra/iam.tf"],
+                gate_langs: &[],
+                lens: Some("correctness-security"),
+                must_include: &["terraform-rules"],
+                must_exclude: &["aws-iam", "securing-s3-buckets"],
+            },
+            RouteCase {
+                name: "non_aws_retry_policy_json",
+                repo: "rustatian/krakozhia",
+                paths: &["config/retry_policy.json"],
+                gate_langs: &[],
+                lens: Some("correctness-security"),
+                must_include: &[],
+                must_exclude: &["aws-iam"],
+            },
+            RouteCase {
+                name: "gha_release_workflow_not_k8s",
+                repo: "rustatian/krakozhia",
+                paths: &[".github/workflows/release-workflow.yml"],
+                gate_langs: &[],
+                lens: Some("infra-ops"),
+                must_include: &["github-actions-hardening"],
+                must_exclude: &["kubernetes-skill"],
+            },
+            RouteCase {
+                name: "omnibox_ts_not_siderolabs",
+                repo: "rustatian/redlamp.me",
+                paths: &["web/src/omnibox.ts"],
+                gate_langs: &[],
+                lens: None,
+                must_include: &["typescript-web-rules"],
+                must_exclude: &["siderolabs"],
+            },
+            RouteCase {
+                name: "user_activity_go_not_temporal",
+                repo: "roadrunner-server/roadrunner",
+                paths: &["internal/user_activity.go"],
+                gate_langs: &[],
+                lens: None,
+                must_include: &["go-rules"],
+                must_exclude: &["temporal-developer"],
+            },
+            RouteCase {
+                name: "terraform_uppercase_ext",
+                repo: "rustatian/redlamp.me",
+                paths: &["infra/MAIN.TF"],
+                gate_langs: &[],
+                lens: Some("infra-ops"),
+                must_include: &["terraform-rules"],
+                must_exclude: &[],
+            },
+            RouteCase {
                 name: "empty_paths_language_fallback",
                 repo: "rustatian/reflection_read",
                 paths: &[],
-                gate_langs: &["go", "swift"],
+                gate_langs: &["go", "swift", "terraform"],
                 lens: None,
-                must_include: &["go-rules", "use-modern-go", "swift-rules"],
+                must_include: &[
+                    "go-rules",
+                    "use-modern-go",
+                    "swift-rules",
+                    "terraform-rules",
+                ],
                 must_exclude: &[],
             },
         ];

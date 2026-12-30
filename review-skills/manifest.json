@@ -142,13 +142,13 @@
         "rust"
       ],
       "path_patterns": [
-        "**/*temporal*",
         "**/*temporal*/**",
         "**/workflow/**",
         "**/workflows/**",
         "**/*workflow*",
         "**/activities/**",
-        "**/*activit*"
+        "**/activity.go",
+        "**/activity.rs"
       ],
       "lenses": [
         "correctness-security",
@@ -164,7 +164,6 @@
         "yaml"
       ],
       "path_patterns": [
-        "**/*temporal*",
         "**/*temporal*/**"
       ],
       "lenses": [
@@ -245,13 +244,8 @@
         "**/*service*.yml",
         "**/*statefulset*.yaml",
         "**/*statefulset*.yml",
-        "**/*worker*.yaml",
-        "**/*worker*.yml",
-        "**/*workflow*.yaml",
-        "**/*workflow*.yml",
         "**/argocd/**",
         "**/charts/**",
-        "**/deploy/k8s/**",
         "**/helm/**",
         "**/k8s/**",
         "**/kustomization.yaml",
@@ -367,11 +361,6 @@
       "languages": [
         "terraform"
       ],
-      "path_patterns": [
-        "**/*.tf",
-        "**/*.tfvars",
-        "**/*.hcl"
-      ],
       "lenses": [
         "correctness-security",
         "infra-ops",
@@ -410,12 +399,18 @@
     },
     {
       "name": "siderolabs",
+      "languages": [
+        "json",
+        "shell",
+        "terraform",
+        "yaml"
+      ],
       "path_patterns": [
-        "**/*omni*",
-        "**/*omni*/**",
-        "**/*talos*",
+        "**/*omnictl*/**",
         "**/*talos*/**",
-        "**/sidero*/**"
+        "**/omni/**",
+        "**/sidero*/**",
+        "**/talconfig*"
       ],
       "lenses": [
         "correctness-security",
@@ -429,9 +424,7 @@
         "yaml"
       ],
       "path_patterns": [
-        "**/*dashboard*",
         "**/*dashboard*/**",
-        "**/*grafana*",
         "**/*grafana*/**"
       ],
       "lenses": [
@@ -452,13 +445,11 @@
         "yaml"
       ],
       "path_patterns": [
-        "**/*aws*",
-        "**/*aws*/**",
-        "**/*iam*",
-        "**/*iam*/**",
-        "**/*policies*/**/*.json",
-        "**/*policy*.json",
-        "**/*trust*policy*"
+        "**/*aws*iam*/**",
+        "**/*iam*aws*/**",
+        "**/*trust*policy*",
+        "**/aws/**",
+        "**/iam-policies/**"
       ],
       "lenses": [
         "correctness-security",
@@ -480,7 +471,6 @@
       ],
       "path_patterns": [
         "**/*aws*bucket*",
-        "**/*s3*",
         "**/*s3*/**"
       ],
       "lenses": [
