@@ -183,6 +183,7 @@ pub async fn run_workers(
     let task_queue = config.task_queue.clone();
     let cli_bin = config.cli_bin.clone();
     let concurrency = config.concurrency;
+    let lsp_enabled = config.lsp_url.is_some();
     let skills_cache = match SkillsBundleCache::default_global_agents_path() {
         Some(path) => SkillsBundleCache::with_global_agents_path(&config.work_root, path),
         None => SkillsBundleCache::new(&config.work_root),
@@ -212,6 +213,7 @@ pub async fn run_workers(
         task_queue = %task_queue,
         cli_bin = %cli_bin,
         concurrency,
+        lsp_enabled,
         "starting krakozhia-worker queue poller"
     );
     worker

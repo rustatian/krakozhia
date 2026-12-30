@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use krakozhia_protocol::audit::SpecialistLens;
+use krakozhia_protocol::lsp::{LspWorkspacePrepareRequest, LspWorkspacePrepareResponse};
 use krakozhia_protocol::temporal::{
     DeduplicateInput, DeduplicateOutcome, ERR_TYPE_AUTH_EXPIRED, ERR_TYPE_INVALID_INPUT,
     GeneralReviewInput, PlanOutcome, PlanReviewInput, REVIEW_WORKER_QUEUE, SpecialistReviewInput,
@@ -11,17 +12,21 @@ use krakozhia_protocol::temporal::{
 };
 use temporalio_common::{Priority, RetryPolicy};
 use temporalio_sdk::{
-    ActivityCancellationType, ActivityExecutionError, ActivityOptions, WorkflowCancellationToken,
-    WorkflowContext,
+    ActivityCancellationType, ActivityCloseTimeouts, ActivityExecutionError, ActivityOptions,
+    WorkflowCancellationToken, WorkflowContext,
 };
 
 use super::AuditProgress;
 
 use crate::activities::RemoteReviewActivities;
+use crate::lsp_sync::LspWorkspaceActivities;
 use crate::review::ReviewWorkflow;
 use crate::system_time_to_utc;
 
 const REVIEWER_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(60);
+const LSP_PREPARE_SCHEDULE_TO_CLOSE: Duration = Duration::from_secs(420);
+const LSP_PREPARE_START_TO_CLOSE: Duration = Duration::from_secs(390);
+const LSP_PREPARE_MAX_ATTEMPTS: u32 = 2;
 
 // Temporal Task Queue priority keys (1 = highest, 5 = lowest, default = 3).
 // Higher priority for later stages drains in-progress reviews ahead of newly queued Stage 1 work.
@@ -76,6 +81,10 @@ pub(crate) enum AuditOpError {
 }
 
 pub(crate) trait AuditOps {
+    async fn prepare_lsp_workspace(
+        &self,
+        input: LspWorkspacePrepareRequest,
+    ) -> Result<Option<LspWorkspacePrepareResponse>, AuditOpError>;
     async fn plan_review(&self, input: PlanReviewInput) -> Result<PlanOutcome, AuditOpError>;
     async fn review_general(&self, input: GeneralReviewInput) -> Result<StepOutcome, AuditOpError>;
     async fn review_specialist(
@@ -144,7 +153,40 @@ fn build_activity_options(
         .build()
 }
 
+fn lsp_prepare_activity_options(cancel: WorkflowCancellationToken) -> ActivityOptions {
+    ActivityOptions::with_close_timeouts(ActivityCloseTimeouts::ScheduleAndStartToClose {
+        schedule_to_close: LSP_PREPARE_SCHEDULE_TO_CLOSE,
+        start_to_close: LSP_PREPARE_START_TO_CLOSE,
+    })
+    .cancellation_token(cancel)
+    .cancellation_type(ActivityCancellationType::TryCancel)
+    .retry_policy(
+        RetryPolicy::builder()
+            .initial_interval(Duration::from_secs(3))
+            .backoff_coefficient(2.0)
+            .maximum_interval(Duration::from_secs(15))
+            .maximum_attempts(LSP_PREPARE_MAX_ATTEMPTS)
+            .non_retryable_error_types(vec![ERR_TYPE_INVALID_INPUT.to_string()])
+            .build(),
+    )
+    .build()
+}
+
 impl AuditOps for TemporalAuditOps<'_> {
+    async fn prepare_lsp_workspace(
+        &self,
+        input: LspWorkspacePrepareRequest,
+    ) -> Result<Option<LspWorkspacePrepareResponse>, AuditOpError> {
+        self.ctx
+            .execute_activity(
+                LspWorkspaceActivities::prepare_lsp_workspace,
+                input,
+                lsp_prepare_activity_options(self.cancel.clone()),
+            )
+            .await
+            .map_err(|err| self.map_err(err))
+    }
+
     async fn plan_review(&self, input: PlanReviewInput) -> Result<PlanOutcome, AuditOpError> {
         self.ctx
             .execute_activity(
@@ -341,5 +383,29 @@ mod tests {
             assert!(DEDUPLICATOR_PROFILE.priority_key < PLANNER_PROFILE.priority_key);
             assert!(PLANNER_PROFILE.priority_key == REVIEWER_PROFILE.priority_key);
         }
+    }
+
+    #[test]
+    fn lsp_prepare_activity_options_match_workflow_queue_contract() {
+        let opts = lsp_prepare_activity_options(WorkflowCancellationToken::new());
+        assert_eq!(
+            opts.close_timeouts.schedule_to_close(),
+            Some(LSP_PREPARE_SCHEDULE_TO_CLOSE)
+        );
+        assert_eq!(
+            opts.close_timeouts.start_to_close(),
+            Some(LSP_PREPARE_START_TO_CLOSE)
+        );
+        assert_eq!(opts.task_queue, None);
+        assert_eq!(opts.cancellation_type, ActivityCancellationType::TryCancel);
+        let retry = opts.retry_policy.expect("retry policy must be set");
+        assert_eq!(retry.initial_interval(), Duration::from_secs(3));
+        assert_eq!(retry.backoff_coefficient(), 2.0);
+        assert_eq!(retry.maximum_interval(), Some(Duration::from_secs(15)));
+        assert_eq!(retry.maximum_attempts(), LSP_PREPARE_MAX_ATTEMPTS);
+        assert_eq!(
+            retry.non_retryable_error_types(),
+            vec![ERR_TYPE_INVALID_INPUT.to_string()]
+        );
     }
 }

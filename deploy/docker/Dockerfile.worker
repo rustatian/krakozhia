@@ -19,8 +19,8 @@ RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry \
 
 FROM registry.fedoraproject.org/fedora-minimal:45 AS cli-fetch
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
-ARG AGY_VERSION=1.6.5-6320729260687360
-ARG AGY_SHA256=308f1921e3148e6bd0a3414c033b2e131eca530016c633bb3a0283c7c2d5130b
+ARG AGY_VERSION=1.6.6-5246849309868032
+ARG AGY_SHA256=8a08c31c539213dea27050f72fc2cb040c22c98c7ad16a21d3c392b6fd76a163
 RUN microdnf install -y --setopt=install_weak_deps=0 tar gzip \
  && microdnf clean all \
  && rm -rf /var/cache/dnf /var/cache/libdnf5 \

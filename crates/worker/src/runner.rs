@@ -6,6 +6,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use krakozhia_artifacts::{ArtifactError, write_file_atomic};
 use krakozhia_protocol::audit::{DEFAULT_REVIEW_MODEL, ReviewAuditMode, ReviewStep};
+use krakozhia_protocol::lsp::lsp_mcp_url;
 use krakozhia_protocol::temporal::{
     ERR_TYPE_AUTH_EXPIRED, ERR_TYPE_INVALID_INPUT, ERR_TYPE_RATE_LIMITED, ReviewActivityContext,
     StepOutcome, VerifiedFinding,
@@ -125,6 +126,14 @@ impl<R: ActivityRuntime> CliJobHandle<R> {
                 .as_ref()
                 .map(|p| p.display().to_string())
                 .unwrap_or_default(),
+            static_diagnostics_path: self
+                .ws
+                .static_diagnostics_path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
+            lsp_mcp_enabled: self.ws.lsp_mcp_enabled,
+            active_lsps: self.ctx.active_lsps.clone(),
             host_skills_path: self.ws.host_skills_path.display().to_string(),
             skill_dirs: self
                 .ws
@@ -255,6 +264,29 @@ pub async fn prepare_cli_job<R: ActivityRuntime>(
 
     let lens_slug = setup.step.lens().map(|lens| lens.as_str());
     let node_key = setup.node_key_override.unwrap_or(setup.step.node_key());
+    let stage_static_diagnostics = matches!(
+        setup.step,
+        ReviewStep::Planner | ReviewStep::General | ReviewStep::Verifier
+    ) || setup.step.lens().is_some();
+    let lsp_step_enabled = matches!(setup.step, ReviewStep::General | ReviewStep::Verifier)
+        || setup.step.lens().is_some();
+    let mcp_url = if lsp_step_enabled && setup.ctx.lsp_workspace_ready {
+        state.config.lsp_url.as_deref().and_then(|base| {
+            match lsp_mcp_url(base, &setup.ctx.review_id) {
+                Ok(url) => Some(url),
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        review_id = %setup.ctx.review_id,
+                        "invalid LSP MCP URL; disabling MCP config"
+                    );
+                    None
+                }
+            }
+        })
+    } else {
+        None
+    };
     let ws = match materialize_repo_job(MaterializeJobRequest {
         work_root: &state.config.work_root,
         artifacts: &state.artifacts,
@@ -266,6 +298,8 @@ pub async fn prepare_cli_job<R: ActivityRuntime>(
         skill_filter: setup.skill_filter,
         lens_slug,
         use_delta_skill_scope: setup.use_delta_skill_scope,
+        stage_static_diagnostics,
+        lsp_mcp_url: mcp_url.as_deref(),
     })
     .await
     {
@@ -514,5 +548,247 @@ mod tests {
             classify_output_failure(3, 3, noisy),
             FailureAction::Terminal(_)
         ));
+    }
+
+    #[tokio::test]
+    async fn prepare_cli_job_stages_diagnostics_and_mcp_config_per_step_with_0400_modes() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+
+        use krakozhia_artifacts::{
+            ArtifactKey, ArtifactStore, RepoSnapshotInput, SnapshotFileEntry,
+            pack_repo_snapshot_tar_zst,
+        };
+        use krakozhia_protocol::lsp::{
+            LSP_MCP_SERVER_NAME, LSP_MCP_TOOL_NAMES, LspServerState, LspServerStatus,
+        };
+        use krakozhia_protocol::temporal::REVIEW_WORKER_QUEUE;
+        use tempfile::TempDir;
+
+        use crate::config::WorkerConfig;
+        use crate::progress::ReviewerHeartbeat;
+        use crate::skills_cache::SkillsBundleCache;
+
+        #[derive(Clone)]
+        struct TestActivityRuntime {
+            cancel: CancellationToken,
+        }
+
+        impl ActivityRuntime for TestActivityRuntime {
+            fn attempt(&self) -> u32 {
+                1
+            }
+
+            fn max_attempts(&self, _default_max: u32) -> u32 {
+                2
+            }
+
+            async fn cancelled(&self) {
+                self.cancel.cancelled().await;
+            }
+
+            async fn record_heartbeat(&self, _hb: ReviewerHeartbeat) {}
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let artifacts = ArtifactStore::in_memory();
+        let snap_key = ArtifactKey::revision_snapshot_attempt("rev_1", 1, "a1").unwrap();
+        let snap_bytes = pack_repo_snapshot_tar_zst(&RepoSnapshotInput {
+            repo_files: vec![SnapshotFileEntry {
+                rel_path: "src/lib.rs".to_string(),
+                content: b"pub fn ok() {}\n".to_vec(),
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+        artifacts.put_bytes(&snap_key, snap_bytes).await.unwrap();
+
+        let ctx = ReviewActivityContext {
+            review_id: "rev_1".to_string(),
+            audit_id: "aud_1".to_string(),
+            title: "LSP staging test".to_string(),
+            project: "krakozhia".to_string(),
+            revision: 1,
+            snapshot_key: snap_key.to_string(),
+            lsp_workspace_ready: true,
+            active_lsps: vec![LspServerStatus {
+                language: "rust".to_string(),
+                server: "rust-analyzer".to_string(),
+                state: LspServerState::Ready,
+                ..Default::default()
+            }],
+            static_diagnostics_md: "# Static Compiler and Linter Diagnostics\n- ok\n".to_string(),
+            ..Default::default()
+        };
+
+        let dummy_bin = tmp.path().join("dummy-cli");
+        fs::write(&dummy_bin, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&dummy_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let make_state = |lsp_url: Option<&str>| WorkerState {
+            artifacts: artifacts.clone(),
+            skills_cache: SkillsBundleCache::new(tmp.path()),
+            config: WorkerConfig {
+                temporal_address: "127.0.0.1:7233".to_string(),
+                temporal_namespace: "default".to_string(),
+                task_queue: REVIEW_WORKER_QUEUE.to_string(),
+                concurrency: 1,
+                work_root: tmp.path().to_path_buf(),
+                cli_bin: dummy_bin.display().to_string(),
+                cli_mode: "plan".to_string(),
+                cli_extra_args: Vec::new(),
+                lsp_url: lsp_url.map(str::to_string),
+            },
+            resolved_bin: dummy_bin.clone(),
+        };
+        let rt = TestActivityRuntime {
+            cancel: CancellationToken::new(),
+        };
+
+        let cases = [
+            (ReviewStep::Planner, true, false),
+            (ReviewStep::Deduplicator, false, false),
+            (ReviewStep::General, true, true),
+            (ReviewStep::CorrectnessSecurity, true, true),
+            (ReviewStep::Verifier, true, true),
+        ];
+        let state = make_state(Some("http://krakozhia-lsp:8081"));
+        for (step, want_diag, want_mcp) in cases {
+            let job = prepare_cli_job(
+                &state,
+                rt.clone(),
+                JobSetup {
+                    ctx: &ctx,
+                    step,
+                    node_key_override: None,
+                    initial_stage: "test",
+                    schema_filename: "schema.json",
+                    schema_json: "{}",
+                    extra_file: None,
+                    default_max_attempts: 1,
+                    skill_filter: None,
+                    use_delta_skill_scope: false,
+                },
+            )
+            .await
+            .unwrap();
+
+            let diag_path = job.ws.job_dir.join("STATIC_DIAGNOSTICS.md");
+            let mcp_path = job.ws.job_dir.join(".agents/mcp_config.json");
+            let prompt_input = job.prompt_input();
+            assert_eq!(diag_path.exists(), want_diag, "step={step:?}");
+            assert_eq!(
+                job.ws.static_diagnostics_path.is_some(),
+                want_diag,
+                "step={step:?}"
+            );
+            assert_eq!(mcp_path.exists(), want_mcp, "step={step:?}");
+            assert_eq!(job.ws.lsp_mcp_enabled, want_mcp, "step={step:?}");
+            assert_eq!(prompt_input.lsp_mcp_enabled, want_mcp, "step={step:?}");
+            assert_eq!(
+                prompt_input
+                    .static_diagnostics_path
+                    .ends_with("STATIC_DIAGNOSTICS.md"),
+                want_diag,
+                "step={step:?}"
+            );
+            assert_eq!(prompt_input.active_lsps, ctx.active_lsps);
+
+            if want_diag {
+                assert_eq!(
+                    fs::metadata(&diag_path).unwrap().permissions().mode() & 0o777,
+                    0o400
+                );
+            }
+            if want_mcp {
+                assert_eq!(
+                    fs::metadata(&mcp_path).unwrap().permissions().mode() & 0o777,
+                    0o400
+                );
+                let parsed: serde_json::Value =
+                    serde_json::from_slice(&fs::read(&mcp_path).unwrap()).unwrap();
+                let servers = parsed["mcpServers"].as_object().unwrap();
+                assert_eq!(servers.len(), 1);
+                let server = &servers[LSP_MCP_SERVER_NAME];
+                assert_eq!(
+                    server["serverUrl"].as_str(),
+                    Some("http://krakozhia-lsp:8081/mcp/rev_1")
+                );
+                let tools = server["tools"].as_object().unwrap();
+                assert_eq!(tools.len(), LSP_MCP_TOOL_NAMES.len());
+                for name in LSP_MCP_TOOL_NAMES {
+                    assert_eq!(tools[name], serde_json::json!({ "eager": true }));
+                }
+            }
+            job.cleanup().await;
+        }
+
+        // Disabled when lsp_workspace_ready is false, lsp_url is None, or diagnostics text is empty.
+        let mut not_ready = ctx.clone();
+        not_ready.lsp_workspace_ready = false;
+        not_ready.static_diagnostics_md = "   \n".to_string();
+        let job_not_ready = prepare_cli_job(
+            &state,
+            rt.clone(),
+            JobSetup {
+                ctx: &not_ready,
+                step: ReviewStep::General,
+                node_key_override: None,
+                initial_stage: "test",
+                schema_filename: "schema.json",
+                schema_json: "{}",
+                extra_file: None,
+                default_max_attempts: 1,
+                skill_filter: None,
+                use_delta_skill_scope: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!job_not_ready.ws.lsp_mcp_enabled);
+        assert!(
+            !job_not_ready
+                .ws
+                .job_dir
+                .join(".agents/mcp_config.json")
+                .exists()
+        );
+        assert!(
+            !job_not_ready
+                .ws
+                .job_dir
+                .join("STATIC_DIAGNOSTICS.md")
+                .exists()
+        );
+        job_not_ready.cleanup().await;
+
+        let no_url_state = make_state(None);
+        let job_no_url = prepare_cli_job(
+            &no_url_state,
+            rt,
+            JobSetup {
+                ctx: &ctx,
+                step: ReviewStep::General,
+                node_key_override: None,
+                initial_stage: "test",
+                schema_filename: "schema.json",
+                schema_json: "{}",
+                extra_file: None,
+                default_max_attempts: 1,
+                skill_filter: None,
+                use_delta_skill_scope: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!job_no_url.ws.lsp_mcp_enabled);
+        assert!(
+            !job_no_url
+                .ws
+                .job_dir
+                .join(".agents/mcp_config.json")
+                .exists()
+        );
+        job_no_url.cleanup().await;
     }
 }

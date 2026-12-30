@@ -9,6 +9,7 @@ use krakozhia_artifacts::{
     write_under_root,
 };
 use krakozhia_protocol::lang::{infer_review_language, normalize_language};
+use krakozhia_protocol::lsp::{LSP_MCP_SERVER_NAME, LSP_MCP_TOOL_NAMES};
 use krakozhia_protocol::sanitize_inline;
 use krakozhia_protocol::skill::{
     SkillsBundleEntry, SkillsBundleManifest, skill_matches_any_path, skill_matches_repo,
@@ -189,6 +190,8 @@ pub struct JobWorkspace {
     pub base_repo_dir: Option<PathBuf>,
     pub review_json_path: PathBuf,
     pub prior_decisions_path: Option<PathBuf>,
+    pub static_diagnostics_path: Option<PathBuf>,
+    pub lsp_mcp_enabled: bool,
     pub host_skills_path: PathBuf,
     /// Matched skill directories passed via `--add-dir` to the reviewer CLI.
     pub skill_dirs: Vec<PathBuf>,
@@ -220,6 +223,10 @@ pub struct MaterializeJobRequest<'a> {
     pub lens_slug: Option<&'a str>,
     /// When true in delta mode, scope skill path matching to `meta.delta_changed_files`.
     pub use_delta_skill_scope: bool,
+    /// When true, stage `STATIC_DIAGNOSTICS.md` if `ctx.static_diagnostics_md` is non-empty.
+    pub stage_static_diagnostics: bool,
+    /// When set, write `.agents/mcp_config.json` pointing `krakozhia_lsp` at this URL.
+    pub lsp_mcp_url: Option<&'a str>,
 }
 
 /// Downloads `reviews/{id}/rev-{n}-{attempt}.tar.zst`, optional base snapshot, and writes guidance files.
@@ -297,6 +304,16 @@ pub async fn materialize_repo_job(
         .map_err(|err| WorkspaceError::Artifact(ArtifactError::Json(err)))?;
 
         let prior_decisions_md = req.ctx.prior_decisions_md.clone();
+        let static_diagnostics_md = if req.stage_static_diagnostics {
+            req.ctx.static_diagnostics_md.clone()
+        } else {
+            String::new()
+        };
+        let lsp_mcp_url = req
+            .lsp_mcp_url
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+            .map(str::to_string);
         let setup_job_dir = job_dir.clone();
         let setup_bundle_root = req.bundle_root.to_path_buf();
         let setup_skills = staged_skills.clone();
@@ -328,6 +345,27 @@ pub async fn materialize_repo_job(
                     Some(setup_job_dir.join("PRIOR_DECISIONS.md"))
                 };
 
+                let diag_trimmed = static_diagnostics_md.trim();
+                let static_diagnostics_path = if diag_trimmed.is_empty() {
+                    None
+                } else {
+                    write_under_root(
+                        &setup_job_dir,
+                        "STATIC_DIAGNOSTICS.md",
+                        format!("{diag_trimmed}\n").as_bytes(),
+                        0o400,
+                    )?;
+                    Some(setup_job_dir.join("STATIC_DIAGNOSTICS.md"))
+                };
+
+                let lsp_mcp_enabled = if let Some(url) = lsp_mcp_url.as_deref() {
+                    let mcp_bytes = render_mcp_config_bytes(url)?;
+                    write_under_root(&setup_job_dir, ".agents/mcp_config.json", &mcp_bytes, 0o400)?;
+                    true
+                } else {
+                    false
+                };
+
                 let catalog = render_catalog(&skill_entries);
                 write_under_root(&setup_job_dir, "HOST_SKILLS.md", catalog.as_bytes(), 0o400)?;
 
@@ -335,6 +373,8 @@ pub async fn materialize_repo_job(
                 Ok(WrittenGuidance {
                     delta_patch_path,
                     prior_decisions_path,
+                    static_diagnostics_path,
+                    lsp_mcp_enabled,
                     skill_dirs,
                 })
             })
@@ -344,6 +384,8 @@ pub async fn materialize_repo_job(
             delta_patch_path: written.delta_patch_path,
             base_repo_dir,
             prior_decisions_path: written.prior_decisions_path,
+            static_diagnostics_path: written.static_diagnostics_path,
+            lsp_mcp_enabled: written.lsp_mcp_enabled,
             skill_dirs: written.skill_dirs,
             staged_skills,
         })
@@ -357,6 +399,8 @@ pub async fn materialize_repo_job(
             base_repo_dir: parts.base_repo_dir,
             review_json_path: job_dir.join("review.json"),
             prior_decisions_path: parts.prior_decisions_path,
+            static_diagnostics_path: parts.static_diagnostics_path,
+            lsp_mcp_enabled: parts.lsp_mcp_enabled,
             host_skills_path: job_dir.join("HOST_SKILLS.md"),
             job_dir,
             skill_dirs: parts.skill_dirs,
@@ -375,6 +419,8 @@ struct PreparedJobDir {
     delta_patch_path: Option<PathBuf>,
     base_repo_dir: Option<PathBuf>,
     prior_decisions_path: Option<PathBuf>,
+    static_diagnostics_path: Option<PathBuf>,
+    lsp_mcp_enabled: bool,
     skill_dirs: Vec<PathBuf>,
     staged_skills: Vec<SkillsBundleEntry>,
 }
@@ -382,7 +428,26 @@ struct PreparedJobDir {
 struct WrittenGuidance {
     delta_patch_path: Option<PathBuf>,
     prior_decisions_path: Option<PathBuf>,
+    static_diagnostics_path: Option<PathBuf>,
+    lsp_mcp_enabled: bool,
     skill_dirs: Vec<PathBuf>,
+}
+
+fn render_mcp_config_bytes(server_url: &str) -> Result<Vec<u8>, WorkspaceError> {
+    let mut tools = serde_json::Map::with_capacity(LSP_MCP_TOOL_NAMES.len());
+    for tool_name in LSP_MCP_TOOL_NAMES {
+        tools.insert(tool_name.to_string(), json!({ "eager": true }));
+    }
+    let payload = json!({
+        "mcpServers": {
+            LSP_MCP_SERVER_NAME: {
+                "serverUrl": server_url,
+                "tools": tools,
+            }
+        }
+    });
+    serde_json::to_vec_pretty(&payload)
+        .map_err(|err| WorkspaceError::Artifact(ArtifactError::Json(err)))
 }
 
 struct StagedSkillDir {

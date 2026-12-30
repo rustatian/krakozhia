@@ -12,6 +12,8 @@ use krakozhia_protocol::audit::{ReviewAuditRun, ReviewStep};
 use krakozhia_protocol::finding::{
     FindingVerificationStatus, ReviewFinding, ReviewFindingHumanDecision,
 };
+use krakozhia_protocol::lsp::LspWorkspacePrepareRequest;
+use krakozhia_protocol::sanitize_inline;
 use krakozhia_protocol::temporal::{
     DeduplicateInput, DeduplicateOutcome, GeneralReviewInput, PlanReviewInput,
     ReviewActivityContext, SpecialistReviewInput, StepOutcome, VerifyBatchInput,
@@ -23,13 +25,15 @@ use self::tracker::{NodeSpec, PassRunTracker, StepTimes, verifier_label, verifie
 use crate::review::payload_gate::{GateAction, PayloadGate, check_payload_gate};
 use crate::review::render::{
     apply_deduplication_output, apply_verifier_batch_verdicts, build_audit_summary,
-    finalize_and_rank_findings,
+    finalize_and_rank_findings, render_static_diagnostics_md,
 };
 
 /// Maximum candidate findings assigned to a single verifier worker batch.
 pub(crate) const MAX_VERIFIER_BATCH_SIZE: usize = 3;
 /// Maximum parallel verifier activities scheduled per wave (matches KEDA maxReplicaCount).
 pub(crate) const MAX_PARALLEL_VERIFIERS: usize = 6;
+const MAX_LSP_PREPARE_WARNINGS: usize = 8;
+const MAX_LSP_WARNING_BYTES: usize = 240;
 
 #[derive(Default)]
 struct ReviewStageResult {
@@ -136,20 +140,33 @@ pub(crate) fn build_verifier_batches(findings: &[ReviewFinding]) -> Vec<Verifier
         .collect()
 }
 
-/// Runs Stage 1 Find, Stage 2 Deduplicate, Stage 3 Fan-Out Verify (waves of <=6), and Stage 4 Rank.
+/// Runs Stage 0b LSP Prepare, Stage 1 Find, Stage 2 Deduplicate, Stage 3 Fan-Out Verify (waves of <=6), and Stage 4 Rank.
 pub(crate) async fn execute_audit_pass<O: AuditOps>(
     ops: &O,
     input: &AuditPassInput,
 ) -> AuditPassOutput {
-    let ctx = &input.ctx;
+    let mut ctx = input.ctx.clone();
+    let mut warnings = Vec::new();
     let tracker = RefCell::new(PassRunTracker::new(ctx.audit_id.clone()));
-    let stage = run_review_stage(ops, ctx, &tracker).await;
+
+    if run_prepare_lsp_stage(ops, &mut ctx, &mut warnings).await || ops.is_cancelled() {
+        return AuditPassOutput {
+            runs: Vec::new(),
+            findings: Vec::new(),
+            next_finding_id: input.next_finding_id.max(1),
+            cancelled: true,
+            ..Default::default()
+        };
+    }
+
+    let stage = run_review_stage(ops, &ctx, &tracker).await;
     let cancelled = ops.is_cancelled() || stage.cancelled;
 
     if let Some(planner_error) = stage.planner_error {
         return AuditPassOutput {
             runs: tracker.into_inner().runs,
             error_message: planner_error,
+            warnings: if cancelled { Vec::new() } else { warnings },
             any_failed: true,
             next_finding_id: input.next_finding_id.max(1),
             cancelled,
@@ -166,7 +183,7 @@ pub(crate) async fn execute_audit_pass<O: AuditOps>(
         .iter()
         .any(|o| matches!(o, StepOutcome::Failed { .. }));
 
-    let mut assembled = build_findings(ctx, &stage.outcomes, input.next_finding_id, ops.now());
+    let mut assembled = build_findings(&ctx, &stage.outcomes, input.next_finding_id, ops.now());
     if cancelled || !any_succeeded {
         let error_message = if any_failed && !any_succeeded {
             first_step_error(&stage.outcomes)
@@ -182,7 +199,7 @@ pub(crate) async fn execute_audit_pass<O: AuditOps>(
             },
             summary_md: String::new(),
             error_message,
-            warnings: Vec::new(),
+            warnings: if cancelled { Vec::new() } else { warnings },
             any_succeeded,
             any_failed,
             next_finding_id: assembled.next_finding_id,
@@ -190,8 +207,7 @@ pub(crate) async fn execute_audit_pass<O: AuditOps>(
         };
     }
 
-    let mut warnings = Vec::new();
-    let dedup = run_dedup_stage(ops, ctx, &tracker, &mut assembled.findings).await;
+    let dedup = run_dedup_stage(ops, &ctx, &tracker, &mut assembled.findings).await;
     if let Some(warning) = dedup.warning {
         warnings.push(warning);
     }
@@ -205,7 +221,7 @@ pub(crate) async fn execute_audit_pass<O: AuditOps>(
         };
     }
 
-    let verify = run_verify_stage(ops, ctx, &tracker, &mut assembled.findings).await;
+    let verify = run_verify_stage(ops, &ctx, &tracker, &mut assembled.findings).await;
     warnings.extend(verify.warnings);
     if verify.cancelled || ops.is_cancelled() {
         return AuditPassOutput {
@@ -244,6 +260,46 @@ pub(crate) async fn execute_audit_pass<O: AuditOps>(
         any_failed,
         next_finding_id: assembled.next_finding_id,
         cancelled: false,
+    }
+}
+
+async fn run_prepare_lsp_stage<O: AuditOps>(
+    ops: &O,
+    ctx: &mut ReviewActivityContext,
+    warnings: &mut Vec<String>,
+) -> bool {
+    let req = LspWorkspacePrepareRequest {
+        review_id: ctx.review_id.clone(),
+        revision: ctx.revision,
+        snapshot_key: ctx.snapshot_key.clone(),
+        changed_files: Vec::new(),
+        languages: ctx.gate.languages.clone(),
+    };
+    match ops.prepare_lsp_workspace(req).await {
+        Ok(Some(resp)) => {
+            ctx.lsp_workspace_ready = true;
+            ctx.active_lsps = resp.active_lsps.clone();
+            ctx.static_diagnostics_md = render_static_diagnostics_md(&resp);
+            let mut added = 0usize;
+            for warning in &resp.warnings {
+                if added >= MAX_LSP_PREPARE_WARNINGS {
+                    break;
+                }
+                let clean = sanitize_inline(warning, Some(MAX_LSP_WARNING_BYTES));
+                if !clean.is_empty() {
+                    warnings.push(format!("LSP prepare: {clean}"));
+                    added += 1;
+                }
+            }
+            ops.is_cancelled()
+        }
+        Ok(None) => ops.is_cancelled(),
+        Err(AuditOpError::Cancelled) => true,
+        Err(AuditOpError::Failed(error)) => {
+            let clean = sanitize_inline(&error, Some(MAX_LSP_WARNING_BYTES));
+            warnings.push(format!("LSP prepare unavailable: {clean}"));
+            ops.is_cancelled()
+        }
     }
 }
 

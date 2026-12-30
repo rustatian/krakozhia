@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use clap::Parser;
+use krakozhia_protocol::lsp::normalize_lsp_base_url;
 use krakozhia_protocol::temporal::{DEFAULT_TEMPORAL_NAMESPACE, REVIEW_WORKER_QUEUE};
 use thiserror::Error;
 
@@ -32,6 +33,7 @@ pub struct WorkerConfig {
     pub cli_bin: String,
     pub cli_mode: String,
     pub cli_extra_args: Vec<String>,
+    pub lsp_url: Option<String>,
 }
 
 #[derive(Debug, Parser)]
@@ -56,6 +58,8 @@ struct CliArgs {
     cli_mode: Option<String>,
     #[arg(long = "cli-arg", allow_hyphen_values = true)]
     cli_extra_args: Vec<String>,
+    #[arg(long)]
+    lsp_url: Option<String>,
 }
 
 /// Outcome of parsing CLI arguments and environment variables.
@@ -140,6 +144,15 @@ fn parse_config_from(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect();
+    let lsp_url_raw = resolve_non_empty(cli.lsp_url.as_deref(), env, "KRAKOZHIA_LSP_URL", "");
+    let lsp_url = if lsp_url_raw.is_empty() {
+        None
+    } else {
+        Some(
+            normalize_lsp_base_url(&lsp_url_raw)
+                .map_err(|err| ConfigError::Invalid(err.message))?,
+        )
+    };
 
     Ok(ConfigOutcome::Run(Box::new(WorkerConfig {
         temporal_address,
@@ -150,6 +163,7 @@ fn parse_config_from(
         cli_bin,
         cli_mode,
         cli_extra_args,
+        lsp_url,
     })))
 }
 
@@ -219,6 +233,39 @@ mod tests {
         assert_eq!(cfg.concurrency, 1);
         assert_eq!(cfg.cli_bin, "/usr/local/bin/reviewer-cli");
         assert_eq!(cfg.cli_extra_args, vec!["--verbose"]);
+        assert_eq!(cfg.lsp_url, None);
+
+        let mut env_with_lsp = env.clone();
+        env_with_lsp.insert(
+            "KRAKOZHIA_LSP_URL".to_string(),
+            "http://krakozhia-lsp:8081///".to_string(),
+        );
+        let ConfigOutcome::Run(cfg_env_lsp) =
+            parse_config_from(&["krakozhia-worker"], &env_with_lsp).unwrap()
+        else {
+            panic!("expected ConfigOutcome::Run");
+        };
+        assert_eq!(
+            cfg_env_lsp.lsp_url.as_deref(),
+            Some("http://krakozhia-lsp:8081")
+        );
+
+        let ConfigOutcome::Run(cfg_flag_lsp) = parse_config_from(
+            &["krakozhia-worker", "--lsp-url", "https://lsp.example.com/"],
+            &env_with_lsp,
+        )
+        .unwrap() else {
+            panic!("expected ConfigOutcome::Run");
+        };
+        assert_eq!(
+            cfg_flag_lsp.lsp_url.as_deref(),
+            Some("https://lsp.example.com")
+        );
+
+        assert!(matches!(
+            parse_config_from(&["krakozhia-worker", "--lsp-url", "ftp://bad"], &env),
+            Err(ConfigError::Invalid(msg)) if msg.contains("http:// or https://")
+        ));
 
         assert!(matches!(
             parse_config_from(&["krakozhia-worker", "--concurrency", "0"], &env),

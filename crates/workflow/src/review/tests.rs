@@ -13,12 +13,16 @@ use krakozhia_protocol::finding::{
     FindingVerificationStatus, ReviewFinding, ReviewFindingCategory, ReviewFindingLikelihood,
     ReviewFindingSeverity, ReviewFindingSide,
 };
+use krakozhia_protocol::lsp::{
+    LspServerState, LspServerStatus, LspWorkspacePrepareRequest, LspWorkspacePrepareResponse,
+    StaticDiagnostic, StaticDiagnosticSeverity,
+};
 use krakozhia_protocol::review::ReviewStatus;
 use krakozhia_protocol::temporal::{
     AuditManifestGate, CancelAuditInput, DeduplicateInput, DeduplicateOutcome, GeneralReviewInput,
-    PlanOutcome, PlanReviewInput, PushRevisionInput, ReviewPhase, ReviewWorkflowInput,
-    SpecialistReviewInput, StepOutcome, SubmitFixPlanInput, UpdateReviewStatusInput,
-    VerifiedFinding, VerifyBatchInput, VerifyBatchOutcome,
+    PlanOutcome, PlanReviewInput, PushRevisionInput, ReviewActivityContext, ReviewPhase,
+    ReviewWorkflowInput, SpecialistReviewInput, StepOutcome, SubmitFixPlanInput,
+    UpdateReviewStatusInput, VerifiedFinding, VerifyBatchInput, VerifyBatchOutcome,
 };
 
 use super::ReviewWorkflow;
@@ -31,15 +35,24 @@ struct FakeAuditOps {
     wf: RefCell<ReviewWorkflow>,
     now: Cell<DateTime<Utc>>,
     cancelled: Cell<bool>,
+    lsp_prepare: RefCell<Result<Option<LspWorkspacePrepareResponse>, AuditOpError>>,
     plan: RefCell<Result<PlanOutcome, AuditOpError>>,
     general: RefCell<Result<StepOutcome, AuditOpError>>,
     specialists: RefCell<BTreeMap<SpecialistLens, Result<StepOutcome, AuditOpError>>>,
     dedup: RefCell<Result<DeduplicateOutcome, AuditOpError>>,
     verifiers: RefCell<BTreeMap<u32, Result<VerifyBatchOutcome, AuditOpError>>>,
+    lsp_prepare_calls: Cell<usize>,
     plan_calls: Cell<usize>,
     general_calls: Cell<usize>,
     dedup_calls: Cell<usize>,
     verify_calls: Cell<usize>,
+    last_lsp_req: RefCell<Option<LspWorkspacePrepareRequest>>,
+    last_plan_ctx: RefCell<Option<ReviewActivityContext>>,
+    last_general_ctx: RefCell<Option<ReviewActivityContext>>,
+    last_specialist_ctx: RefCell<Option<ReviewActivityContext>>,
+    last_dedup_ctx: RefCell<Option<ReviewActivityContext>>,
+    last_verify_ctx: RefCell<Option<ReviewActivityContext>>,
+    call_order: RefCell<Vec<&'static str>>,
     cancel_after_specialist: Cell<bool>,
 }
 
@@ -49,6 +62,7 @@ impl FakeAuditOps {
             wf: RefCell::new(wf),
             now: Cell::new(now),
             cancelled: Cell::new(false),
+            lsp_prepare: RefCell::new(Ok(None)),
             plan: RefCell::new(Ok(PlanOutcome {
                 summary: "plan ok".to_string(),
                 steps: vec![PlannedSpecialist {
@@ -71,10 +85,18 @@ impl FakeAuditOps {
                 finished_at: Some(now),
             })),
             verifiers: RefCell::new(BTreeMap::new()),
+            lsp_prepare_calls: Cell::new(0),
             plan_calls: Cell::new(0),
             general_calls: Cell::new(0),
             dedup_calls: Cell::new(0),
             verify_calls: Cell::new(0),
+            last_lsp_req: RefCell::new(None),
+            last_plan_ctx: RefCell::new(None),
+            last_general_ctx: RefCell::new(None),
+            last_specialist_ctx: RefCell::new(None),
+            last_dedup_ctx: RefCell::new(None),
+            last_verify_ctx: RefCell::new(None),
+            call_order: RefCell::new(Vec::new()),
             cancel_after_specialist: Cell::new(false),
         }
     }
@@ -96,24 +118,36 @@ impl FakeAuditOps {
 }
 
 impl AuditOps for FakeAuditOps {
-    async fn plan_review(&self, _input: PlanReviewInput) -> Result<PlanOutcome, AuditOpError> {
+    async fn prepare_lsp_workspace(
+        &self,
+        input: LspWorkspacePrepareRequest,
+    ) -> Result<Option<LspWorkspacePrepareResponse>, AuditOpError> {
+        self.lsp_prepare_calls.set(self.lsp_prepare_calls.get() + 1);
+        self.call_order.borrow_mut().push("lsp_prepare");
+        *self.last_lsp_req.borrow_mut() = Some(input);
+        self.lsp_prepare.borrow().clone()
+    }
+
+    async fn plan_review(&self, input: PlanReviewInput) -> Result<PlanOutcome, AuditOpError> {
         self.plan_calls.set(self.plan_calls.get() + 1);
+        self.call_order.borrow_mut().push("plan");
+        *self.last_plan_ctx.borrow_mut() = Some(input.ctx);
         self.plan.borrow().clone()
     }
 
-    async fn review_general(
-        &self,
-        _input: GeneralReviewInput,
-    ) -> Result<StepOutcome, AuditOpError> {
+    async fn review_general(&self, input: GeneralReviewInput) -> Result<StepOutcome, AuditOpError> {
         self.general_calls.set(self.general_calls.get() + 1);
+        self.call_order.borrow_mut().push("general");
+        *self.last_general_ctx.borrow_mut() = Some(input.ctx);
         self.general.borrow().clone()
     }
 
     async fn review_specialist(
         &self,
         lens: SpecialistLens,
-        _input: SpecialistReviewInput,
+        input: SpecialistReviewInput,
     ) -> Result<StepOutcome, AuditOpError> {
+        *self.last_specialist_ctx.borrow_mut() = Some(input.ctx);
         if self.cancel_after_specialist.get() {
             self.cancelled.set(true);
             return Err(AuditOpError::Cancelled);
@@ -134,9 +168,10 @@ impl AuditOps for FakeAuditOps {
 
     async fn deduplicate_findings(
         &self,
-        _input: DeduplicateInput,
+        input: DeduplicateInput,
     ) -> Result<DeduplicateOutcome, AuditOpError> {
         self.dedup_calls.set(self.dedup_calls.get() + 1);
+        *self.last_dedup_ctx.borrow_mut() = Some(input.ctx);
         self.dedup.borrow().clone()
     }
 
@@ -145,6 +180,7 @@ impl AuditOps for FakeAuditOps {
         input: VerifyBatchInput,
     ) -> Result<VerifyBatchOutcome, AuditOpError> {
         self.verify_calls.set(self.verify_calls.get() + 1);
+        *self.last_verify_ctx.borrow_mut() = Some(input.ctx.clone());
         if let Some(res) = self.verifiers.borrow().get(&input.batch_index) {
             return res.clone();
         }
@@ -1151,4 +1187,162 @@ async fn dedup_and_verifier_payload_gates_warn_and_skip_oversized_without_droppi
             FindingVerificationStatus::Unverified
         );
     }
+}
+
+#[tokio::test]
+async fn stage_0b_runs_before_tiny_diff_and_planner_and_handles_warnings_and_cancel() {
+    let now = Utc::now();
+    let sample_resp = LspWorkspacePrepareResponse {
+        workspace_id: "rev-test1".to_string(),
+        revision: 1,
+        active_lsps: vec![LspServerStatus {
+            language: "rust".to_string(),
+            server: "rust-analyzer".to_string(),
+            state: LspServerState::Ready,
+            ..Default::default()
+        }],
+        warnings: (0..10).map(|i| format!("warn {i}\n# Injected")).collect(),
+        diagnostics: vec![StaticDiagnostic {
+            tool: "cargo-clippy".to_string(),
+            severity: StaticDiagnosticSeverity::Warning,
+            path: "src/lib.rs".to_string(),
+            line: 5,
+            column: 2,
+            code: "clippy::needless_return".to_string(),
+            message: "remove return".to_string(),
+        }],
+        total_diagnostics: 1,
+        diagnostics_truncated: false,
+    };
+
+    // Tiny diff runs Stage 0b before review_general, leaves changed_files empty, and caps warnings at 8.
+    let tiny_wf = base_wf_with_gate(
+        now,
+        AuditManifestGate {
+            tiny_diff: true,
+            languages: vec!["rust".to_string()],
+            touched_paths: vec!["src/lib.rs".to_string()],
+            ..Default::default()
+        },
+    );
+    let tiny_ops = FakeAuditOps::new(tiny_wf, now);
+    *tiny_ops.lsp_prepare.borrow_mut() = Ok(Some(sample_resp.clone()));
+    *tiny_ops.general.borrow_mut() = Ok(StepOutcome::Succeeded {
+        step: ReviewStep::General,
+        findings: vec![
+            sample_finding("F1", "src/a.rs", ReviewFindingSeverity::High),
+            sample_finding("F2", "src/b.rs", ReviewFindingSeverity::Medium),
+        ],
+        started_at: Some(now),
+        finished_at: Some(now),
+    });
+    tiny_ops.run_pending_audit().await;
+    assert_eq!(
+        tiny_ops.call_order.borrow().as_slice(),
+        &["lsp_prepare", "general"]
+    );
+    let tiny_req = tiny_ops.last_lsp_req.borrow().clone().unwrap();
+    assert!(tiny_req.changed_files.is_empty());
+    assert_eq!(tiny_req.languages, vec!["rust".to_string()]);
+    for ctx in [
+        tiny_ops.last_general_ctx.borrow().clone().unwrap(),
+        tiny_ops.last_dedup_ctx.borrow().clone().unwrap(),
+        tiny_ops.last_verify_ctx.borrow().clone().unwrap(),
+    ] {
+        assert!(ctx.lsp_workspace_ready);
+        assert_eq!(ctx.active_lsps, sample_resp.active_lsps);
+        assert!(
+            ctx.static_diagnostics_md
+                .contains("clippy::needless_return")
+        );
+    }
+    let tiny_warnings = tiny_ops.wf.borrow().snapshot_state().warnings;
+    assert_eq!(tiny_warnings.len(), 8);
+    assert!(
+        tiny_warnings
+            .iter()
+            .all(|w| w.starts_with("LSP prepare: ") && !w.contains('\n'))
+    );
+
+    // Standard review runs Stage 0b before planner and enriches planner, specialist, dedup, and verifier.
+    let plan_wf = base_wf_with_gate(
+        now,
+        AuditManifestGate {
+            tiny_diff: false,
+            languages: vec!["rust".to_string(), "go".to_string()],
+            ..Default::default()
+        },
+    );
+    let plan_ops = FakeAuditOps::new(plan_wf, now);
+    *plan_ops.lsp_prepare.borrow_mut() = Ok(Some(sample_resp));
+    plan_ops.specialists.borrow_mut().insert(
+        SpecialistLens::CorrectnessSecurity,
+        Ok(StepOutcome::Succeeded {
+            step: ReviewStep::CorrectnessSecurity,
+            findings: vec![
+                sample_finding("F1", "src/a.rs", ReviewFindingSeverity::High),
+                sample_finding("F2", "src/b.rs", ReviewFindingSeverity::Medium),
+            ],
+            started_at: Some(now),
+            finished_at: Some(now),
+        }),
+    );
+    plan_ops.run_pending_audit().await;
+    assert_eq!(
+        plan_ops.call_order.borrow().as_slice(),
+        &["lsp_prepare", "plan"]
+    );
+    for ctx in [
+        plan_ops.last_plan_ctx.borrow().clone().unwrap(),
+        plan_ops.last_specialist_ctx.borrow().clone().unwrap(),
+        plan_ops.last_dedup_ctx.borrow().clone().unwrap(),
+        plan_ops.last_verify_ctx.borrow().clone().unwrap(),
+    ] {
+        assert!(ctx.lsp_workspace_ready);
+        assert!(ctx.static_diagnostics_md.contains("rust-analyzer"));
+    }
+
+    // Prepare failure is non-fatal and records a warning.
+    let fail_ops = FakeAuditOps::new(base_wf(now, true), now);
+    *fail_ops.lsp_prepare.borrow_mut() = Err(AuditOpError::Failed(
+        "connection refused\nline2".to_string(),
+    ));
+    fail_ops.run_pending_audit().await;
+    assert_eq!(fail_ops.general_calls.get(), 1);
+    assert!(
+        !fail_ops
+            .last_general_ctx
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .lsp_workspace_ready
+    );
+    let fail_state = fail_ops.wf.borrow().snapshot_state();
+    assert_eq!(fail_state.phase, ReviewPhase::AwaitingHuman);
+    assert_eq!(
+        fail_state.warnings,
+        vec!["LSP prepare unavailable: connection refused line2".to_string()]
+    );
+
+    // Disabled LSP (Ok(None)) records no warnings.
+    let none_ops = FakeAuditOps::new(base_wf(now, true), now);
+    none_ops.run_pending_audit().await;
+    assert!(none_ops.wf.borrow().snapshot_state().warnings.is_empty());
+    assert!(
+        !none_ops
+            .last_general_ctx
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .lsp_workspace_ready
+    );
+
+    // Cancellation during Stage 0b stops before calling planner or general review.
+    let cancel_ops = FakeAuditOps::new(base_wf(now, false), now);
+    *cancel_ops.lsp_prepare.borrow_mut() = Err(AuditOpError::Cancelled);
+    cancel_ops.run_pending_audit().await;
+    assert_eq!(cancel_ops.plan_calls.get(), 0);
+    assert_eq!(cancel_ops.general_calls.get(), 0);
+    let latest = cancel_ops.wf.borrow().detail.latest_audit.clone().unwrap();
+    assert_eq!(latest.audit.status, ReviewAuditStatus::Cancelled);
 }

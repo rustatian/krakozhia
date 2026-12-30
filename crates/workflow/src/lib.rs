@@ -3,6 +3,7 @@
 mod activities;
 pub mod audit_pass;
 pub mod kb_sync;
+pub mod lsp_sync;
 pub mod review;
 
 use std::time::{SystemTime, UNIX_EPOCH};

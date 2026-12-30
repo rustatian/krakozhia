@@ -373,6 +373,9 @@ impl ReviewWorkflow {
             step_summary_md: self.detail.revision.step_summary_md.clone(),
             prior_decisions_md: req.prior_decisions_md,
             gate: req.gate,
+            lsp_workspace_ready: false,
+            active_lsps: Vec::new(),
+            static_diagnostics_md: String::new(),
         };
         self.pending_audit = Some(AuditPassInput {
             ctx,
