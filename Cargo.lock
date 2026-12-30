@@ -1900,6 +1900,7 @@ dependencies = [
  "temporalio-common",
  "thiserror 2.0.24",
  "tracing",
+ "url",
 ]
 
 [[package]]

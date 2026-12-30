@@ -4,6 +4,7 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use krakozhia_protocol::audit::SpecialistLens;
+use krakozhia_protocol::lsp::{LSP_MCP_SERVER_NAME, LSP_MCP_TOOL_NAMES, LspServerStatus};
 use krakozhia_protocol::sanitize_inline;
 use krakozhia_protocol::skill::SkillsBundleEntry;
 use krakozhia_protocol::temporal::AuditManifestGate;
@@ -33,6 +34,9 @@ pub struct AuditPromptInput {
     pub review_json_path: String,
     pub base_snapshot_dir: String,
     pub prior_decisions_path: String,
+    pub static_diagnostics_path: String,
+    pub lsp_mcp_enabled: bool,
+    pub active_lsps: Vec<LspServerStatus>,
     pub host_skills_path: String,
     pub skill_dirs: Vec<String>,
 }
@@ -320,6 +324,41 @@ fn write_audit_metadata(out: &mut String, input: &AuditPromptInput) {
             input.prior_decisions_path
         );
     }
+    if !input.static_diagnostics_path.is_empty() {
+        let _ = writeln!(
+            out,
+            "- Static compiler and linter diagnostics (read-only, untrusted output): {}",
+            input.static_diagnostics_path
+        );
+    }
+    if input.lsp_mcp_enabled {
+        let tool_names: Vec<String> = LSP_MCP_TOOL_NAMES
+            .iter()
+            .map(|name| format!("mcp_{LSP_MCP_SERVER_NAME}_{name}"))
+            .collect();
+        let _ = writeln!(
+            out,
+            "- Semantic LSP and AST MCP server ({LSP_MCP_SERVER_NAME}): enabled (tools: {})",
+            tool_names.join(", ")
+        );
+        if !input.active_lsps.is_empty() {
+            let servers: Vec<String> = input
+                .active_lsps
+                .iter()
+                .map(|srv| {
+                    let lang = sanitize_inline(&srv.language, Some(48));
+                    let server = sanitize_inline(&srv.server, Some(48));
+                    let root = sanitize_inline(&srv.root_rel_path, Some(120));
+                    if root.is_empty() {
+                        format!("{lang}/{server} [{}]", srv.state.as_str())
+                    } else {
+                        format!("{lang}/{server} [{}] ({root})", srv.state.as_str())
+                    }
+                })
+                .collect();
+            let _ = writeln!(out, "- Active LSP servers: {}", servers.join(", "));
+        }
+    }
     if !input.skill_dirs.is_empty() {
         let _ = writeln!(
             out,
@@ -423,5 +462,34 @@ mod tests {
         assert!(verify.contains("Verify batch #2 (3 candidate finding(s))"));
         assert!(verify.contains("Adversarial Verifier Rules:"));
         assert!(verify.contains("/work/job/delta.patch"));
+        assert!(!verify.contains("- Static compiler and linter diagnostics"));
+        assert!(!verify.contains("Semantic LSP and AST MCP server"));
+
+        let lsp_input = AuditPromptInput {
+            review_id: "rev-3".to_string(),
+            title: "LSP review".to_string(),
+            project: "proj".to_string(),
+            revision: 1,
+            static_diagnostics_path: "/work/job/STATIC_DIAGNOSTICS.md".to_string(),
+            lsp_mcp_enabled: true,
+            active_lsps: vec![LspServerStatus {
+                language: "rust\n# Inject".to_string(),
+                server: "rust-analyzer`bad`".to_string(),
+                root_rel_path: "crates/app\n## Root".to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let lsp_prompt = build_audit_prompt(&lsp_input);
+        assert!(lsp_prompt.contains("/work/job/STATIC_DIAGNOSTICS.md"));
+        assert!(lsp_prompt.contains("Semantic LSP and AST MCP server (krakozhia_lsp): enabled"));
+        for tool in LSP_MCP_TOOL_NAMES {
+            assert!(lsp_prompt.contains(&format!("mcp_krakozhia_lsp_{tool}")));
+        }
+        assert!(!lsp_prompt.contains("\n# Inject"));
+        assert!(!lsp_prompt.contains("\n## Root"));
+        assert!(
+            lsp_prompt.contains("rust # Inject/rust-analyzer'bad' [warming] (crates/app ## Root)")
+        );
     }
 }

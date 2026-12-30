@@ -1,5 +1,6 @@
 //! End-to-end HTTP, MCP, mock LSP, AST search, crash recovery, and eviction tests for `krakozhia-lsp`.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -14,7 +15,7 @@ use krakozhia_lsp::http::build_router_with_shutdown;
 use krakozhia_lsp::metrics::MetricsRegistry;
 use krakozhia_lsp::workspace::WorkspaceManager;
 use krakozhia_protocol::lsp::{
-    LSP_PREPARE_WORKSPACE_PATH, LspServerState, LspWorkspaceDeleteResponse,
+    LSP_MCP_TOOL_NAMES, LSP_PREPARE_WORKSPACE_PATH, LspServerState, LspWorkspaceDeleteResponse,
     LspWorkspacePrepareRequest, LspWorkspacePrepareResponse,
 };
 use krakozhia_protocol::review::{FileChangeType, RevisionChangedFile, RevisionSnapshotMeta};
@@ -470,26 +471,15 @@ async fn lsp_service_handles_prepare_mcp_tools_ast_search_sync_and_delete() {
         json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }),
     )
     .await;
-    let tool_names: Vec<&str> = tools_resp
+    let tool_names: BTreeSet<&str> = tools_resp
         .pointer("/result/tools")
         .and_then(Value::as_array)
         .unwrap()
         .iter()
         .filter_map(|t| t.get("name").and_then(Value::as_str))
         .collect();
-    for expected in [
-        "lsp_hover",
-        "lsp_definition",
-        "lsp_references",
-        "lsp_implementations",
-        "lsp_incoming_calls",
-        "lsp_document_symbols",
-        "lsp_expand_macro",
-        "lsp_read_dependency_file",
-        "ast_search",
-    ] {
-        assert!(tool_names.contains(&expected), "missing tool {expected}");
-    }
+    let expected_names: BTreeSet<&str> = LSP_MCP_TOOL_NAMES.into_iter().collect();
+    assert_eq!(tool_names, expected_names);
 
     let hover = extract_tool_json(
         &mcp_call(

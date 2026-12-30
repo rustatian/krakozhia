@@ -12,6 +12,7 @@ use crate::finding::{
     ReviewFindingSeverity, ReviewFindingSide,
 };
 use crate::is_zero_i32;
+use crate::lsp::LspServerStatus;
 use crate::review::{ReviewDetail, ReviewStatus};
 
 /// Temporal entity workflow type name registered by `krakozhia-workflow`.
@@ -55,6 +56,10 @@ pub const ACTIVITY_DEDUPLICATE_FINDINGS: &str = "deduplicate_findings";
 pub const ACTIVITY_VERIFY_FINDINGS: &str = "verify_findings";
 /// Trusted activity name for syncing structured review history to `krakozhia-kb`.
 pub const ACTIVITY_SYNC_REVIEW_TO_KB: &str = "sync_review_to_kb";
+/// Trusted activity name for preparing a workspace on `krakozhia-lsp`.
+pub const ACTIVITY_PREPARE_LSP_WORKSPACE: &str = "prepare_lsp_workspace";
+/// Trusted activity name for deleting a workspace on `krakozhia-lsp`.
+pub const ACTIVITY_DELETE_LSP_WORKSPACE: &str = "delete_lsp_workspace";
 
 /// Maximum changed paths carried inline inside `AuditManifestGate` for Temporal payload safety.
 pub const MAX_GATE_TOUCHED_PATHS: usize = 80;
@@ -203,6 +208,15 @@ pub struct ReviewActivityContext {
     pub prior_decisions_md: String,
     #[serde(default)]
     pub gate: AuditManifestGate,
+    /// True when `krakozhia-lsp` prepared the workspace for this revision.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lsp_workspace_ready: bool,
+    /// Status descriptors for LSP servers started during workspace preparation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_lsps: Vec<LspServerStatus>,
+    /// Bounded Markdown summary of deterministic compiler and linter diagnostics.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub static_diagnostics_md: String,
 }
 
 /// Normalized, anchor-verified finding returned directly through Temporal.
@@ -480,5 +494,48 @@ mod tests {
         let round_tripped: ReviewWorkflowState =
             serde_json::from_str(&encoded).expect("deserialize warning state");
         assert_eq!(round_tripped.warnings, with_warning.warnings);
+    }
+
+    #[test]
+    fn review_activity_context_lsp_fields_omit_defaults_and_round_trip() {
+        let empty = ReviewActivityContext::default();
+        let encoded = serde_json::to_value(&empty).expect("serialize empty context");
+        let obj = encoded.as_object().expect("context json object");
+        for field in [
+            "lsp_workspace_ready",
+            "active_lsps",
+            "static_diagnostics_md",
+        ] {
+            assert!(obj.get(field).is_none(), "{encoded}");
+        }
+
+        let legacy: ReviewActivityContext = serde_json::from_value(serde_json::json!({
+            "review_id": "rev-1",
+            "audit_id": "rev-1-a1",
+            "title": "Legacy",
+            "project": "krakozhia",
+            "revision": 1,
+            "mode": "full",
+            "snapshot_key": "reviews/rev-1/rev-1-a.tar.zst",
+        }))
+        .expect("deserialize legacy context");
+        assert!(!legacy.lsp_workspace_ready);
+        assert!(legacy.active_lsps.is_empty());
+        assert!(legacy.static_diagnostics_md.is_empty());
+
+        let populated = ReviewActivityContext {
+            lsp_workspace_ready: true,
+            active_lsps: vec![LspServerStatus {
+                language: "rust".to_string(),
+                server: "rust-analyzer".to_string(),
+                ..Default::default()
+            }],
+            static_diagnostics_md: "# Static Diagnostics\n".to_string(),
+            ..legacy
+        };
+        let encoded_full = serde_json::to_string(&populated).expect("serialize populated context");
+        let decoded: ReviewActivityContext =
+            serde_json::from_str(&encoded_full).expect("deserialize populated context");
+        assert_eq!(decoded, populated);
     }
 }

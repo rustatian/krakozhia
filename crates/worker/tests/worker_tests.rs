@@ -213,6 +213,8 @@ async fn skills_cache_handles_missing_etag_cold_start_corrupt_and_delta_workspac
         skill_filter: None,
         lens_slug: None,
         use_delta_skill_scope: true,
+        stage_static_diagnostics: false,
+        lsp_mcp_url: None,
     })
     .await
     .unwrap();
@@ -250,6 +252,8 @@ async fn skills_cache_handles_missing_etag_cold_start_corrupt_and_delta_workspac
             skill_filter: None,
             lens_slug: None,
             use_delta_skill_scope: false,
+            stage_static_diagnostics: false,
+            lsp_mcp_url: None,
         })
         .await
         .is_err()
@@ -323,6 +327,7 @@ async fn typed_worker_activities_cover_planner_review_dedup_and_verify() {
             cli_bin: bin.display().to_string(),
             cli_mode: "plan".to_string(),
             cli_extra_args: Vec::new(),
+            lsp_url: None,
         },
         resolved_bin: bin,
     };

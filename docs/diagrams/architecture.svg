@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 532" width="1120" height="532" role="img" aria-labelledby="arch-title arch-desc">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 664" width="1120" height="664" role="img" aria-labelledby="arch-title arch-desc">
   <title id="arch-title">Krakozhia Temporal-Native Architecture</title>
-  <desc id="arch-desc">Architecture diagram of the 7-crate Rust 2024 workspace showing coding agents calling 11 KB MCP tools on krakozhia-kb (kb.lab.rustatian.me), standalone krakozhia-workflow hosting ReviewWorkflow with in-process 4-stage audit passes and trusted HTTP review history sync to krakozhia-kb, ktui and krakozhia CLI talking directly to Temporal Frontend gRPC (temporal-grpc.lab.rustatian.me), krakozhia CLI and isolated Fedora 45 review workers talking to RustFS S3 (s3.lab.rustatian.me) with 365-day review snapshot expiry and permanent skills/bundle.tar.zst, and PostgreSQL 19 storing 8 KB and review history tables.</desc>
+  <desc id="arch-desc">Architecture diagram of the 8-crate Rust 2024 workspace showing coding agents calling 11 KB MCP tools on krakozhia-kb (kb.lab.rustatian.me), standalone krakozhia-workflow hosting ReviewWorkflow with Stage 0b LSP preparation, in-process 4-stage audit passes, best-effort LSP workspace cleanup on approval, and trusted HTTP review history sync to krakozhia-kb, shared krakozhia-lsp serving 9 read-only LSP and AST MCP tools and deterministic compiler/linter diagnostics with a 40Gi Longhorn cache PVC, ktui and krakozhia CLI talking directly to Temporal Frontend gRPC (temporal-grpc.lab.rustatian.me), krakozhia CLI, isolated Fedora 45 review workers, and krakozhia-lsp talking to RustFS S3 (s3.lab.rustatian.me) with 365-day review snapshot expiry and permanent skills/bundle.tar.zst, and PostgreSQL 19 storing 8 KB and review history tables.</desc>
   <defs>
     <style>
       .sans { font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", sans-serif; }
@@ -32,11 +32,11 @@
   </defs>
 
   <!-- Outer Canvas -->
-  <rect x="4" y="4" width="1112" height="524" rx="14" fill="#f6f7f5" stroke="#d5dcd7" stroke-width="1.5"/>
+  <rect x="4" y="4" width="1112" height="656" rx="14" fill="#f6f7f5" stroke="#d5dcd7" stroke-width="1.5"/>
 
   <!-- Header -->
-  <text x="28" y="34" class="sans title">System Architecture (Temporal-Native v2, 7 Crates)</text>
-  <text x="28" y="53" class="sans subtitle">krakozhia-workflow runs ReviewWorkflow with in-process 4-stage verification and syncs history to krakozhia-kb. Workers stay isolated.</text>
+  <text x="28" y="34" class="sans title">System Architecture (Temporal-Native v2, 8 Crates)</text>
+  <text x="28" y="53" class="sans subtitle">krakozhia-workflow prepares krakozhia-lsp, runs 4-stage verification, and syncs history to krakozhia-kb. Workers stay isolated.</text>
   <line x1="28" y1="66" x2="1092" y2="66" stroke="#d5dcd7" stroke-width="1"/>
 
   <!-- Column 1 Header -->
@@ -44,7 +44,7 @@
   <text x="138" y="92.5" text-anchor="middle" class="sans col-label" fill="#185c56">MACOS CLIENTS &amp; AGENTS</text>
 
   <!-- Kubernetes Boundary -->
-  <rect x="414" y="76" width="678" height="434" rx="12" fill="#eef4fb" fill-opacity="0.45" stroke="#7fa6d8" stroke-width="1.4" stroke-dasharray="6 4"/>
+  <rect x="414" y="76" width="678" height="568" rx="12" fill="#eef4fb" fill-opacity="0.45" stroke="#7fa6d8" stroke-width="1.4" stroke-dasharray="6 4"/>
   <rect x="430" y="84" width="224" height="20" rx="10" fill="#e7f0fb" stroke="#9bbbe6" stroke-width="1"/>
   <text x="542" y="97.5" text-anchor="middle" class="sans col-label" fill="#1c559c">WODKA KUBERNETES CLUSTER</text>
   <rect x="726" y="84" width="188" height="20" rx="10" fill="#efe9f9" stroke="#b69cd9" stroke-width="1"/>
@@ -99,7 +99,7 @@
   <text x="704" y="268" text-anchor="end" class="sans" font-size="10.2" fill="#5b3491">Fedora 45 (1 rep)</text>
   <text x="446" y="295" class="mono code">ReviewWorkflow (in-process 4-stage audit)</text>
   <text x="446" y="311" class="mono code">queue: krakozhia-review-workflow</text>
-  <text x="446" y="328" class="sans muted">Trusted sync_review_to_kb activity (HTTP)</text>
+  <text x="446" y="328" class="sans muted">Trusted KB sync + LSP prepare/delete (HTTP)</text>
   <text x="446" y="344" class="sans muted">Zero DB or S3 credentials; cumulative memory</text>
 
   <!-- Column 2C (Cluster): RustFS S3 -->
@@ -142,6 +142,18 @@
   <text x="786" y="461" class="sans muted">Mounted S3 key files + ETag skills cache</text>
   <text x="786" y="481" class="sans muted">Zero DB/KB/GitHub access; KEDA autoscaled</text>
 
+  <!-- Row D (Cluster): krakozhia-lsp -->
+  <rect x="430" y="532" width="646" height="98" rx="10" fill="#ffffff" stroke="#8fc4be" stroke-width="1.8"/>
+  <path d="M 430 542 Q 430 532 440 532 L 1066 532 Q 1076 532 1076 542 L 1076 560 L 430 560 Z" fill="#e4f1ef"/>
+  <text x="446" y="550" class="mono card-title" fill="#185c56">krakozhia-lsp</text>
+  <text x="1062" y="550" text-anchor="end" class="sans" font-size="10.2" fill="#185c56">Fedora 45 :8090 (1 rep)</text>
+  <text x="446" y="578" class="mono code">POST /internal/workspaces/prepare | DELETE /internal/workspaces/{id}</text>
+  <text x="446" y="595" class="mono code">/mcp/{workspace_id} (9 stateless rmcp LSP and AST tools)</text>
+  <text x="446" y="613" class="sans muted">Rust 1.101, Go 1.27, TS 7, Clang/LLVM 23 + PHP ZTS, Swift 6.3, 8 linters</text>
+  <text x="1062" y="578" text-anchor="end" class="sans muted">40Gi Longhorn PVC /cache</text>
+  <text x="1062" y="595" text-anchor="end" class="sans muted">4 CPU req, 6Gi RAM limit</text>
+  <text x="1062" y="613" text-anchor="end" class="sans muted">Single shared pod; LRU eviction</text>
+
   <!-- Edges: Agents -> krakozhia-kb -->
   <path d="M 342 166 L 430 166" fill="none" stroke="#185c56" stroke-width="1.5" marker-end="url(#arr-teal)"/>
   <text x="386" y="158" text-anchor="middle" class="sans edge-lbl">HTTP /mcp</text>
@@ -176,4 +188,16 @@
   <!-- Edge: Workers -> RustFS -->
   <path d="M 772 440 L 720 440" fill="none" stroke="#8f4f0e" stroke-width="1.5" marker-end="url(#arr-amber)"/>
   <text x="746" y="432" text-anchor="middle" class="sans edge-lbl">S3</text>
+
+  <!-- Edge: krakozhia-workflow -> krakozhia-lsp (prepare/delete) -->
+  <path d="M 720 338 L 732 338 L 732 532" fill="none" stroke="#185c56" stroke-width="1.5" marker-end="url(#arr-teal)"/>
+  <text x="740" y="518" text-anchor="start" class="sans edge-lbl">HTTP prepare/delete</text>
+
+  <!-- Edge: krakozhia-lsp -> RustFS -->
+  <path d="M 575 532 L 575 496" fill="none" stroke="#8f4f0e" stroke-width="1.5" marker-end="url(#arr-amber)"/>
+  <text x="583" y="518" text-anchor="start" class="sans edge-lbl">S3 sync</text>
+
+  <!-- Edge: Workers -> krakozhia-lsp (MCP HTTP) -->
+  <path d="M 924 496 L 924 532" fill="none" stroke="#185c56" stroke-width="1.5" marker-end="url(#arr-teal)"/>
+  <text x="932" y="518" text-anchor="start" class="sans edge-lbl">HTTP /mcp/{id}</text>
 </svg>

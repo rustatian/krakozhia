@@ -33,11 +33,15 @@ use self::payload_gate::{GateAction, PayloadGate, check_payload_gate};
 use self::state::{AuditedSnapshotBaseline, EnqueueAuditRequest};
 use crate::audit_pass::{AuditPassInput, TemporalAuditOps, execute_audit_pass};
 use crate::kb_sync::KbSyncActivities;
+use crate::lsp_sync::LspWorkspaceActivities;
 use crate::system_time_to_utc;
 
 const KB_SYNC_SCHEDULE_TO_CLOSE: Duration = Duration::from_secs(150);
 const KB_SYNC_START_TO_CLOSE: Duration = Duration::from_secs(20);
 const KB_SYNC_MAX_ATTEMPTS: u32 = 5;
+const LSP_DELETE_SCHEDULE_TO_CLOSE: Duration = Duration::from_secs(60);
+const LSP_DELETE_START_TO_CLOSE: Duration = Duration::from_secs(20);
+const LSP_DELETE_MAX_ATTEMPTS: u32 = 3;
 
 pub(crate) type BoxErr = Box<dyn StdError + Send + Sync>;
 
@@ -163,6 +167,7 @@ impl ReviewWorkflow {
             }
 
             if ctx.state(Self::is_closed) {
+                run_lsp_cleanup(ctx).await;
                 break;
             }
 
@@ -368,4 +373,72 @@ async fn run_kb_sync(ctx: &mut WorkflowContext<ReviewWorkflow>) -> WorkflowResul
         sync_memo(ctx);
     }
     Ok(())
+}
+
+fn lsp_delete_activity_options(cancel: WorkflowCancellationToken) -> ActivityOptions {
+    ActivityOptions::with_close_timeouts(ActivityCloseTimeouts::ScheduleAndStartToClose {
+        schedule_to_close: LSP_DELETE_SCHEDULE_TO_CLOSE,
+        start_to_close: LSP_DELETE_START_TO_CLOSE,
+    })
+    .cancellation_token(cancel)
+    .cancellation_type(ActivityCancellationType::TryCancel)
+    .retry_policy(
+        RetryPolicy::builder()
+            .initial_interval(Duration::from_secs(2))
+            .backoff_coefficient(2.0)
+            .maximum_interval(Duration::from_secs(10))
+            .maximum_attempts(LSP_DELETE_MAX_ATTEMPTS)
+            .non_retryable_error_types(vec![ERR_TYPE_INVALID_INPUT.to_string()])
+            .build(),
+    )
+    .build()
+}
+
+async fn run_lsp_cleanup(ctx: &mut WorkflowContext<ReviewWorkflow>) {
+    let review_id = ctx.state(|s| s.detail.review.id.clone());
+    let opts = lsp_delete_activity_options(ctx.cancellation_token());
+    if let Err(err) = ctx
+        .execute_activity(
+            LspWorkspaceActivities::delete_lsp_workspace,
+            review_id,
+            opts,
+        )
+        .await
+        && !ctx.is_replaying()
+    {
+        tracing::warn!(error = %err, "krakozhia-lsp workspace cleanup failed");
+    }
+}
+
+#[cfg(test)]
+mod lsp_delete_tests {
+    use super::*;
+
+    #[test]
+    fn lsp_delete_activity_options_keep_headroom_over_http_timeout() {
+        let opts = lsp_delete_activity_options(WorkflowCancellationToken::new());
+        let schedule_to_close = opts
+            .close_timeouts
+            .schedule_to_close()
+            .expect("schedule_to_close must be set");
+        let start_to_close = opts
+            .close_timeouts
+            .start_to_close()
+            .expect("start_to_close must be set");
+        assert_eq!(schedule_to_close, Duration::from_secs(60));
+        assert_eq!(start_to_close, Duration::from_secs(20));
+        assert!(schedule_to_close >= start_to_close);
+        assert!(start_to_close > crate::lsp_sync::LSP_DELETE_HTTP_TIMEOUT);
+        assert_eq!(opts.task_queue, None);
+        assert_eq!(opts.cancellation_type, ActivityCancellationType::TryCancel);
+        let retry = opts.retry_policy.expect("retry policy must be set");
+        assert_eq!(retry.initial_interval(), Duration::from_secs(2));
+        assert_eq!(retry.backoff_coefficient(), 2.0);
+        assert_eq!(retry.maximum_interval(), Some(Duration::from_secs(10)));
+        assert_eq!(retry.maximum_attempts(), 3);
+        assert_eq!(
+            retry.non_retryable_error_types(),
+            vec![ERR_TYPE_INVALID_INPUT.to_string()]
+        );
+    }
 }
