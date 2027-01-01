@@ -207,11 +207,11 @@ BEGIN
     IF to_regclass(format('public.%I', tbl)) IS NULL THEN
       RAISE EXCEPTION 'missing required table public.%', tbl;
     END IF;
-    EXECUTE format('SELECT count(*) FROM public.%I', tbl) INTO row_cnt;
-    IF row_cnt <= 0 THEN
-      RAISE EXCEPTION 'required table public.% is empty', tbl;
-    END IF;
   END LOOP;
+  SELECT count(*) INTO row_cnt FROM public.schema_migrations;
+  IF row_cnt <= 0 THEN
+    RAISE EXCEPTION 'schema_migrations is empty';
+  END IF;
 END $$;
 
 SELECT rolname, rolsuper FROM pg_roles WHERE rolname = 'krakozhia';

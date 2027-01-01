@@ -216,24 +216,26 @@ mod tests {
         struct Case<'a> {
             name: &'a str,
             vars: &'a [(&'a str, &'a str)],
-            expected: Option<(&'a str, &'a str)>,
+            expected: Result<(&'a str, &'a str), &'a str>,
         }
 
+        let missing_access_key =
+            "KRAKOZHIA_S3_ACCESS_KEY or KRAKOZHIA_S3_ACCESS_KEY_FILE is required";
         let cases = [
             Case {
                 name: "xdg_takes_precedence_over_home",
                 vars: &[("XDG_CONFIG_HOME", &xdg_s), ("HOME", &home_s)],
-                expected: Some(("xdg-ak", "xdg-sk")),
+                expected: Ok(("xdg-ak", "xdg-sk")),
             },
             Case {
                 name: "absent_xdg_falls_back_to_home",
                 vars: &[("HOME", &home_s)],
-                expected: Some(("home-ak", "home-sk")),
+                expected: Ok(("home-ak", "home-sk")),
             },
             Case {
                 name: "whitespace_xdg_falls_back_to_home",
                 vars: &[("XDG_CONFIG_HOME", "   "), ("HOME", &home_s)],
-                expected: Some(("home-ak", "home-sk")),
+                expected: Ok(("home-ak", "home-sk")),
             },
             Case {
                 name: "explicit_file_and_env_override_xdg",
@@ -242,7 +244,7 @@ mod tests {
                     ("KRAKOZHIA_S3_ACCESS_KEY_FILE", &explicit_ak_s),
                     ("KRAKOZHIA_S3_SECRET_KEY", "env-sk"),
                 ],
-                expected: Some(("file-ak", "env-sk")),
+                expected: Ok(("file-ak", "env-sk")),
             },
             Case {
                 name: "explicit_secret_file_and_env_access_key_override_xdg",
@@ -251,7 +253,7 @@ mod tests {
                     ("KRAKOZHIA_S3_ACCESS_KEY", "env-ak"),
                     ("KRAKOZHIA_S3_SECRET_KEY_FILE", &explicit_sk_s),
                 ],
-                expected: Some(("env-ak", "file-sk")),
+                expected: Ok(("env-ak", "file-sk")),
             },
             Case {
                 name: "whitespace_file_env_vars_fall_back_to_xdg",
@@ -260,22 +262,22 @@ mod tests {
                     ("KRAKOZHIA_S3_ACCESS_KEY_FILE", "  "),
                     ("KRAKOZHIA_S3_SECRET_KEY_FILE", "\t"),
                 ],
-                expected: Some(("xdg-ak", "xdg-sk")),
+                expected: Ok(("xdg-ak", "xdg-sk")),
             },
             Case {
                 name: "non_empty_xdg_without_files_does_not_fall_back_to_home",
                 vars: &[("XDG_CONFIG_HOME", &empty_xdg_s), ("HOME", &home_s)],
-                expected: None,
+                expected: Err(missing_access_key),
             },
             Case {
                 name: "directory_at_default_credential_path_is_ignored",
                 vars: &[("XDG_CONFIG_HOME", &dir_cred_xdg_s)],
-                expected: None,
+                expected: Err(missing_access_key),
             },
             Case {
                 name: "missing_credentials_returns_error",
                 vars: &[],
-                expected: None,
+                expected: Err(missing_access_key),
             },
         ];
 
@@ -287,12 +289,19 @@ mod tests {
                     .map(|(_, v)| (*v).to_string())
             });
             match case.expected {
-                Some((ak, sk)) => {
+                Ok((ak, sk)) => {
                     let cfg = res.unwrap_or_else(|err| panic!("{}: {err}", case.name));
                     assert_eq!(cfg.access_key, ak, "{}", case.name);
                     assert_eq!(cfg.secret_key, sk, "{}", case.name);
                 }
-                None => assert!(res.is_err(), "{}: expected error", case.name),
+                Err(expected_err) => {
+                    let err = res.expect_err(case.name);
+                    assert!(
+                        format!("{err:#}").contains(expected_err),
+                        "{}: got {err:#}",
+                        case.name
+                    );
+                }
             }
         }
     }
