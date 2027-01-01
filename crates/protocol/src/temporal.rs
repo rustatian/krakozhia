@@ -71,8 +71,8 @@ pub const ERR_TYPE_AUTH_EXPIRED: &str = "AuthExpired";
 /// Non-retryable error type for invalid activity input or corrupted workspace state.
 pub const ERR_TYPE_INVALID_INPUT: &str = "InvalidInput";
 
-/// Default Temporal Frontend gRPC endpoint on the `wodka` LAN.
-pub const DEFAULT_TEMPORAL_ADDRESS: &str = "https://temporal-grpc.lab.rustatian.me";
+/// Default local Temporal Frontend gRPC endpoint.
+pub const DEFAULT_TEMPORAL_ADDRESS: &str = "http://127.0.0.1:7233";
 /// Default Temporal namespace.
 pub const DEFAULT_TEMPORAL_NAMESPACE: &str = "default";
 

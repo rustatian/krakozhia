@@ -1,4 +1,7 @@
 /target
 .env
+.env.*
+!.env.example
+.secrets/
 .claude/settings.local.json
 .DS_Store

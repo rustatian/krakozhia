@@ -1,25 +1,39 @@
-.PHONY: build-push build-push-kb build-push-workflow build-push-worker build-push-lsp install install-cli install-ktui sync-skills test
+.PHONY: up down ps logs build build-kb build-workflow build-worker build-lsp restore temporal install install-cli install-ktui sync-skills test
 
-REGISTRY ?= registry.lab.rustatian.me/krakozhia
-BUILDER ?= wodka
-PLATFORM ?= linux/amd64
-GIT_TAG := $(shell git describe --tags --exact-match 2>/dev/null)
-GIT_SHA := $(shell git rev-parse --short HEAD)
-TAG ?= $(if $(GIT_TAG),$(GIT_TAG),sha-$(GIT_SHA))
+BACKUP_DIR ?= $(HOME)/Downloads/migration-backup-2026-12-30
 
-build-push: build-push-kb build-push-workflow build-push-worker build-push-lsp
+up:
+	docker compose up -d
 
-build-push-kb:
-	docker buildx build --builder $(BUILDER) --platform $(PLATFORM) -f Dockerfile --target kb -t $(REGISTRY)/kb:$(TAG) --push .
+down:
+	docker compose down
 
-build-push-workflow:
-	docker buildx build --builder $(BUILDER) --platform $(PLATFORM) -f Dockerfile --target workflow -t $(REGISTRY)/workflow:$(TAG) --push .
+ps:
+	docker compose ps
 
-build-push-worker:
-	docker buildx build --builder $(BUILDER) --platform $(PLATFORM) -f deploy/docker/Dockerfile.worker -t $(REGISTRY)/worker:$(TAG) --push .
+logs:
+	docker compose logs -f
 
-build-push-lsp:
-	docker buildx build --builder $(BUILDER) --platform $(PLATFORM) -f deploy/docker/Dockerfile.lsp -t $(REGISTRY)/lsp:$(TAG) --push .
+build:
+	docker compose build
+
+build-kb:
+	docker compose build kb
+
+build-workflow:
+	docker compose build workflow
+
+build-worker:
+	docker compose build worker
+
+build-lsp:
+	docker compose build lsp
+
+restore:
+	sh deploy/local/restore-backup.sh "$(BACKUP_DIR)"
+
+temporal:
+	docker compose run --rm temporal-admin temporal $(ARGS)
 
 install: install-cli install-ktui
 

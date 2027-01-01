@@ -1,0 +1,293 @@
+services:
+  postgres:
+    image: pgvector/pgvector:pg19
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:5432:5432"
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}
+      POSTGRES_DB: postgres
+      POSTGRES_INITDB_ARGS: "--encoding=UTF8 --lc-collate=C --lc-ctype=C"
+      KRAKOZHIA_DB_PASSWORD: ${KRAKOZHIA_DB_PASSWORD:?KRAKOZHIA_DB_PASSWORD must be set in .env}
+      TEMPORAL_DB_PASSWORD: ${TEMPORAL_DB_PASSWORD:?TEMPORAL_DB_PASSWORD must be set in .env}
+    volumes:
+      - postgres-data:/var/lib/postgresql
+      - ./deploy/local/postgres-init.sh:/docker-entrypoint-initdb.d/01-init.sh:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d krakozhia"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  temporal-schema-init:
+    image: temporalio/admin-tools:1.33.0
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      TEMPORAL_DB_PASSWORD: ${TEMPORAL_DB_PASSWORD:?TEMPORAL_DB_PASSWORD must be set in .env}
+    entrypoint: ["/bin/sh", "/usr/local/bin/temporal-schema-init.sh"]
+    volumes:
+      - ./deploy/local/temporal-schema-init.sh:/usr/local/bin/temporal-schema-init.sh:ro
+
+  temporal:
+    image: temporalio/server:1.33.0
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:7233:7233"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      temporal-schema-init:
+        condition: service_completed_successfully
+    environment:
+      TEMPORAL_SERVER_CONFIG_FILE_PATH: /etc/temporal/config/temporal-config.yaml
+      TEMPORAL_DB_PASSWORD: ${TEMPORAL_DB_PASSWORD:?TEMPORAL_DB_PASSWORD must be set in .env}
+      NUM_HISTORY_SHARDS: ${KRAKOZHIA_TEMPORAL_SHARDS:-4}
+    volumes:
+      - ./deploy/local/temporal-config.yaml:/etc/temporal/config/temporal-config.yaml:ro
+      - ./deploy/local/temporal-dynamic-config.yaml:/etc/temporal/dynamic_config/dynamic_config.yaml:ro
+
+  temporal-namespace-init:
+    image: temporalio/admin-tools:1.33.0
+    restart: "no"
+    depends_on:
+      temporal:
+        condition: service_started
+    environment:
+      TEMPORAL_ADDRESS: temporal:7233
+    entrypoint: ["/bin/sh", "/usr/local/bin/temporal-namespace-init.sh"]
+    volumes:
+      - ./deploy/local/temporal-namespace-init.sh:/usr/local/bin/temporal-namespace-init.sh:ro
+
+  temporal-ui:
+    image: temporalio/ui:2.61.0
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8233:8080"
+    depends_on:
+      temporal-namespace-init:
+        condition: service_completed_successfully
+    environment:
+      TEMPORAL_ADDRESS: temporal:7233
+      TEMPORAL_CORS_ORIGINS: http://127.0.0.1:8233,http://localhost:8233
+
+  temporal-admin:
+    image: temporalio/admin-tools:1.33.0
+    profiles: ["tools"]
+    environment:
+      TEMPORAL_ADDRESS: temporal:7233
+
+  rustfs:
+    image: ghcr.io/rustfs/rustfs:1.1.0
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "127.0.0.1:9000:9000"
+      - "127.0.0.1:9001:9001"
+    environment:
+      RUSTFS_VOLUMES: /data
+      RUSTFS_ADDRESS: ":9000"
+      RUSTFS_CONSOLE_ENABLE: "true"
+      RUSTFS_CONSOLE_ADDRESS: ":9001"
+      RUSTFS_CONSOLE_CORS_ALLOWED_ORIGINS: ""
+      RUSTFS_OBS_LOG_DIRECTORY: ""
+      RUSTFS_OBS_LOGGER_LEVEL: warn
+      RUSTFS_OBS_ENVIRONMENT: production
+      RUSTFS_CHECK_UPDATE: "false"
+      RUSTFS_ACCESS_KEY_FILE: /run/secrets/rustfs_access_key
+      RUSTFS_SECRET_KEY_FILE: /run/secrets/rustfs_secret_key
+    secrets:
+      - rustfs_access_key
+      - rustfs_secret_key
+    volumes:
+      - rustfs-data:/data
+    tmpfs:
+      - /tmp:uid=10001,gid=10001,mode=1777,size=256m
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9000/health/ready"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  rustfs-init:
+    image: ghcr.io/rustfs/rustfs:1.1.0
+    restart: "no"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      rustfs:
+        condition: service_healthy
+    entrypoint: ["/bin/sh", "/usr/local/bin/rustfs-init.sh"]
+    secrets:
+      - rustfs_access_key
+      - rustfs_secret_key
+    volumes:
+      - ./deploy/local/rustfs-init.sh:/usr/local/bin/rustfs-init.sh:ro
+    tmpfs:
+      - /tmp:uid=10001,gid=10001,mode=1777,size=64m
+
+  kb:
+    image: krakozhia-kb:local
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: kb
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "127.0.0.1:8080:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      KRAKOZHIA_LISTEN: 0.0.0.0:8080
+      KRAKOZHIA_DB_DSN: postgres://krakozhia:${KRAKOZHIA_DB_PASSWORD:?KRAKOZHIA_DB_PASSWORD must be set in .env}@postgres:5432/krakozhia?sslmode=disable
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/healthz"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+  lsp:
+    image: krakozhia-lsp:local
+    build:
+      context: .
+      dockerfile: deploy/docker/Dockerfile.lsp
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "127.0.0.1:8090:8090"
+    depends_on:
+      rustfs:
+        condition: service_healthy
+      rustfs-init:
+        condition: service_completed_successfully
+    environment:
+      KRAKOZHIA_LISTEN: 0.0.0.0:8090
+      KRAKOZHIA_LSP_CACHE_DIR: /cache
+      KRAKOZHIA_LSP_MAX_JOBS: ${KRAKOZHIA_LSP_MAX_JOBS:-12}
+      KRAKOZHIA_S3_ENDPOINT: http://rustfs:9000
+      KRAKOZHIA_S3_BUCKET: krakozhia
+      KRAKOZHIA_S3_REGION: us-east-1
+      KRAKOZHIA_S3_ACCESS_KEY_FILE: /run/secrets/rustfs_access_key
+      KRAKOZHIA_S3_SECRET_KEY_FILE: /run/secrets/rustfs_secret_key
+    secrets:
+      - rustfs_access_key
+      - rustfs_secret_key
+    volumes:
+      - lsp-cache:/cache
+    tmpfs:
+      - /tmp:uid=65532,gid=65532,mode=1777,size=2g
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8090/healthz"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+  workflow:
+    image: krakozhia-workflow:local
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: workflow
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      temporal-namespace-init:
+        condition: service_completed_successfully
+      kb:
+        condition: service_healthy
+      lsp:
+        condition: service_healthy
+    environment:
+      KRAKOZHIA_TEMPORAL_ADDRESS: temporal:7233
+      KRAKOZHIA_TEMPORAL_NAMESPACE: default
+      KRAKOZHIA_TEMPORAL_TASK_QUEUE: krakozhia-review-workflow
+      KRAKOZHIA_KB_URL: http://kb:8080
+      KRAKOZHIA_LSP_URL: http://lsp:8090
+
+  worker:
+    image: krakozhia-worker:local
+    build:
+      context: .
+      dockerfile: deploy/docker/Dockerfile.worker
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    stop_grace_period: 30s
+    deploy:
+      replicas: ${KRAKOZHIA_WORKER_REPLICAS:-6}
+    depends_on:
+      temporal-namespace-init:
+        condition: service_completed_successfully
+      rustfs:
+        condition: service_healthy
+      rustfs-init:
+        condition: service_completed_successfully
+      lsp:
+        condition: service_healthy
+    entrypoint: ["/usr/bin/tini", "--", "/bin/sh", "-ec"]
+    command:
+      - >-
+        mkdir -p -m 0700 /home/worker/.gemini/antigravity-cli &&
+        install -m 0600 /run/secrets/agy_oauth /home/worker/.gemini/antigravity-cli/antigravity-oauth-token &&
+        exec /usr/local/bin/krakozhia-worker --concurrency 1 --work-root /work
+    environment:
+      KRAKOZHIA_TEMPORAL_ADDRESS: temporal:7233
+      KRAKOZHIA_TEMPORAL_NAMESPACE: default
+      KRAKOZHIA_WORKER_TASK_QUEUE: krakozhia-review-worker
+      KRAKOZHIA_CLI_BIN: agy
+      KRAKOZHIA_CLI_MODE: plan
+      KRAKOZHIA_S3_ENDPOINT: http://rustfs:9000
+      KRAKOZHIA_S3_BUCKET: krakozhia
+      KRAKOZHIA_S3_REGION: us-east-1
+      KRAKOZHIA_S3_ACCESS_KEY_FILE: /run/secrets/rustfs_access_key
+      KRAKOZHIA_S3_SECRET_KEY_FILE: /run/secrets/rustfs_secret_key
+      KRAKOZHIA_LSP_URL: http://lsp:8090
+    secrets:
+      - agy_oauth
+      - rustfs_access_key
+      - rustfs_secret_key
+    tmpfs:
+      - /home/worker/.gemini:uid=65532,gid=65532,mode=0700,size=1g
+      - /work:uid=65532,gid=65532,mode=0700,size=4g
+      - /tmp:uid=65532,gid=65532,mode=1777,size=1g
+
+secrets:
+  rustfs_access_key:
+    file: ./.secrets/rustfs-access-key
+  rustfs_secret_key:
+    file: ./.secrets/rustfs-secret-key
+  agy_oauth:
+    file: ./.secrets/antigravity-oauth-token
+
+volumes:
+  postgres-data:
+  rustfs-data:
+  lsp-cache:
