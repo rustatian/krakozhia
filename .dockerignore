@@ -5,6 +5,8 @@ docs
 review-skills
 .env
 .env.*
+.secrets
+deploy/local
 .claude
 .superpowers
 .DS_Store
