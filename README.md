@@ -44,7 +44,7 @@ The Docker Compose stack runs PostgreSQL 19 (`pgvector/pgvector:pg19`), Temporal
 make restore
 ```
 
-   Pass `BACKUP_DIR=/path/to/backup` to override the default (`~/Downloads/migration-backup-2026-12-30`). For a clean setup without a backup, copy `.env.example` to `.env`, populate `.secrets/{rustfs-access-key,rustfs-secret-key,antigravity-oauth-token}` and `~/.config/krakozhia/s3-{access,secret}-key`, and run `make build up`.
+   Pass `BACKUP_DIR=/path/to/backup` to override the default (`~/Downloads/migration-backup-2026-12-30`). For a clean setup without a backup, copy `.env.example` to `.env` (mode `0600`), create `.secrets/` (mode `0700`) with `.secrets/{rustfs-access-key,rustfs-secret-key,antigravity-oauth-token}` (mode `0444`, readable by non-root container UIDs `10001` and `65532`), create `~/.config/krakozhia/s3-{access,secret}-key` (mode `0600`), and run `make build up`.
 
 2. Install `krakozhia` and `ktui`:
 

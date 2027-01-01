@@ -1,8 +1,14 @@
 #!/bin/sh
 set -eu
 
-REPO_ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+REPO_ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/../.." && pwd)
 BACKUP_DIR="${1:-$HOME/Downloads/migration-backup-2026-12-30}"
+if [ ! -d "$BACKUP_DIR" ]; then
+  echo "missing backup directory: $BACKUP_DIR" >&2
+  exit 1
+fi
+BACKUP_DIR=$(CDPATH='' cd -- "$BACKUP_DIR" && pwd)
+
 SECRETS_JSON="$BACKUP_DIR/cluster/secrets/ns-krakozhia-secrets.json"
 PG_DUMP="$BACKUP_DIR/cluster/postgres/krakozhia.dump"
 S3_SRC="$BACKUP_DIR/cluster/rustfs/s3-objects/krakozhia"
@@ -44,12 +50,23 @@ def decode_key(secret_name: str, key: str) -> bytes:
     return base64.b64decode(raw)
 
 def write_file(path: pathlib.Path, content: bytes, mode: int) -> None:
-    path.write_bytes(content)
-    os.chmod(path, mode)
+    tmp_path = path.parent / f".{path.name}.tmp-{secrets.token_hex(6)}"
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(content)
+            os.fchmod(handle.fileno(), mode)
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except FileNotFoundError:
+            pass
+        raise
 
-secrets_dir.mkdir(parents=True, exist_ok=True)
+secrets_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
 os.chmod(secrets_dir, 0o700)
-config_dir.mkdir(parents=True, exist_ok=True)
+config_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
 os.chmod(config_dir, 0o700)
 
 rustfs_ak = decode_key("rustfs-credentials", "RUSTFS_ACCESS_KEY")
@@ -112,15 +129,34 @@ if [ -f "$IMAGES_TAR" ] && [ -f "$IMAGES_TXT" ]; then
   done < "$IMAGES_TXT"
 fi
 
-echo "==> Starting postgres and restoring krakozhia database"
+echo "==> Starting postgres, syncing role passwords, and restoring krakozhia database"
 docker compose up -d --wait postgres
 docker compose stop kb workflow >/dev/null 2>&1 || true
 
-revoke_superuser() {
+docker compose exec -T postgres sh -eu -c '
+  psql -v ON_ERROR_STOP=1 -U postgres -d postgres \
+    -v pg_pw="$POSTGRES_PASSWORD" \
+    -v krakozhia_pw="$KRAKOZHIA_DB_PASSWORD" \
+    -v temporal_pw="$TEMPORAL_DB_PASSWORD" <<'\''EOSQL'\''
+ALTER ROLE postgres WITH PASSWORD :'\''pg_pw'\'';
+ALTER ROLE krakozhia WITH PASSWORD :'\''krakozhia_pw'\'';
+ALTER ROLE temporal WITH PASSWORD :'\''temporal_pw'\'';
+EOSQL
+'
+
+revoke_superuser_best_effort() {
   docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U postgres -d postgres \
     -c 'ALTER ROLE krakozhia NOSUPERUSER;' >/dev/null 2>&1 || true
 }
-trap revoke_superuser EXIT
+on_db_signal() {
+  code="$1"
+  revoke_superuser_best_effort
+  exit "$code"
+}
+trap revoke_superuser_best_effort EXIT
+trap 'on_db_signal 129' HUP
+trap 'on_db_signal 130' INT
+trap 'on_db_signal 143' TERM
 
 docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U postgres -d postgres <<'EOSQL'
 SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = 'krakozhia' AND pid <> pg_backend_pid();
@@ -137,11 +173,47 @@ docker compose exec -T postgres pg_restore \
   --exit-on-error \
   -d krakozhia < "$PG_DUMP"
 
-revoke_superuser
-trap - EXIT
+docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U postgres -d postgres \
+  -c 'ALTER ROLE krakozhia NOSUPERUSER;'
+trap - EXIT INT TERM HUP
 
 echo "==> Verifying krakozhia database row counts and role privileges"
 docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U postgres -d krakozhia <<'EOSQL'
+DO $$
+DECLARE
+  is_super boolean;
+  tbl text;
+  row_cnt bigint;
+  required_tables text[] := ARRAY[
+    'kb_benchmarks',
+    'kb_chunks',
+    'kb_documents',
+    'kb_projects',
+    'kb_review_audits',
+    'kb_review_findings',
+    'kb_review_revisions',
+    'kb_reviews',
+    'schema_migrations'
+  ];
+BEGIN
+  SELECT rolsuper INTO is_super FROM pg_roles WHERE rolname = 'krakozhia';
+  IF is_super IS NULL THEN
+    RAISE EXCEPTION 'role krakozhia is missing';
+  END IF;
+  IF is_super THEN
+    RAISE EXCEPTION 'role krakozhia still has SUPERUSER privilege';
+  END IF;
+  FOREACH tbl IN ARRAY required_tables LOOP
+    IF to_regclass(format('public.%I', tbl)) IS NULL THEN
+      RAISE EXCEPTION 'missing required table public.%', tbl;
+    END IF;
+    EXECUTE format('SELECT count(*) FROM public.%I', tbl) INTO row_cnt;
+    IF row_cnt <= 0 THEN
+      RAISE EXCEPTION 'required table public.% is empty', tbl;
+    END IF;
+  END LOOP;
+END $$;
+
 SELECT rolname, rolsuper FROM pg_roles WHERE rolname = 'krakozhia';
 SELECT table_name, (xpath('/row/cnt/text()', query_to_xml(format('SELECT count(*) AS cnt FROM %I.%I', table_schema, table_name), false, true, '')))[1]::text::int AS row_count
 FROM information_schema.tables
@@ -149,17 +221,27 @@ WHERE table_schema = 'public' AND table_type = 'BASE TABLE'
 ORDER BY table_name;
 EOSQL
 
-echo "==> Starting rustfs and mirroring S3 objects"
+echo "==> Starting rustfs, initializing bucket lifecycle, and mirroring S3 objects"
 docker compose up -d --wait rustfs
+docker compose run --rm rustfs-init
 rustfs_cid=$(docker compose ps -q rustfs)
 docker_net=$(docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}}{{"\n"}}{{end}}' "$rustfs_cid" | head -n 1)
 
 rc_env_file=$(mktemp)
-chmod 0600 "$rc_env_file"
-cleanup_rc_env() {
-  rm -f "$rc_env_file"
+rc_list_file=$(mktemp)
+chmod 0600 "$rc_env_file" "$rc_list_file"
+cleanup_rc_tmp() {
+  rm -f "$rc_env_file" "$rc_list_file"
 }
-trap cleanup_rc_env EXIT
+on_rc_signal() {
+  code="$1"
+  cleanup_rc_tmp
+  exit "$code"
+}
+trap cleanup_rc_tmp EXIT
+trap 'on_rc_signal 129' HUP
+trap 'on_rc_signal 130' INT
+trap 'on_rc_signal 143' TERM
 
 python3 - "$REPO_ROOT/.secrets" "$rc_env_file" <<'PY'
 import pathlib
@@ -173,8 +255,7 @@ sk = urllib.parse.quote((secrets_dir / "rustfs-secret-key").read_text().strip(),
 env_file.write_text(f"RC_HOST_local=http://{ak}:{sk}@rustfs:9000\nRC_CONFIG_DIR=/tmp/rc\n")
 PY
 
-expected_count=$(grep -c . "$S3_LIST")
-actual_count=$(docker run --rm \
+docker run --rm \
   --network "$docker_net" \
   --user "$(id -u):$(id -g)" \
   --env-file "$rc_env_file" \
@@ -183,19 +264,71 @@ actual_count=$(docker run --rm \
   --entrypoint /bin/sh \
   ghcr.io/rustfs/rustfs:1.1.0 \
   -ec '
-    /usr/bin/rc bucket create --ignore-existing local/krakozhia >/dev/null
-    /usr/bin/rc mirror /backup/ local/krakozhia/ --overwrite --summary >&2
-    /usr/bin/rc object list -r --json --summarize local/krakozhia/
-  ' | python3 -c 'import json, sys; print(json.load(sys.stdin)["summary"]["total_objects"])')
-rm -f "$rc_env_file"
-trap - EXIT
+    /usr/bin/rc mirror /backup/ local/krakozhia/ --overwrite --remove --summary >&2
+    /usr/bin/rc object list -r --json local/krakozhia/
+  ' > "$rc_list_file"
 
-actual_count=$(printf '%s' "$actual_count" | tr -d '[:space:]')
-echo "RustFS object count: actual=$actual_count expected=$expected_count"
-if [ "$actual_count" != "$expected_count" ]; then
-  echo "WARNING: RustFS object count mismatch (actual=$actual_count expected=$expected_count)" >&2
-  exit 1
-fi
+python3 - "$S3_SRC" "$S3_LIST" "$rc_list_file" <<'PY'
+import json
+import pathlib
+import sys
+
+s3_src = pathlib.Path(sys.argv[1])
+s3_list = pathlib.Path(sys.argv[2])
+rc_list_file = pathlib.Path(sys.argv[3])
+
+disk_objects = {
+    path.relative_to(s3_src).as_posix(): path.stat().st_size
+    for path in s3_src.rglob("*")
+    if path.is_file()
+}
+
+manifest_objects = {}
+for raw_line in s3_list.read_text().splitlines():
+    line = raw_line.strip()
+    if not line:
+        continue
+    parts = line.split(None, 3)
+    if len(parts) != 4:
+        raise SystemExit(f"unexpected s3-object-list.txt line: {raw_line}")
+    manifest_objects[parts[3]] = int(parts[2])
+
+payload = json.loads(rc_list_file.read_text())
+actual_objects = {
+    item["key"]: int(item["size_bytes"])
+    for item in payload.get("items", [])
+    if not item.get("is_dir", False)
+}
+
+if actual_objects != disk_objects:
+    missing = sorted(disk_objects.keys() - actual_objects.keys())
+    extra = sorted(actual_objects.keys() - disk_objects.keys())
+    mismatched = sorted(
+        key for key in disk_objects.keys() & actual_objects.keys()
+        if disk_objects[key] != actual_objects[key]
+    )
+    raise SystemExit(
+        f"RustFS objects do not match backup directory: "
+        f"missing={missing[:5]} extra={extra[:5]} size_mismatch={mismatched[:5]}"
+    )
+
+if actual_objects != manifest_objects:
+    missing = sorted(manifest_objects.keys() - actual_objects.keys())
+    extra = sorted(actual_objects.keys() - manifest_objects.keys())
+    mismatched = sorted(
+        key for key in manifest_objects.keys() & actual_objects.keys()
+        if manifest_objects[key] != actual_objects[key]
+    )
+    raise SystemExit(
+        f"RustFS objects do not match s3-object-list.txt: "
+        f"missing={missing[:5]} extra={extra[:5]} size_mismatch={mismatched[:5]}"
+    )
+
+print(f"RustFS objects verified: count={len(actual_objects)} bytes={sum(actual_objects.values())}")
+PY
+
+cleanup_rc_tmp
+trap - EXIT INT TERM HUP
 
 echo "==> Starting full local stack"
 docker compose up -d

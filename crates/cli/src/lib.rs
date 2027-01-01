@@ -111,43 +111,36 @@ fn load_artifact_store(s3_endpoint_override: Option<&str>) -> Result<ArtifactSto
     ArtifactStore::from_s3(&cfg).context("initialize RustFS store")
 }
 
-/// Resolves `S3Config` using `env_override`, then `KRAKOZHIA_S3_*` env vars, then XDG config files.
+/// Resolves `S3Config` using `s3_endpoint_override`, `KRAKOZHIA_S3_*` env vars, `DEFAULT_S3_ENDPOINT`, and `$XDG_CONFIG_HOME/krakozhia/` or `$HOME/.config/krakozhia/` credential files.
 fn resolve_s3_config(
     s3_endpoint_override: Option<&str>,
     lookup: impl Fn(&str) -> Option<String>,
 ) -> Result<S3Config> {
     let explicit = non_empty(s3_endpoint_override);
+    let var = |key: &str| lookup(key).and_then(|v| non_empty(Some(&v)).map(str::to_string));
     S3Config::from_lookup(|name| match name {
         "KRAKOZHIA_S3_ENDPOINT" => explicit
             .map(str::to_string)
-            .or_else(|| lookup(name).filter(|v| !v.trim().is_empty()))
+            .or_else(|| var(name))
             .or_else(|| Some(DEFAULT_S3_ENDPOINT.to_string())),
-        "KRAKOZHIA_S3_ACCESS_KEY_FILE" => lookup(name)
-            .filter(|v| !v.trim().is_empty())
-            .or_else(|| default_s3_credential_file(&lookup, "s3-access-key")),
-        "KRAKOZHIA_S3_SECRET_KEY_FILE" => lookup(name)
-            .filter(|v| !v.trim().is_empty())
-            .or_else(|| default_s3_credential_file(&lookup, "s3-secret-key")),
+        "KRAKOZHIA_S3_ACCESS_KEY_FILE" => {
+            var(name).or_else(|| default_s3_credential_file(&var, "s3-access-key"))
+        }
+        "KRAKOZHIA_S3_SECRET_KEY_FILE" => {
+            var(name).or_else(|| default_s3_credential_file(&var, "s3-secret-key"))
+        }
         _ => lookup(name),
     })
     .context("invalid KRAKOZHIA_S3_* configuration")
 }
 
 fn default_s3_credential_file(
-    lookup: &impl Fn(&str) -> Option<String>,
+    var: &impl Fn(&str) -> Option<String>,
     filename: &str,
 ) -> Option<String> {
-    let config_dir = lookup("XDG_CONFIG_HOME")
-        .and_then(|v| {
-            let trimmed = v.trim();
-            (!trimmed.is_empty()).then(|| std::path::PathBuf::from(trimmed))
-        })
-        .or_else(|| {
-            lookup("HOME").and_then(|home| {
-                let trimmed = home.trim();
-                (!trimmed.is_empty()).then(|| std::path::PathBuf::from(trimmed).join(".config"))
-            })
-        })?;
+    let config_dir = var("XDG_CONFIG_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| var("HOME").map(|home| std::path::PathBuf::from(home).join(".config")))?;
     let path = config_dir.join("krakozhia").join(filename);
     path.is_file().then(|| path.to_string_lossy().into_owned())
 }
@@ -184,7 +177,6 @@ mod tests {
 
         let default_used = resolve_s3_config(None, base_lookup(None)).unwrap();
         assert_eq!(default_used.endpoint, "http://127.0.0.1:9000");
-        assert_eq!(default_used.endpoint, DEFAULT_S3_ENDPOINT);
     }
 
     #[test]
@@ -196,6 +188,13 @@ mod tests {
         std::fs::write(xdg_creds.join("s3-access-key"), "xdg-ak\n").unwrap();
         std::fs::write(xdg_creds.join("s3-secret-key"), "xdg-sk\n").unwrap();
 
+        let empty_xdg_dir = tmp.path().join("empty-xdg");
+        std::fs::create_dir_all(&empty_xdg_dir).unwrap();
+
+        let dir_cred_xdg = tmp.path().join("dir-cred-xdg");
+        std::fs::create_dir_all(dir_cred_xdg.join("krakozhia/s3-access-key")).unwrap();
+        std::fs::write(dir_cred_xdg.join("krakozhia/s3-secret-key"), "xdg-sk\n").unwrap();
+
         let home_dir = tmp.path().join("home");
         let home_creds = home_dir.join(".config/krakozhia");
         std::fs::create_dir_all(&home_creds).unwrap();
@@ -203,44 +202,99 @@ mod tests {
         std::fs::write(home_creds.join("s3-secret-key"), "home-sk\n").unwrap();
 
         let explicit_ak_file = tmp.path().join("explicit-ak");
+        let explicit_sk_file = tmp.path().join("explicit-sk");
         std::fs::write(&explicit_ak_file, "file-ak\n").unwrap();
+        std::fs::write(&explicit_sk_file, "file-sk\n").unwrap();
 
-        let from_xdg = resolve_s3_config(None, |key| match key {
-            "XDG_CONFIG_HOME" => Some(xdg_dir.to_string_lossy().into_owned()),
-            "HOME" => Some(home_dir.to_string_lossy().into_owned()),
-            _ => None,
-        })
-        .unwrap();
-        assert_eq!(from_xdg.access_key, "xdg-ak");
-        assert_eq!(from_xdg.secret_key, "xdg-sk");
+        let xdg_s = xdg_dir.to_string_lossy().into_owned();
+        let empty_xdg_s = empty_xdg_dir.to_string_lossy().into_owned();
+        let dir_cred_xdg_s = dir_cred_xdg.to_string_lossy().into_owned();
+        let home_s = home_dir.to_string_lossy().into_owned();
+        let explicit_ak_s = explicit_ak_file.to_string_lossy().into_owned();
+        let explicit_sk_s = explicit_sk_file.to_string_lossy().into_owned();
 
-        let from_home = resolve_s3_config(None, |key| match key {
-            "XDG_CONFIG_HOME" => Some("   ".to_string()),
-            "HOME" => Some(home_dir.to_string_lossy().into_owned()),
-            _ => None,
-        })
-        .unwrap();
-        assert_eq!(from_home.access_key, "home-ak");
-        assert_eq!(from_home.secret_key, "home-sk");
+        struct Case<'a> {
+            name: &'a str,
+            vars: &'a [(&'a str, &'a str)],
+            expected: Option<(&'a str, &'a str)>,
+        }
 
-        let overridden = resolve_s3_config(None, |key| match key {
-            "XDG_CONFIG_HOME" => Some(xdg_dir.to_string_lossy().into_owned()),
-            "KRAKOZHIA_S3_ACCESS_KEY_FILE" => Some(explicit_ak_file.to_string_lossy().into_owned()),
-            "KRAKOZHIA_S3_SECRET_KEY" => Some("env-sk".to_string()),
-            _ => None,
-        })
-        .unwrap();
-        assert_eq!(overridden.access_key, "file-ak");
-        assert_eq!(overridden.secret_key, "env-sk");
+        let cases = [
+            Case {
+                name: "xdg_takes_precedence_over_home",
+                vars: &[("XDG_CONFIG_HOME", &xdg_s), ("HOME", &home_s)],
+                expected: Some(("xdg-ak", "xdg-sk")),
+            },
+            Case {
+                name: "absent_xdg_falls_back_to_home",
+                vars: &[("HOME", &home_s)],
+                expected: Some(("home-ak", "home-sk")),
+            },
+            Case {
+                name: "whitespace_xdg_falls_back_to_home",
+                vars: &[("XDG_CONFIG_HOME", "   "), ("HOME", &home_s)],
+                expected: Some(("home-ak", "home-sk")),
+            },
+            Case {
+                name: "explicit_file_and_env_override_xdg",
+                vars: &[
+                    ("XDG_CONFIG_HOME", &xdg_s),
+                    ("KRAKOZHIA_S3_ACCESS_KEY_FILE", &explicit_ak_s),
+                    ("KRAKOZHIA_S3_SECRET_KEY", "env-sk"),
+                ],
+                expected: Some(("file-ak", "env-sk")),
+            },
+            Case {
+                name: "explicit_secret_file_and_env_access_key_override_xdg",
+                vars: &[
+                    ("XDG_CONFIG_HOME", &xdg_s),
+                    ("KRAKOZHIA_S3_ACCESS_KEY", "env-ak"),
+                    ("KRAKOZHIA_S3_SECRET_KEY_FILE", &explicit_sk_s),
+                ],
+                expected: Some(("env-ak", "file-sk")),
+            },
+            Case {
+                name: "whitespace_file_env_vars_fall_back_to_xdg",
+                vars: &[
+                    ("XDG_CONFIG_HOME", &xdg_s),
+                    ("KRAKOZHIA_S3_ACCESS_KEY_FILE", "  "),
+                    ("KRAKOZHIA_S3_SECRET_KEY_FILE", "\t"),
+                ],
+                expected: Some(("xdg-ak", "xdg-sk")),
+            },
+            Case {
+                name: "non_empty_xdg_without_files_does_not_fall_back_to_home",
+                vars: &[("XDG_CONFIG_HOME", &empty_xdg_s), ("HOME", &home_s)],
+                expected: None,
+            },
+            Case {
+                name: "directory_at_default_credential_path_is_ignored",
+                vars: &[("XDG_CONFIG_HOME", &dir_cred_xdg_s)],
+                expected: None,
+            },
+            Case {
+                name: "missing_credentials_returns_error",
+                vars: &[],
+                expected: None,
+            },
+        ];
 
-        let env_ak_wins = resolve_s3_config(None, |key| match key {
-            "XDG_CONFIG_HOME" => Some(xdg_dir.to_string_lossy().into_owned()),
-            "KRAKOZHIA_S3_ACCESS_KEY" => Some("env-ak".to_string()),
-            _ => None,
-        })
-        .unwrap();
-        assert_eq!(env_ak_wins.access_key, "env-ak");
-        assert_eq!(env_ak_wins.secret_key, "xdg-sk");
+        for case in cases {
+            let res = resolve_s3_config(None, |key| {
+                case.vars
+                    .iter()
+                    .find(|(k, _)| *k == key)
+                    .map(|(_, v)| (*v).to_string())
+            });
+            match case.expected {
+                Some((ak, sk)) => {
+                    let cfg = res.unwrap_or_else(|err| panic!("{}: {err}", case.name));
+                    assert_eq!(cfg.access_key, ak, "{}", case.name);
+                    assert_eq!(cfg.secret_key, sk, "{}", case.name);
+                }
+                None => assert!(res.is_err(), "{}: expected error", case.name),
+            }
+        }
     }
 
     #[test]
