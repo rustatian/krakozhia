@@ -617,7 +617,6 @@ mod tests {
             width: 80,
         });
         assert_no_rgb_or_bg(&lines, "rust expression");
-        let mut colors = std::collections::HashSet::new();
         let mut body_spans = Vec::new();
         for line in lines.iter().skip(1).take(lines.len().saturating_sub(2)) {
             let mut sep_seen = 0usize;
@@ -627,9 +626,6 @@ mod tests {
                     continue;
                 }
                 if sep_seen == 2 && !span.content.trim().is_empty() {
-                    if let Some(fg) = span.style.fg {
-                        colors.insert(fg);
-                    }
                     body_spans.push(span);
                 }
             }
@@ -642,10 +638,6 @@ mod tests {
                 .style
                 .fg
         };
-        assert!(
-            colors.len() >= 3,
-            "expected at least 3 highlighted ANSI foreground colors, got {colors:?}"
-        );
         assert_eq!(fg_for("="), Some(Color::Magenta));
         assert_eq!(fg_for("2"), Some(Color::Yellow));
         assert_eq!(fg_for("ready"), Some(Color::Green));
