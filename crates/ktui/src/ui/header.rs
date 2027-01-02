@@ -7,8 +7,8 @@ use ratatui::widgets::Paragraph;
 use crate::state::{AppState, DetailTab, FindingsPane, Route, ToastLevel};
 
 use super::style::{
-    FG_ACCENT, FG_ERROR, FG_SUCCESS, FG_WARNING, active_pill_style, bar_pad, join_fitting_hints,
-    muted_style, review_status_badge, sanitize_terminal_text, truncate_display_width,
+    active_pill_style, bar_pad, bold_style, join_fitting_hints, muted_style, review_status_badge,
+    sanitize_terminal_text, truncate_display_width,
 };
 
 pub(super) fn render_detail_header(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
@@ -41,7 +41,7 @@ pub(super) fn render_detail_header(frame: &mut Frame<'_>, area: Rect, state: &Ap
             Span::styled(prefix, muted_style()),
             Span::styled(
                 truncate_display_width(&detail.review.title, title_budget),
-                Style::new().add_modifier(Modifier::BOLD),
+                bold_style(),
             ),
             Span::raw("  "),
             badge.bold_span(),
@@ -114,15 +114,9 @@ pub(super) fn render_warning_banner(frame: &mut Frame<'_>, area: Rect, warnings:
     let first_budget = usize::from(area.width).saturating_sub(reserved);
     let first = truncate_display_width(&warnings[0], first_budget);
     let line = Line::from(vec![
-        Span::styled(
-            prefix,
-            Style::new().fg(FG_WARNING).add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(first, Style::new().fg(FG_WARNING)),
-        Span::styled(
-            suffix,
-            Style::new().fg(FG_WARNING).add_modifier(Modifier::BOLD),
-        ),
+        Span::styled(prefix, bold_style()),
+        Span::raw(first),
+        Span::styled(suffix, bold_style()),
     ]);
     frame.render_widget(Paragraph::new(line), area);
 }
@@ -138,29 +132,22 @@ pub(super) fn render_footer(
     }
     let pad = bar_pad(area.width);
     let conn_span = match (state.connected, area.width < 44) {
-        (true, true) => Span::styled("● ", Style::new().fg(FG_SUCCESS)),
-        (false, true) => Span::styled("○ ", Style::new().fg(FG_ERROR)),
-        (true, false) => Span::styled(format!("{pad}● live  "), Style::new().fg(FG_SUCCESS)),
-        (false, false) => Span::styled(format!("{pad}○ offline  "), Style::new().fg(FG_ERROR)),
+        (true, true) => Span::raw("● "),
+        (false, true) => Span::styled("○ ", bold_style()),
+        (true, false) => Span::raw(format!("{pad}● live  ")),
+        (false, false) => Span::styled(format!("{pad}○ offline  "), bold_style()),
     };
     let msg_max = usize::from(area.width).saturating_sub(conn_span.width());
 
     let msg_span = if let Some(toast) = state.toast.as_ref() {
-        let color = match toast.level {
-            ToastLevel::Info => FG_ACCENT,
-            ToastLevel::Success => FG_SUCCESS,
-            ToastLevel::Warning => FG_WARNING,
-            ToastLevel::Error => FG_ERROR,
+        let style = match toast.level {
+            ToastLevel::Info => Style::new(),
+            ToastLevel::Success | ToastLevel::Warning => bold_style(),
+            ToastLevel::Error => bold_style().add_modifier(Modifier::UNDERLINED),
         };
-        Span::styled(
-            truncate_display_width(&toast.message, msg_max),
-            Style::new().fg(color).add_modifier(Modifier::BOLD),
-        )
+        Span::styled(truncate_display_width(&toast.message, msg_max), style)
     } else if let Some(err) = state.last_error.as_deref() {
-        Span::styled(
-            truncate_display_width(err, msg_max),
-            Style::new().fg(FG_ERROR),
-        )
+        Span::styled(truncate_display_width(err, msg_max), bold_style())
     } else {
         let on_single_pane_detail = findings_single_pane
             && state.detail.as_ref().is_some_and(|d| {

@@ -1,6 +1,6 @@
+mod code_card;
 mod findings;
 mod header;
-mod highlight;
 mod inbox;
 mod markdown;
 mod modals;
@@ -8,7 +8,6 @@ mod overview;
 mod phases;
 mod style;
 
-pub use highlight::warm_engine;
 pub use style::sanitize_terminal_text;
 
 use chrono::{DateTime, Utc};

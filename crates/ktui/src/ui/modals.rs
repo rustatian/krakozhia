@@ -1,13 +1,12 @@
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 
 use crate::state::{AppState, ModalState};
 
 use super::style::{
-    FG_ACCENT, FG_SUCCESS, FG_WARNING, focused_border_style, muted_style, render_scrolled_lines,
+    bold_style, focused_border_style, muted_style, render_scrolled_lines,
     render_vertical_scrollbar, sanitize_terminal_text, scroll_title_suffix, wrap_styled_lines,
 };
 
@@ -110,12 +109,7 @@ fn render_help(
         .borders(Borders::ALL)
         .border_style(focused_border_style());
     let inner = block.inner(popup);
-    let heading = |title| {
-        Line::from(Span::styled(
-            title,
-            Style::new().fg(FG_ACCENT).add_modifier(Modifier::BOLD),
-        ))
-    };
+    let heading = |title| Line::from(Span::styled(title, bold_style()));
     let left = vec![
         heading("Global / Detail"),
         Line::from("  1-3: Tab   Esc: Inbox   q: Quit"),
@@ -205,14 +199,13 @@ fn render_confirm_send_queue(
     let mut lines = vec![
         Line::from(Span::styled(
             format!("Send {actionable_count} finding(s) to the agent?"),
-            Style::new().fg(FG_SUCCESS).add_modifier(Modifier::BOLD),
+            bold_style(),
         )),
         Line::default(),
     ];
     if unverified_count > 0 {
-        lines.push(Line::from(Span::styled(
-            format!("Note: {unverified_count} unverified finding(s) included."),
-            Style::new().fg(FG_WARNING),
+        lines.push(Line::from(format!(
+            "Note: {unverified_count} unverified finding(s) included."
         )));
         lines.push(Line::default());
     }
@@ -238,7 +231,7 @@ fn render_confirm_dismiss_finding(
     let lines = vec![
         Line::from(Span::styled(
             format!("Dismiss finding #{finding_id}?"),
-            Style::new().fg(FG_WARNING).add_modifier(Modifier::BOLD),
+            bold_style(),
         )),
         Line::from(sanitize_terminal_text(finding_title)),
         Line::default(),

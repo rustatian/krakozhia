@@ -946,7 +946,7 @@ fn tiny_viewport_renders_resize_notice() {
     );
 }
 
-fn assert_default_bg_and_ansi_only(label: &str, buf: &Buffer) {
+fn assert_no_colors(label: &str, buf: &Buffer) {
     for y in 0..buf.area.height {
         for x in 0..buf.area.width {
             let cell = buf.cell((x, y)).expect("cell in bounds");
@@ -957,9 +957,10 @@ fn assert_default_bg_and_ansi_only(label: &str, buf: &Buffer) {
                 cell.symbol(),
                 cell.bg
             );
-            assert!(
-                !matches!(cell.fg, Color::Rgb(..) | Color::Indexed(..)),
-                "{label}: cell ({x},{y}) {:?} uses non-ANSI fg {:?}",
+            assert_eq!(
+                cell.fg,
+                Color::Reset,
+                "{label}: cell ({x},{y}) {:?} has non-default fg {:?}",
                 cell.symbol(),
                 cell.fg
             );
@@ -967,7 +968,7 @@ fn assert_default_bg_and_ansi_only(label: &str, buf: &Buffer) {
     }
 }
 
-fn assert_reversed_not_dark_gray_at(label: &str, buf: &Buffer, pos: TextPos, target: &str) {
+fn assert_reversed_not_dim_at(label: &str, buf: &Buffer, pos: TextPos, target: &str) {
     let width = target.chars().count() as u16;
     for offset in 0..width {
         let cell = buf.cell((pos.x + offset, pos.y)).expect("target cell");
@@ -978,10 +979,9 @@ fn assert_reversed_not_dark_gray_at(label: &str, buf: &Buffer, pos: TextPos, tar
             pos.y,
             cell.symbol()
         );
-        assert_ne!(
-            cell.fg,
-            Color::DarkGray,
-            "{label}: target {target:?} cell ({},{}) {:?} uses reversed DarkGray",
+        assert!(
+            !cell.modifier.contains(Modifier::DIM),
+            "{label}: target {target:?} cell ({},{}) {:?} uses reversed DIM",
             pos.x + offset,
             pos.y,
             cell.symbol()
@@ -989,7 +989,7 @@ fn assert_reversed_not_dark_gray_at(label: &str, buf: &Buffer, pos: TextPos, tar
     }
 }
 
-fn assert_no_reversed_dark_gray(label: &str, buf: &Buffer, row_y: u16, targets: &[&str]) {
+fn assert_no_reversed_dim(label: &str, buf: &Buffer, row_y: u16, targets: &[&str]) {
     for target in targets {
         let pos = find_text_pos_on_row(buf, row_y, target).unwrap_or_else(|| {
             panic!(
@@ -997,16 +997,15 @@ fn assert_no_reversed_dark_gray(label: &str, buf: &Buffer, row_y: u16, targets: 
                 buffer_text(buf)
             )
         });
-        assert_reversed_not_dark_gray_at(label, buf, pos, target);
+        assert_reversed_not_dim_at(label, buf, pos, target);
     }
     for y in 0..buf.area.height {
         for x in 0..buf.area.width {
             let cell = buf.cell((x, y)).expect("cell in bounds");
             if cell.modifier.contains(Modifier::REVERSED) {
-                assert_ne!(
-                    cell.fg,
-                    Color::DarkGray,
-                    "{label}: cell ({x},{y}) {:?} uses reversed DarkGray",
+                assert!(
+                    !cell.modifier.contains(Modifier::DIM),
+                    "{label}: cell ({x},{y}) {:?} uses reversed DIM",
                     cell.symbol()
                 );
             }
@@ -1015,7 +1014,7 @@ fn assert_no_reversed_dark_gray(label: &str, buf: &Buffer, row_y: u16, targets: 
 }
 
 #[test]
-fn selected_muted_rows_clear_dark_gray_under_reversed() {
+fn selected_muted_rows_clear_dim_under_reversed() {
     let mut inbox = sample_inbox_state();
     inbox.inbox.selected_index = 1;
     let inbox_no_audit = render_frame(&inbox, 120, 24).buf;
@@ -1029,7 +1028,7 @@ fn selected_muted_rows_clear_dark_gray_under_reversed() {
         .cell((audit_col, rev2_row))
         .expect("audit cell");
     assert_eq!(dash_cell.symbol(), "-", "expected '-' in Audit column");
-    assert_reversed_not_dark_gray_at(
+    assert_reversed_not_dim_at(
         "inbox no audit",
         &inbox_no_audit,
         TextPos {
@@ -1038,7 +1037,7 @@ fn selected_muted_rows_clear_dark_gray_under_reversed() {
         },
         "-",
     );
-    assert_no_reversed_dark_gray("inbox no audit", &inbox_no_audit, rev2_row, &[]);
+    assert_no_reversed_dim("inbox no audit", &inbox_no_audit, rev2_row, &[]);
 
     inbox.inbox.reviews[1].audit_summary = Some(ReviewAuditSummary {
         audit_id: "aud_2".to_string(),
@@ -1050,7 +1049,7 @@ fn selected_muted_rows_clear_dark_gray_under_reversed() {
     let cancelled_row = find_text_pos(&inbox_cancelled, "Refactor auth middleware")
         .expect("missing cancelled rev_2 row")
         .y;
-    assert_no_reversed_dark_gray(
+    assert_no_reversed_dim(
         "inbox cancelled",
         &inbox_cancelled,
         cancelled_row,
@@ -1061,7 +1060,7 @@ fn selected_muted_rows_clear_dark_gray_under_reversed() {
     let compact_line1 = find_text_pos(&inbox_compact, "Refactor auth middleware")
         .expect("missing compact rev_2 row")
         .y;
-    assert_no_reversed_dark_gray(
+    assert_no_reversed_dim(
         "inbox compact cancelled",
         &inbox_compact,
         compact_line1 + 1,
@@ -1078,7 +1077,7 @@ fn selected_muted_rows_clear_dark_gray_under_reversed() {
     let perf_row = find_text_pos(&phases_buf, "Perf")
         .expect("missing skipped Perf row")
         .y;
-    assert_no_reversed_dark_gray("phases skipped", &phases_buf, perf_row, &["⊘", "Perf"]);
+    assert_no_reversed_dim("phases skipped", &phases_buf, perf_row, &["⊘", "Perf"]);
 
     phases
         .detail
@@ -1094,7 +1093,7 @@ fn selected_muted_rows_clear_dark_gray_under_reversed() {
         let planner_row = find_text_pos(&buf, "✓ Planner")
             .unwrap_or_else(|| panic!("{label}: missing Planner row:\n{}", buffer_text(&buf)))
             .y;
-        assert_no_reversed_dark_gray(label, &buf, planner_row, targets);
+        assert_no_reversed_dim(label, &buf, planner_row, targets);
     }
 
     let mut findings = sample_detail_state();
@@ -1116,7 +1115,7 @@ fn selected_muted_rows_clear_dark_gray_under_reversed() {
     let dup_row = find_text_pos(&findings_buf, "Duplicate token warning [DUP]")
         .expect("missing finding #12 list row")
         .y;
-    assert_no_reversed_dark_gray(
+    assert_no_reversed_dim(
         "findings low dismissed",
         &findings_buf,
         dup_row,
@@ -1127,7 +1126,7 @@ fn selected_muted_rows_clear_dark_gray_under_reversed() {
     let compact_dup_row = find_text_pos(&findings_compact, "Duplicate token warning")
         .expect("missing compact finding #12 row")
         .y;
-    assert_no_reversed_dark_gray(
+    assert_no_reversed_dim(
         "findings compact low dismissed",
         &findings_compact,
         compact_dup_row,
@@ -1136,17 +1135,17 @@ fn selected_muted_rows_clear_dark_gray_under_reversed() {
 }
 
 #[test]
-fn views_use_terminal_default_background_and_ansi_colors_only() {
+fn views_use_terminal_default_colors_only() {
     let inbox_active = sample_inbox_state();
-    assert_default_bg_and_ansi_only("inbox active", &render_frame(&inbox_active, 120, 24).buf);
-    assert_default_bg_and_ansi_only("inbox compact", &render_frame(&inbox_active, 36, 18).buf);
+    assert_no_colors("inbox active", &render_frame(&inbox_active, 120, 24).buf);
+    assert_no_colors("inbox compact", &render_frame(&inbox_active, 36, 18).buf);
 
     let mut inbox_all = sample_inbox_state();
     inbox_all.inbox.set_status_filter(InboxStatusFilter::All);
-    assert_default_bg_and_ansi_only("inbox all", &render_frame(&inbox_all, 120, 24).buf);
+    assert_no_colors("inbox all", &render_frame(&inbox_all, 120, 24).buf);
 
     let phases = sample_detail_state();
-    assert_default_bg_and_ansi_only("detail phases", &render_frame(&phases, 140, 40).buf);
+    assert_no_colors("detail phases", &render_frame(&phases, 140, 40).buf);
 
     let mut findings = sample_detail_state();
     if let Some(detail) = findings.detail.as_mut() {
@@ -1154,13 +1153,13 @@ fn views_use_terminal_default_background_and_ansi_colors_only() {
         detail.findings_pane = FindingsPane::Detail;
         detail.show_hidden_findings = true;
     }
-    assert_default_bg_and_ansi_only("detail findings", &render_frame(&findings, 140, 40).buf);
+    assert_no_colors("detail findings", &render_frame(&findings, 140, 40).buf);
 
     let mut overview = sample_detail_state();
     if let Some(detail) = overview.detail.as_mut() {
         detail.select_tab(DetailTab::Overview);
     }
-    assert_default_bg_and_ansi_only("detail overview", &render_frame(&overview, 120, 24).buf);
+    assert_no_colors("detail overview", &render_frame(&overview, 120, 24).buf);
 
     let modals = [
         ("modal help", ModalState::Help { scroll: 0 }),
@@ -1192,8 +1191,8 @@ fn views_use_terminal_default_background_and_ansi_colors_only() {
     for (label, modal) in modals {
         let mut state = sample_detail_state();
         state.modal = Some(modal);
-        assert_default_bg_and_ansi_only(label, &render_frame(&state, 90, 24).buf);
+        assert_no_colors(label, &render_frame(&state, 90, 24).buf);
     }
 
-    assert_default_bg_and_ansi_only("tiny notice", &render_frame(&inbox_active, 16, 6).buf);
+    assert_no_colors("tiny notice", &render_frame(&inbox_active, 16, 6).buf);
 }

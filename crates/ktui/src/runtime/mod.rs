@@ -14,7 +14,7 @@ use krakozhia_protocol::temporal::ReviewWorkflowState;
 use krakozhia_protocol::temporal_client::{ReviewListScope, ReviewTemporalClient};
 use ktui::rex::{RexResumeToken, RexStatusReport};
 use ktui::state::{AnimClock, AppState, DetailState, ModalState, Route};
-use ktui::ui::{RenderCache, UiLayout, render_with_cache, warm_engine};
+use ktui::ui::{RenderCache, UiLayout, render_with_cache};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use tokio::signal::unix::{SignalKind, signal};
@@ -149,8 +149,6 @@ pub async fn run(
     initial_review_id: Option<String>,
     resume_token: Option<RexResumeToken>,
 ) -> Result<()> {
-    tokio::task::spawn_blocking(warm_engine);
-
     install_panic_hook();
     let _terminal_guard = TerminalGuard::enter()?;
     let backend = CrosstermBackend::new(io::stdout());
