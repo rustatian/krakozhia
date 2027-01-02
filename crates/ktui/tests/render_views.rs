@@ -269,20 +269,21 @@ struct TextPos {
     y: u16,
 }
 
-fn find_text_pos(buf: &Buffer, needle: &str) -> Option<TextPos> {
-    for y in 0..buf.area.height {
-        let mut line = String::new();
-        for x in 0..buf.area.width {
-            if let Some(cell) = buf.cell((x, y)) {
-                line.push_str(cell.symbol());
-            }
-        }
-        if let Some(byte_col) = line.find(needle) {
-            let x = line[..byte_col].chars().count() as u16;
-            return Some(TextPos { x, y });
+fn find_text_pos_on_row(buf: &Buffer, y: u16, needle: &str) -> Option<TextPos> {
+    let mut line = String::new();
+    for x in 0..buf.area.width {
+        if let Some(cell) = buf.cell((x, y)) {
+            line.push_str(cell.symbol());
         }
     }
-    None
+    line.find(needle).map(|byte_col| TextPos {
+        x: line[..byte_col].chars().count() as u16,
+        y,
+    })
+}
+
+fn find_text_pos(buf: &Buffer, needle: &str) -> Option<TextPos> {
+    (0..buf.area.height).find_map(|y| find_text_pos_on_row(buf, y, needle))
 }
 
 #[test]
@@ -964,19 +965,6 @@ fn assert_default_bg_and_ansi_only(label: &str, buf: &Buffer) {
             );
         }
     }
-}
-
-fn find_text_pos_on_row(buf: &Buffer, y: u16, needle: &str) -> Option<TextPos> {
-    let mut line = String::new();
-    for x in 0..buf.area.width {
-        if let Some(cell) = buf.cell((x, y)) {
-            line.push_str(cell.symbol());
-        }
-    }
-    line.find(needle).map(|byte_col| TextPos {
-        x: line[..byte_col].chars().count() as u16,
-        y,
-    })
 }
 
 fn assert_reversed_not_dark_gray_at(label: &str, buf: &Buffer, pos: TextPos, target: &str) {
