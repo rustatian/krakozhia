@@ -1,7 +1,7 @@
 use chrono::Utc;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::{Modifier, Style};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, List, ListItem, Padding, Paragraph};
 
@@ -9,11 +9,10 @@ use crate::state::{AppState, PhaseListLayout, PhaseNodeView, build_review_phase_
 use krakozhia_protocol::audit::{ReviewAuditNodeKind, ReviewAuditRunStatus, ReviewAuditStatus};
 
 use super::COMPACT_MAX_WIDTH;
-use super::theme::{
-    FG_ACCENT, FG_ERROR, FG_MUTED, FG_SUCCESS, FG_TEXT, FG_WARNING, audit_status_badge,
-    border_style, focused_border_style, list_scroll_offset, muted_style, render_scrolled_lines,
-    render_vertical_scrollbar, run_status_color, sanitize_terminal_text, selected_style,
-    single_line_excerpt, truncate_display_width, wrap_styled_lines,
+use super::style::{
+    audit_status_badge, bold_style, border_style, focused_border_style, list_scroll_offset,
+    muted_style, render_scrolled_lines, render_vertical_scrollbar, sanitize_terminal_text,
+    selected_style, single_line_excerpt, truncate_display_width, wrap_styled_lines,
 };
 
 enum PhaseDisplayRow<'a> {
@@ -230,7 +229,7 @@ pub(super) fn render_phases(frame: &mut Frame<'_>, area: Rect, state: &AppState)
             )),
             PhaseDisplayRow::Node { node_idx, node } => {
                 let is_selected = *node_idx == selected_idx;
-                let line = render_phase_node_row(node, inner.width, spinner, now_secs);
+                let line = render_phase_node_row(node, inner.width, spinner, now_secs, is_selected);
                 let style = if is_selected {
                     selected_style()
                 } else {
@@ -284,45 +283,37 @@ fn render_summary_line(
             &mut spans,
             &mut used_w,
             max_w,
-            Span::styled(
-                format!(" Audit: {} ", badge.label),
-                Style::new().fg(badge.color).add_modifier(Modifier::BOLD),
-            ),
+            Span::styled(format!(" Audit: {} ", badge.label), bold_style()),
         );
         push_bounded_span(
             &mut spans,
             &mut used_w,
             max_w,
-            Span::styled(
-                format!("done:{} ", layout.completed_runs),
-                Style::new().fg(FG_SUCCESS),
-            ),
+            Span::raw(format!("done:{} ", layout.completed_runs)),
         );
         push_bounded_span(
             &mut spans,
             &mut used_w,
             max_w,
-            Span::styled(
-                format!(
-                    "run:{}{} ",
-                    layout.running_runs,
-                    if layout.running_runs > 0 {
-                        format!(" {}", state.anim.spinner_char())
-                    } else {
-                        String::new()
-                    }
-                ),
-                Style::new().fg(FG_ACCENT),
-            ),
+            Span::raw(format!(
+                "run:{}{} ",
+                layout.running_runs,
+                if layout.running_runs > 0 {
+                    format!(" {}", state.anim.spinner_char())
+                } else {
+                    String::new()
+                }
+            )),
         );
         push_bounded_span(
             &mut spans,
             &mut used_w,
             max_w,
-            Span::styled(
-                format!("fail:{} ", layout.failed_runs),
-                Style::new().fg(FG_ERROR),
-            ),
+            if layout.failed_runs > 0 {
+                Span::styled(format!("fail:{} ", layout.failed_runs), bold_style())
+            } else {
+                Span::raw(format!("fail:{} ", layout.failed_runs))
+            },
         );
         push_bounded_span(
             &mut spans,
@@ -334,10 +325,7 @@ fn render_summary_line(
             &mut spans,
             &mut used_w,
             max_w,
-            Span::styled(
-                format!("queue:{} ", layout.queued_runs),
-                Style::new().fg(FG_WARNING),
-            ),
+            Span::raw(format!("queue:{} ", layout.queued_runs)),
         );
         if layout.cancelled_runs > 0 {
             push_bounded_span(
@@ -351,23 +339,17 @@ fn render_summary_line(
             &mut spans,
             &mut used_w,
             max_w,
-            Span::styled(
-                format!("findings:{} ", layout.raw_findings),
-                Style::new().fg(FG_TEXT),
-            ),
+            Span::raw(format!("findings:{} ", layout.raw_findings)),
         );
     } else {
-        let head = Span::styled(
-            format!("{} ", badge.label),
-            Style::new().fg(badge.color).add_modifier(Modifier::BOLD),
-        );
+        let head = Span::styled(format!("{} ", badge.label), bold_style());
         if head.width() <= max_w {
             used_w = head.width();
             spans.push(head);
         } else {
             spans.push(Span::styled(
                 truncate_display_width(badge.label, max_w),
-                Style::new().fg(badge.color).add_modifier(Modifier::BOLD),
+                bold_style(),
             ));
             used_w = max_w;
         }
@@ -376,10 +358,7 @@ fn render_summary_line(
                 &mut spans,
                 &mut used_w,
                 max_w,
-                Span::styled(
-                    format!("done:{} ", layout.completed_runs),
-                    Style::new().fg(FG_SUCCESS),
-                ),
+                Span::raw(format!("done:{} ", layout.completed_runs)),
             );
         }
         if layout.running_runs > 0 {
@@ -387,10 +366,11 @@ fn render_summary_line(
                 &mut spans,
                 &mut used_w,
                 max_w,
-                Span::styled(
-                    format!("run:{}{} ", layout.running_runs, state.anim.spinner_char()),
-                    Style::new().fg(FG_ACCENT),
-                ),
+                Span::raw(format!(
+                    "run:{}{} ",
+                    layout.running_runs,
+                    state.anim.spinner_char()
+                )),
             );
         }
         if layout.failed_runs > 0 {
@@ -398,10 +378,7 @@ fn render_summary_line(
                 &mut spans,
                 &mut used_w,
                 max_w,
-                Span::styled(
-                    format!("fail:{} ", layout.failed_runs),
-                    Style::new().fg(FG_ERROR),
-                ),
+                Span::styled(format!("fail:{} ", layout.failed_runs), bold_style()),
             );
         }
         if layout.skipped_runs > 0 {
@@ -417,10 +394,7 @@ fn render_summary_line(
                 &mut spans,
                 &mut used_w,
                 max_w,
-                Span::styled(
-                    format!("q:{} ", layout.queued_runs),
-                    Style::new().fg(FG_WARNING),
-                ),
+                Span::raw(format!("q:{} ", layout.queued_runs)),
             );
         }
         if layout.cancelled_runs > 0 {
@@ -436,10 +410,7 @@ fn render_summary_line(
                 &mut spans,
                 &mut used_w,
                 max_w,
-                Span::styled(
-                    format!("f:{} ", layout.raw_findings),
-                    Style::new().fg(FG_TEXT),
-                ),
+                Span::raw(format!("f:{} ", layout.raw_findings)),
             );
         }
     }
@@ -449,7 +420,7 @@ fn render_summary_line(
         if avail >= 8 {
             spans.push(Span::styled(
                 format!("| {}", single_line_excerpt(audit_error, avail)),
-                Style::new().fg(FG_ERROR).add_modifier(Modifier::BOLD),
+                bold_style(),
             ));
         }
     }
@@ -465,14 +436,10 @@ fn render_phase_header(
     findings: i32,
     width: u16,
 ) -> Line<'static> {
-    let color = if failed > 0 {
-        FG_ERROR
-    } else if done == total && total > 0 {
-        FG_SUCCESS
-    } else if running > 0 {
-        FG_ACCENT
+    let title_style = if failed > 0 || running > 0 || (done == total && total > 0) {
+        bold_style()
     } else {
-        FG_MUTED
+        muted_style()
     };
 
     let mut counts = vec![format!("{done}/{total}")];
@@ -496,10 +463,7 @@ fn render_phase_header(
 
     let mut spans = vec![
         Span::styled(prefix, border_style()),
-        Span::styled(
-            shown_title,
-            Style::new().fg(color).add_modifier(Modifier::BOLD),
-        ),
+        Span::styled(shown_title, title_style),
     ];
     if rule_w > 0 {
         spans.push(Span::raw(" "));
@@ -513,9 +477,23 @@ fn render_phase_node_row(
     width: u16,
     spinner: char,
     now_secs: i64,
+    is_selected: bool,
 ) -> Line<'static> {
     let max_w = usize::from(width);
-    let status_color = run_status_color(node.status);
+    let is_muted_status = matches!(
+        node.status,
+        ReviewAuditRunStatus::Skipped | ReviewAuditRunStatus::Cancelled
+    );
+    let status_style = if !is_selected && is_muted_status {
+        muted_style()
+    } else {
+        bold_style()
+    };
+    let meta_style = if is_selected {
+        Style::new()
+    } else {
+        muted_style()
+    };
     let glyph = node_status_glyph(node.status, spinner);
     let lead = format!(" {glyph} ");
     let lead_w = Span::raw(lead.as_str()).width();
@@ -523,10 +501,7 @@ fn render_phase_node_row(
     let show_findings = shows_finding_count(node);
     let elapsed = format_elapsed(node.started_at, node.finished_at, node.status, now_secs);
 
-    let mut spans = vec![Span::styled(
-        lead,
-        Style::new().fg(status_color).add_modifier(Modifier::BOLD),
-    )];
+    let mut spans = vec![Span::styled(lead, status_style)];
 
     if width >= 96 {
         let mut right_parts = Vec::new();
@@ -547,24 +522,18 @@ fn render_phase_node_row(
         let label_cap = content_budget.min(28);
         let label = truncate_display_width(&node.label, label_cap);
         let label_w = Span::raw(label.as_str()).width();
-        spans.push(Span::styled(
-            label,
-            Style::new().fg(status_color).add_modifier(Modifier::BOLD),
-        ));
+        spans.push(Span::styled(label, status_style));
         let mut used = label_w;
         if !badge_text.is_empty() {
             let badge_w = Span::raw(badge_text.as_str()).width();
             if used + 2 + badge_w <= content_budget {
-                let badge_color = if node.raw_finding_count > 0 {
-                    FG_WARNING
+                let badge_style = if node.raw_finding_count > 0 {
+                    bold_style()
                 } else {
-                    FG_SUCCESS
+                    meta_style
                 };
                 spans.push(Span::raw("  "));
-                spans.push(Span::styled(
-                    badge_text,
-                    Style::new().fg(badge_color).add_modifier(Modifier::BOLD),
-                ));
+                spans.push(Span::styled(badge_text, badge_style));
                 used += 2 + badge_w;
             }
         }
@@ -572,7 +541,7 @@ fn render_phase_node_row(
             let right_w = Span::raw(right_text.as_str()).width();
             if used + 2 + right_w <= content_budget {
                 spans.push(Span::raw("  "));
-                spans.push(Span::styled(right_text, muted_style()));
+                spans.push(Span::styled(right_text, meta_style));
                 used += 2 + right_w;
             }
         }
@@ -581,7 +550,7 @@ fn render_phase_node_row(
             if avail >= 8 {
                 spans.push(Span::styled(
                     format!(" · {}", single_line_excerpt(note, avail)),
-                    muted_style(),
+                    meta_style,
                 ));
             }
         }
@@ -602,19 +571,16 @@ fn render_phase_node_row(
         let label_budget = content_budget.saturating_sub(tail_w).min(24);
         let label = truncate_display_width(&node.label, label_budget);
         let label_w = Span::raw(label.as_str()).width();
-        spans.push(Span::styled(
-            label,
-            Style::new().fg(status_color).add_modifier(Modifier::BOLD),
-        ));
+        spans.push(Span::styled(label, status_style));
         let mut used = label_w;
         if !tail.is_empty() {
             spans.push(Span::raw("  "));
-            let badge_color = if show_findings && node.raw_finding_count > 0 {
-                FG_WARNING
+            let badge_style = if show_findings && node.raw_finding_count > 0 {
+                bold_style()
             } else {
-                FG_MUTED
+                meta_style
             };
-            spans.push(Span::styled(tail, Style::new().fg(badge_color)));
+            spans.push(Span::styled(tail, badge_style));
             used += tail_w;
         }
         let extra = node
@@ -625,10 +591,7 @@ fn render_phase_node_row(
             let avail = content_budget.saturating_sub(used + 2);
             if avail >= 12 {
                 spans.push(Span::raw("  "));
-                spans.push(Span::styled(
-                    single_line_excerpt(text, avail),
-                    muted_style(),
-                ));
+                spans.push(Span::styled(single_line_excerpt(text, avail), meta_style));
             }
         }
     } else {
@@ -652,18 +615,15 @@ fn render_phase_node_row(
         };
         let label = truncate_display_width(&node.label, label_budget);
         let label_w = Span::raw(label.as_str()).width();
-        spans.push(Span::styled(
-            label,
-            Style::new().fg(status_color).add_modifier(Modifier::BOLD),
-        ));
+        spans.push(Span::styled(label, status_style));
         if !suffix.is_empty() && label_w + suffix_w <= content_budget {
-            let badge_color = if show_findings && node.raw_finding_count > 0 {
-                FG_WARNING
+            let badge_style = if show_findings && node.raw_finding_count > 0 {
+                bold_style()
             } else {
-                FG_MUTED
+                meta_style
             };
             spans.push(Span::raw(" "));
-            spans.push(Span::styled(suffix, Style::new().fg(badge_color)));
+            spans.push(Span::styled(suffix, badge_style));
         }
     }
 
@@ -700,15 +660,12 @@ fn render_selected_bar(
             wrap_styled_lines(
                 vec![Line::from(Span::styled(
                     format!("Error: {}", sanitize_terminal_text(audit_error)),
-                    Style::new().fg(FG_ERROR).add_modifier(Modifier::BOLD),
+                    bold_style(),
                 ))],
                 inner.width,
             )
         } else {
-            vec![Line::from(Span::styled(
-                "No audit runs to display.",
-                Style::new().fg(FG_TEXT),
-            ))]
+            vec![Line::from("No audit runs to display.")]
         };
         render_scrolled_lines(frame, inner, &lines, 0);
         return;
@@ -753,7 +710,7 @@ fn render_selected_bar(
     let line2 = line2_parts.join(" | ");
     let wrapped_all = wrap_styled_lines(
         vec![
-            Line::from(Span::styled(line1.clone(), Style::new().fg(FG_TEXT))),
+            Line::from(line1.clone()),
             Line::from(Span::styled(line2.clone(), muted_style())),
         ],
         inner.width,
@@ -763,9 +720,9 @@ fn render_selected_bar(
         wrapped_all
     } else {
         let mut split_lines = Vec::with_capacity(inner_h);
-        split_lines.push(Line::from(Span::styled(
-            truncate_display_width(&line1, usize::from(inner.width)),
-            Style::new().fg(FG_TEXT),
+        split_lines.push(Line::from(truncate_display_width(
+            &line1,
+            usize::from(inner.width),
         )));
         split_lines.extend(wrap_styled_lines(
             vec![Line::from(Span::styled(line2, muted_style()))],

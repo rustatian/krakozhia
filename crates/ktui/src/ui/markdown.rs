@@ -1,14 +1,14 @@
 use std::borrow::Cow;
 
-use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_segmentation::UnicodeSegmentation;
 
-use super::highlight::{CodeCardSpec, infer_lang_label, render_code_card_sanitized};
-use super::theme::{
-    BG_PANEL, FG_ACCENT, FG_MUTED, FG_PURPLE, FG_SUCCESS, FG_TEXT, border_style, muted_style,
-    sanitize_lines, sanitize_terminal_text, single_line_excerpt,
+use super::code_card::{CodeCardSpec, infer_lang_label, render_code_card_sanitized};
+use super::style::{
+    bold_style, border_style, muted_style, sanitize_lines, sanitize_terminal_text,
+    single_line_excerpt,
 };
 
 struct ActiveLink {
@@ -97,12 +97,12 @@ impl TableBuffer {
             .join("─┼─");
         let mut out = Vec::new();
         if !self.headers.is_empty() {
-            let header_style = Style::new().fg(FG_TEXT).add_modifier(Modifier::BOLD);
+            let header_style = Style::new().add_modifier(Modifier::BOLD);
             push_wrapped_table_row(&mut out, &wrapped_headers, &widths, header_style);
             out.push(Line::from(Span::styled(sep.clone(), border_style())));
         }
 
-        let cell_style = Style::new().fg(FG_TEXT);
+        let cell_style = Style::default();
         for (idx, row_cols) in wrapped_rows.iter().enumerate() {
             if any_multiline && idx > 0 {
                 out.push(Line::from(Span::styled(sep.clone(), border_style())));
@@ -114,8 +114,8 @@ impl TableBuffer {
 
     fn render_stacked(self, col_count: usize, max_width: usize) -> Vec<Line<'static>> {
         let mut out = Vec::new();
-        let header_style = Style::new().fg(FG_TEXT).add_modifier(Modifier::BOLD);
-        let cell_style = Style::new().fg(FG_TEXT);
+        let header_style = Style::new().add_modifier(Modifier::BOLD);
+        let cell_style = Style::default();
         let divider_w = max_width.min(40);
         if self.rows.is_empty() {
             for col_idx in 0..col_count {
@@ -415,7 +415,7 @@ impl<'a> MarkdownRenderer<'a> {
             fallback_file_path,
             lines: Vec::new(),
             current: Vec::new(),
-            style_stack: vec![Style::new().fg(FG_TEXT)],
+            style_stack: vec![Style::default()],
             lists: Vec::new(),
             blockquote_depth: 0,
             code_block: None,
@@ -426,10 +426,7 @@ impl<'a> MarkdownRenderer<'a> {
     }
 
     fn current_style(&self) -> Style {
-        self.style_stack
-            .last()
-            .copied()
-            .unwrap_or_else(|| Style::new().fg(FG_TEXT))
+        self.style_stack.last().copied().unwrap_or_default()
     }
 
     fn push_style(&mut self, style: Style) {
@@ -457,8 +454,7 @@ impl<'a> MarkdownRenderer<'a> {
 
     fn push_quote_prefix(&mut self) {
         for _ in 0..self.blockquote_depth {
-            self.current
-                .push(Span::styled("│ ", Style::new().fg(FG_PURPLE)));
+            self.current.push(Span::styled("│ ", muted_style()));
         }
     }
 
@@ -479,12 +475,10 @@ impl<'a> MarkdownRenderer<'a> {
                     Some(index) => {
                         let marker = format!("{index}. ");
                         *index = index.saturating_add(1);
-                        self.current
-                            .push(Span::styled(marker, Style::new().fg(FG_ACCENT)));
+                        self.current.push(Span::styled(marker, muted_style()));
                     }
                     None => {
-                        self.current
-                            .push(Span::styled("• ", Style::new().fg(FG_ACCENT)));
+                        self.current.push(Span::styled("• ", muted_style()));
                     }
                 }
             }
@@ -544,8 +538,6 @@ impl<'a> MarkdownRenderer<'a> {
         let card_lines = render_code_card_sanitized(&CodeCardSpec {
             header: &inferred_header,
             code: &block.text,
-            lang_hint: block.lang_hint.as_deref(),
-            file_path: self.fallback_file_path,
             start_line: None,
             width: card_width,
         });
@@ -554,7 +546,7 @@ impl<'a> MarkdownRenderer<'a> {
                 card_line.spans.len() + self.blockquote_depth + usize::from(!self.lists.is_empty()),
             );
             for _ in 0..self.blockquote_depth {
-                spans.push(Span::styled("│ ", Style::new().fg(FG_PURPLE)));
+                spans.push(Span::styled("│ ", muted_style()));
             }
             if !self.lists.is_empty() {
                 spans.push(Span::raw("  ".repeat(self.lists.len())));
@@ -566,13 +558,9 @@ impl<'a> MarkdownRenderer<'a> {
 
     fn handle_start(&mut self, tag: Tag<'_>) {
         match tag {
-            Tag::Heading { level, .. } => {
+            Tag::Heading { .. } => {
                 self.push_blank_line_if_needed();
-                let color = match level {
-                    HeadingLevel::H1 | HeadingLevel::H2 => FG_ACCENT,
-                    _ => FG_TEXT,
-                };
-                self.push_style(Style::new().fg(color).add_modifier(Modifier::BOLD));
+                self.push_style(bold_style());
             }
             Tag::Paragraph => {
                 if !self.lists.is_empty() && !self.pending_list_prefix && !self.current.is_empty() {
@@ -634,11 +622,7 @@ impl<'a> MarkdownRenderer<'a> {
                     url: clean_url,
                     text: String::new(),
                 });
-                self.push_style(
-                    Style::new()
-                        .fg(FG_ACCENT)
-                        .add_modifier(Modifier::UNDERLINED),
-                );
+                self.push_style(Style::new().add_modifier(Modifier::UNDERLINED));
             }
             Tag::Table(_) => {
                 self.push_blank_line_if_needed();
@@ -777,7 +761,7 @@ pub(super) fn render_markdown_with_lang(
                 }
             }
             Event::Code(code) => {
-                renderer.push_text_span(&code, Style::new().fg(FG_ACCENT).bg(BG_PANEL));
+                renderer.push_text_span(&code, bold_style());
             }
             Event::SoftBreak | Event::HardBreak => {
                 if let Some(table) = renderer.table.as_mut() {
@@ -799,14 +783,12 @@ pub(super) fn render_markdown_with_lang(
                 if !indent.is_empty() {
                     renderer.current.push(Span::raw(indent));
                 }
-                let (marker, color) = if checked {
-                    ("[x] ", FG_SUCCESS)
+                let (marker, style) = if checked {
+                    ("[x] ", bold_style())
                 } else {
-                    ("[ ] ", FG_MUTED)
+                    ("[ ] ", muted_style())
                 };
-                renderer
-                    .current
-                    .push(Span::styled(marker, Style::new().fg(color)));
+                renderer.current.push(Span::styled(marker, style));
             }
             _ => {}
         }
@@ -902,7 +884,9 @@ mod tests {
             .flat_map(|l| l.spans.iter())
             .find(|s| s.content.as_ref() == "token")
             .expect("code span");
-        assert_eq!(code_span.style.bg, Some(BG_PANEL));
+        assert_eq!(code_span.style, bold_style());
+        assert_eq!(code_span.style.fg, None);
+        assert_eq!(code_span.style.bg, None);
     }
 
     #[test]
@@ -947,35 +931,19 @@ let x = 1;
     }
 
     #[test]
-    fn render_markdown_with_lang_highlights_fenced_and_fallback_blocks() {
-        use ratatui::style::Color;
-
-        let body_colors = |lines: &[Line<'_>]| -> std::collections::BTreeSet<(u8, u8, u8)> {
-            lines
-                .iter()
-                .skip(1)
-                .take(lines.len().saturating_sub(2))
-                .flat_map(|l| l.spans.iter())
-                .filter_map(|s| match (s.style.fg, s.style.bg) {
-                    (Some(Color::Rgb(r, g, b)), Some(BG_PANEL))
-                        if !s.content.trim().is_empty() && s.content.trim() != "│" =>
-                    {
-                        Some((r, g, b))
-                    }
-                    _ => None,
-                })
-                .collect()
+    fn render_markdown_with_lang_renders_fenced_and_fallback_code_cards_without_colors() {
+        let assert_plain = |lines: &[Line<'_>]| {
+            for span in lines.iter().flat_map(|l| l.spans.iter()) {
+                assert_eq!(span.style.fg, None, "unexpected fg on span {span:?}");
+                assert_eq!(span.style.bg, None, "unexpected bg on span {span:?}");
+            }
         };
 
         let tagged = render_markdown_with_lang("```go\nfunc f() int { return 1 }\n```", 50, None);
         let tagged_text = lines_text(&tagged);
         assert!(tagged_text.contains("╭─ go"), "{tagged_text}");
         assert!(tagged_text.contains("╰"), "{tagged_text}");
-        let tagged_colors = body_colors(&tagged);
-        assert!(
-            tagged_colors.len() >= 2,
-            "expected highlighted tagged Go code-body colors: {tagged_colors:?}"
-        );
+        assert_plain(&tagged);
 
         let untagged = render_markdown_with_lang(
             "```\nfunc g() int { return 2 }\n```",
@@ -984,11 +952,7 @@ let x = 1;
         );
         let untagged_text = lines_text(&untagged);
         assert!(untagged_text.contains("╭─ go"), "{untagged_text}");
-        let colors = body_colors(&untagged);
-        assert!(
-            colors.len() >= 2,
-            "expected highlighted fallback Go code-body colors: {colors:?}"
-        );
+        assert_plain(&untagged);
     }
 
     #[test]
@@ -1128,7 +1092,7 @@ let x = 1;
 | A | B |
 | --- | --- |
 | \u{200b} | ok |";
-        let lines = super::super::theme::wrap_styled_lines(render_markdown(md, 30), 30);
+        let lines = super::super::style::wrap_styled_lines(render_markdown(md, 30), 30);
         let sep_col = |needle: &str| {
             let row = lines
                 .iter()

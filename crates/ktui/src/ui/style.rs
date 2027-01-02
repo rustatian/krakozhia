@@ -1,84 +1,86 @@
 use ratatui::Frame;
 use ratatui::layout::{Margin, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Scrollbar, ScrollbarOrientation, ScrollbarState};
 use unicode_segmentation::UnicodeSegmentation;
 
-use krakozhia_protocol::audit::{ReviewAuditRunStatus, ReviewAuditStatus};
+use krakozhia_protocol::audit::ReviewAuditStatus;
 use krakozhia_protocol::finding::{
     FindingVerificationStatus, ReviewFindingHumanDecision, ReviewFindingSeverity,
 };
 use krakozhia_protocol::review::ReviewStatus;
 
-// Tokyo Night (night) palette from folke/tokyonight.nvim.
-const BG_SURFACE: Color = Color::Rgb(26, 27, 38); // bg #1a1b26
-pub(super) const BG_PANEL: Color = Color::Rgb(22, 22, 30); // bg_dark #16161e
-const BG_SELECTED: Color = Color::Rgb(40, 52, 87); // bg_visual #283457
-pub(super) const FG_TEXT: Color = Color::Rgb(192, 202, 245); // fg #c0caf5
-pub(super) const FG_MUTED: Color = Color::Rgb(115, 122, 162); // dark5 #737aa2
-pub(super) const FG_ACCENT: Color = Color::Rgb(122, 162, 247); // blue #7aa2f7
-pub(super) const FG_SUCCESS: Color = Color::Rgb(158, 206, 106); // green #9ece6a
-pub(super) const FG_WARNING: Color = Color::Rgb(224, 175, 104); // yellow #e0af68
-pub(super) const FG_ERROR: Color = Color::Rgb(247, 118, 142); // red #f7768e
-pub(super) const FG_PURPLE: Color = Color::Rgb(187, 154, 247); // magenta #bb9af7
-pub(super) const FG_BORDER: Color = Color::Rgb(65, 72, 104); // terminal_black #414868
-
 #[derive(Clone, Copy)]
 pub(super) struct Badge {
     pub(super) label: &'static str,
-    pub(super) color: Color,
+    muted: bool,
 }
 
 impl Badge {
-    pub(super) const fn new(label: &'static str, color: Color) -> Self {
-        Self { label, color }
+    pub(super) const fn new(label: &'static str) -> Self {
+        Self {
+            label,
+            muted: false,
+        }
+    }
+
+    pub(super) const fn muted(label: &'static str) -> Self {
+        Self { label, muted: true }
+    }
+
+    pub(super) const fn style(self, is_selected: bool) -> Style {
+        if self.muted && !is_selected {
+            muted_style()
+        } else {
+            Style::new()
+        }
     }
 
     pub(super) fn span(self) -> Span<'static> {
-        Span::styled(self.label, Style::new().fg(self.color))
+        self.selected_span(false)
     }
 
     pub(super) fn bold_span(self) -> Span<'static> {
+        self.selected_bold_span(false)
+    }
+
+    pub(super) fn selected_span(self, is_selected: bool) -> Span<'static> {
+        Span::styled(self.label, self.style(is_selected))
+    }
+
+    pub(super) fn selected_bold_span(self, is_selected: bool) -> Span<'static> {
         Span::styled(
             self.label,
-            Style::new().fg(self.color).add_modifier(Modifier::BOLD),
+            self.style(is_selected).add_modifier(Modifier::BOLD),
         )
     }
 }
 
-pub(super) const fn base_style() -> Style {
-    Style::new().fg(FG_TEXT).bg(BG_SURFACE)
-}
-
-pub(super) const fn panel_style() -> Style {
-    Style::new().bg(BG_PANEL).fg(FG_TEXT)
+pub(super) const fn bold_style() -> Style {
+    Style::new().add_modifier(Modifier::BOLD)
 }
 
 pub(super) const fn active_pill_style() -> Style {
     Style::new()
-        .fg(BG_PANEL)
-        .bg(FG_ACCENT)
+        .add_modifier(Modifier::REVERSED)
         .add_modifier(Modifier::BOLD)
 }
 
 pub(super) const fn muted_style() -> Style {
-    Style::new().fg(FG_MUTED)
+    Style::new().add_modifier(Modifier::DIM)
 }
 
 pub(super) const fn border_style() -> Style {
-    Style::new().fg(FG_BORDER)
+    muted_style()
 }
 
 pub(super) const fn focused_border_style() -> Style {
-    Style::new().fg(FG_ACCENT).add_modifier(Modifier::BOLD)
+    Style::new()
 }
 
 pub(super) const fn selected_style() -> Style {
-    Style::new()
-        .fg(FG_TEXT)
-        .bg(BG_SELECTED)
-        .add_modifier(Modifier::BOLD)
+    Style::new().add_modifier(Modifier::REVERSED)
 }
 
 pub(super) const fn bar_pad(width: u16) -> &'static str {
@@ -234,72 +236,62 @@ pub(super) fn single_line_excerpt(input: &str, max_chars: usize) -> String {
 
 pub(super) const fn review_status_badge(status: ReviewStatus) -> Badge {
     match status {
-        ReviewStatus::Open => Badge::new("OPEN", FG_ACCENT),
-        ReviewStatus::Approved => Badge::new("APPR", FG_SUCCESS),
+        ReviewStatus::Open => Badge::new("OPEN"),
+        ReviewStatus::Approved => Badge::new("APPR"),
     }
 }
 
 pub(super) const fn audit_status_badge(status: ReviewAuditStatus) -> Badge {
     match status {
-        ReviewAuditStatus::Reviewing => Badge::new("REVIEW", FG_ACCENT),
-        ReviewAuditStatus::AwaitingHuman => Badge::new("HUMAN", FG_WARNING),
-        ReviewAuditStatus::FixesApproved => Badge::new("FIXING", FG_PURPLE),
-        ReviewAuditStatus::Completed => Badge::new("DONE", FG_SUCCESS),
-        ReviewAuditStatus::Failed => Badge::new("FAILED", FG_ERROR),
-        ReviewAuditStatus::Cancelled => Badge::new("CANCEL", FG_MUTED),
-    }
-}
-
-pub(super) const fn run_status_color(status: ReviewAuditRunStatus) -> Color {
-    match status {
-        ReviewAuditRunStatus::Running => FG_ACCENT,
-        ReviewAuditRunStatus::Completed => FG_SUCCESS,
-        ReviewAuditRunStatus::Failed => FG_ERROR,
-        ReviewAuditRunStatus::Skipped | ReviewAuditRunStatus::Cancelled => FG_MUTED,
-        ReviewAuditRunStatus::Queued => FG_WARNING,
+        ReviewAuditStatus::Reviewing => Badge::new("REVIEW"),
+        ReviewAuditStatus::AwaitingHuman => Badge::new("HUMAN"),
+        ReviewAuditStatus::FixesApproved => Badge::new("FIXING"),
+        ReviewAuditStatus::Completed => Badge::new("DONE"),
+        ReviewAuditStatus::Failed => Badge::new("FAILED"),
+        ReviewAuditStatus::Cancelled => Badge::muted("CANCEL"),
     }
 }
 
 pub(super) const fn severity_badge(severity: ReviewFindingSeverity) -> Badge {
     match severity {
-        ReviewFindingSeverity::Critical => Badge::new("CRIT", FG_ERROR),
-        ReviewFindingSeverity::High => Badge::new("HIGH", FG_WARNING),
-        ReviewFindingSeverity::Medium => Badge::new("MED", FG_ACCENT),
-        ReviewFindingSeverity::Low => Badge::new("LOW", FG_MUTED),
+        ReviewFindingSeverity::Critical => Badge::new("CRIT"),
+        ReviewFindingSeverity::High => Badge::new("HIGH"),
+        ReviewFindingSeverity::Medium => Badge::new("MED"),
+        ReviewFindingSeverity::Low => Badge::muted("LOW"),
     }
 }
 
 pub(super) const fn verification_badge(status: FindingVerificationStatus) -> Badge {
     match status {
-        FindingVerificationStatus::Verified => Badge::new("VER", FG_SUCCESS),
-        FindingVerificationStatus::Unverified => Badge::new("UNVER", FG_WARNING),
+        FindingVerificationStatus::Verified => Badge::new("VER"),
+        FindingVerificationStatus::Unverified => Badge::new("UNVER"),
         FindingVerificationStatus::VerifierDismissed
-        | FindingVerificationStatus::HumanDismissed => Badge::new("DISM", FG_MUTED),
-        FindingVerificationStatus::Pending => Badge::new("PEND", FG_ACCENT),
+        | FindingVerificationStatus::HumanDismissed => Badge::muted("DISM"),
+        FindingVerificationStatus::Pending => Badge::new("PEND"),
     }
 }
 
 pub(super) const fn decision_badge(decision: ReviewFindingHumanDecision) -> Badge {
     match decision {
-        ReviewFindingHumanDecision::Approved => Badge::new("FIX", FG_SUCCESS),
-        ReviewFindingHumanDecision::Rejected => Badge::new("SKIP", FG_MUTED),
-        ReviewFindingHumanDecision::Pending => Badge::new("PEND", FG_WARNING),
+        ReviewFindingHumanDecision::Approved => Badge::new("FIX"),
+        ReviewFindingHumanDecision::Rejected => Badge::muted("SKIP"),
+        ReviewFindingHumanDecision::Pending => Badge::new("PEND"),
     }
 }
 
 pub(super) const fn compact_severity_badge(severity: ReviewFindingSeverity) -> Badge {
-    let color = severity_badge(severity).color;
+    let muted = severity_badge(severity).muted;
     let label = match severity {
         ReviewFindingSeverity::Critical => "C",
         ReviewFindingSeverity::High => "H",
         ReviewFindingSeverity::Medium => "M",
         ReviewFindingSeverity::Low => "L",
     };
-    Badge::new(label, color)
+    Badge { label, muted }
 }
 
 pub(super) const fn compact_verification_badge(status: FindingVerificationStatus) -> Badge {
-    let color = verification_badge(status).color;
+    let muted = verification_badge(status).muted;
     let label = match status {
         FindingVerificationStatus::Verified => "V",
         FindingVerificationStatus::Unverified => "U",
@@ -307,17 +299,17 @@ pub(super) const fn compact_verification_badge(status: FindingVerificationStatus
         | FindingVerificationStatus::HumanDismissed => "×",
         FindingVerificationStatus::Pending => "·",
     };
-    Badge::new(label, color)
+    Badge { label, muted }
 }
 
 pub(super) const fn compact_decision_badge(decision: ReviewFindingHumanDecision) -> Badge {
-    let color = decision_badge(decision).color;
+    let muted = decision_badge(decision).muted;
     let label = match decision {
         ReviewFindingHumanDecision::Approved => "F",
         ReviewFindingHumanDecision::Rejected => "S",
         ReviewFindingHumanDecision::Pending => "P",
     };
-    Badge::new(label, color)
+    Badge { label, muted }
 }
 
 /// Joins complete hint tokens that fit in `max_width`, truncating only if the first hint overflows.
@@ -681,7 +673,7 @@ pub(super) fn render_vertical_scrollbar(
         .track_symbol(Some("│"))
         .track_style(border_style())
         .thumb_symbol("█")
-        .thumb_style(Style::new().fg(FG_ACCENT));
+        .thumb_style(bold_style());
     frame.render_stateful_widget(scrollbar, scrollbar_area, &mut state);
 }
 
@@ -771,8 +763,8 @@ mod tests {
 
     #[test]
     fn wrap_styled_lines_streams_overflowing_multispan_word_preserving_styles() {
-        let red = Style::new().fg(FG_ERROR);
-        let blue = Style::new().fg(FG_ACCENT);
+        let red = bold_style();
+        let blue = Style::new().add_modifier(Modifier::ITALIC);
         let line = Line::from(vec![
             Span::styled("hi ", red),
             Span::styled("ABCDE", red),
@@ -1014,8 +1006,8 @@ mod tests {
             vec![format!("ok{}", "\u{200b}".repeat(4))]
         );
 
-        let red = Style::new().fg(FG_ERROR);
-        let blue = Style::new().fg(FG_ACCENT);
+        let red = bold_style();
+        let blue = Style::new().add_modifier(Modifier::ITALIC);
         let short_zw_spans: Vec<Span<'static>> = (0..40)
             .map(|i| Span::styled("\u{200b}", if i % 2 == 0 { red } else { blue }))
             .collect();

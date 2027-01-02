@@ -18,7 +18,7 @@ use ktui::ui::{UiLayout, render};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
-use ratatui::style::Modifier;
+use ratatui::style::{Color, Modifier};
 
 fn ts(secs: i64) -> DateTime<Utc> {
     DateTime::from_timestamp(secs, 0).expect("valid timestamp")
@@ -269,20 +269,21 @@ struct TextPos {
     y: u16,
 }
 
-fn find_text_pos(buf: &Buffer, needle: &str) -> Option<TextPos> {
-    for y in 0..buf.area.height {
-        let mut line = String::new();
-        for x in 0..buf.area.width {
-            if let Some(cell) = buf.cell((x, y)) {
-                line.push_str(cell.symbol());
-            }
-        }
-        if let Some(byte_col) = line.find(needle) {
-            let x = line[..byte_col].chars().count() as u16;
-            return Some(TextPos { x, y });
+fn find_text_pos_on_row(buf: &Buffer, y: u16, needle: &str) -> Option<TextPos> {
+    let mut line = String::new();
+    for x in 0..buf.area.width {
+        if let Some(cell) = buf.cell((x, y)) {
+            line.push_str(cell.symbol());
         }
     }
-    None
+    line.find(needle).map(|byte_col| TextPos {
+        x: line[..byte_col].chars().count() as u16,
+        y,
+    })
+}
+
+fn find_text_pos(buf: &Buffer, needle: &str) -> Option<TextPos> {
+    (0..buf.area.height).find_map(|y| find_text_pos_on_row(buf, y, needle))
 }
 
 #[test]
@@ -943,4 +944,255 @@ fn tiny_viewport_renders_resize_notice() {
         text_16x1.contains("Too small"),
         "expected compact resize notice at 16x1:\n{text_16x1}"
     );
+}
+
+fn assert_no_colors(label: &str, buf: &Buffer) {
+    for y in 0..buf.area.height {
+        for x in 0..buf.area.width {
+            let cell = buf.cell((x, y)).expect("cell in bounds");
+            assert_eq!(
+                cell.bg,
+                Color::Reset,
+                "{label}: cell ({x},{y}) {:?} has non-default bg {:?}",
+                cell.symbol(),
+                cell.bg
+            );
+            assert_eq!(
+                cell.fg,
+                Color::Reset,
+                "{label}: cell ({x},{y}) {:?} has non-default fg {:?}",
+                cell.symbol(),
+                cell.fg
+            );
+        }
+    }
+}
+
+fn assert_reversed_not_dim_at(label: &str, buf: &Buffer, pos: TextPos, target: &str) {
+    let width = target.chars().count() as u16;
+    for offset in 0..width {
+        let cell = buf.cell((pos.x + offset, pos.y)).expect("target cell");
+        assert!(
+            cell.modifier.contains(Modifier::REVERSED),
+            "{label}: target {target:?} cell ({},{}) {:?} is not REVERSED",
+            pos.x + offset,
+            pos.y,
+            cell.symbol()
+        );
+        assert!(
+            !cell.modifier.contains(Modifier::DIM),
+            "{label}: target {target:?} cell ({},{}) {:?} uses reversed DIM",
+            pos.x + offset,
+            pos.y,
+            cell.symbol()
+        );
+    }
+}
+
+fn assert_no_reversed_dim(label: &str, buf: &Buffer, row_y: u16, targets: &[&str]) {
+    for target in targets {
+        let pos = find_text_pos_on_row(buf, row_y, target).unwrap_or_else(|| {
+            panic!(
+                "{label}: missing target {target:?} on row {row_y}:\n{}",
+                buffer_text(buf)
+            )
+        });
+        assert_reversed_not_dim_at(label, buf, pos, target);
+    }
+    for y in 0..buf.area.height {
+        for x in 0..buf.area.width {
+            let cell = buf.cell((x, y)).expect("cell in bounds");
+            if cell.modifier.contains(Modifier::REVERSED) {
+                assert!(
+                    !cell.modifier.contains(Modifier::DIM),
+                    "{label}: cell ({x},{y}) {:?} uses reversed DIM",
+                    cell.symbol()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn selected_muted_rows_clear_dim_under_reversed() {
+    let mut inbox = sample_inbox_state();
+    inbox.inbox.selected_index = 1;
+    let inbox_no_audit = render_frame(&inbox, 120, 24).buf;
+    let rev2_row = find_text_pos(&inbox_no_audit, "Refactor auth middleware")
+        .expect("missing rev_2 row")
+        .y;
+    let audit_col = find_text_pos(&inbox_no_audit, "Audit")
+        .expect("missing Audit header")
+        .x;
+    let dash_cell = inbox_no_audit
+        .cell((audit_col, rev2_row))
+        .expect("audit cell");
+    assert_eq!(dash_cell.symbol(), "-", "expected '-' in Audit column");
+    assert_reversed_not_dim_at(
+        "inbox no audit",
+        &inbox_no_audit,
+        TextPos {
+            x: audit_col,
+            y: rev2_row,
+        },
+        "-",
+    );
+    assert_no_reversed_dim("inbox no audit", &inbox_no_audit, rev2_row, &[]);
+
+    inbox.inbox.reviews[1].audit_summary = Some(ReviewAuditSummary {
+        audit_id: "aud_2".to_string(),
+        revision: 1,
+        status: ReviewAuditStatus::Cancelled,
+        ..Default::default()
+    });
+    let inbox_cancelled = render_frame(&inbox, 120, 24).buf;
+    let cancelled_row = find_text_pos(&inbox_cancelled, "Refactor auth middleware")
+        .expect("missing cancelled rev_2 row")
+        .y;
+    assert_no_reversed_dim(
+        "inbox cancelled",
+        &inbox_cancelled,
+        cancelled_row,
+        &["CANCEL"],
+    );
+
+    let inbox_compact = render_frame(&inbox, 36, 18).buf;
+    let compact_line1 = find_text_pos(&inbox_compact, "Refactor auth middleware")
+        .expect("missing compact rev_2 row")
+        .y;
+    assert_no_reversed_dim(
+        "inbox compact cancelled",
+        &inbox_compact,
+        compact_line1 + 1,
+        &["CANCEL"],
+    );
+
+    let mut phases = sample_detail_state();
+    phases
+        .detail
+        .as_mut()
+        .expect("phases detail")
+        .selected_phase_node_index = 2;
+    let phases_buf = render_frame(&phases, 120, 24).buf;
+    let perf_row = find_text_pos(&phases_buf, "Perf")
+        .expect("missing skipped Perf row")
+        .y;
+    assert_no_reversed_dim("phases skipped", &phases_buf, perf_row, &["⊘", "Perf"]);
+
+    phases
+        .detail
+        .as_mut()
+        .expect("phases detail")
+        .selected_phase_node_index = 0;
+    for (label, w, h, targets) in [
+        ("phases planner wide", 120, 24, &["gemini-flash", "7s"][..]),
+        ("phases planner medium", 76, 24, &["7s", "gemini-flash"][..]),
+        ("phases planner narrow", 36, 18, &["7s"][..]),
+    ] {
+        let buf = render_frame(&phases, w, h).buf;
+        let planner_row = find_text_pos(&buf, "✓ Planner")
+            .unwrap_or_else(|| panic!("{label}: missing Planner row:\n{}", buffer_text(&buf)))
+            .y;
+        assert_no_reversed_dim(label, &buf, planner_row, targets);
+    }
+
+    let mut findings = sample_detail_state();
+    let detail = findings.detail.as_mut().expect("findings detail");
+    detail.select_tab(DetailTab::Findings);
+    detail.show_hidden_findings = true;
+    detail.selected_finding_index = 1;
+    let audit = detail
+        .detail
+        .as_mut()
+        .expect("review detail")
+        .latest_audit
+        .as_mut()
+        .expect("latest audit");
+    audit.findings[1].severity = ReviewFindingSeverity::Low;
+    audit.findings[1].human_decision = ReviewFindingHumanDecision::Rejected;
+
+    let findings_buf = render_frame(&findings, 140, 24).buf;
+    let dup_row = find_text_pos(&findings_buf, "Duplicate token warning [DUP]")
+        .expect("missing finding #12 list row")
+        .y;
+    assert_no_reversed_dim(
+        "findings low dismissed",
+        &findings_buf,
+        dup_row,
+        &["LOW", "DISM", "[SKIP]"],
+    );
+
+    let findings_compact = render_frame(&findings, 36, 18).buf;
+    let compact_dup_row = find_text_pos(&findings_compact, "Duplicate token warning")
+        .expect("missing compact finding #12 row")
+        .y;
+    assert_no_reversed_dim(
+        "findings compact low dismissed",
+        &findings_compact,
+        compact_dup_row,
+        &["L×S"],
+    );
+}
+
+#[test]
+fn views_use_terminal_default_colors_only() {
+    let inbox_active = sample_inbox_state();
+    assert_no_colors("inbox active", &render_frame(&inbox_active, 120, 24).buf);
+    assert_no_colors("inbox compact", &render_frame(&inbox_active, 36, 18).buf);
+
+    let mut inbox_all = sample_inbox_state();
+    inbox_all.inbox.set_status_filter(InboxStatusFilter::All);
+    assert_no_colors("inbox all", &render_frame(&inbox_all, 120, 24).buf);
+
+    let phases = sample_detail_state();
+    assert_no_colors("detail phases", &render_frame(&phases, 140, 40).buf);
+
+    let mut findings = sample_detail_state();
+    if let Some(detail) = findings.detail.as_mut() {
+        detail.select_tab(DetailTab::Findings);
+        detail.findings_pane = FindingsPane::Detail;
+        detail.show_hidden_findings = true;
+    }
+    assert_no_colors("detail findings", &render_frame(&findings, 140, 40).buf);
+
+    let mut overview = sample_detail_state();
+    if let Some(detail) = overview.detail.as_mut() {
+        detail.select_tab(DetailTab::Overview);
+    }
+    assert_no_colors("detail overview", &render_frame(&overview, 120, 24).buf);
+
+    let modals = [
+        ("modal help", ModalState::Help { scroll: 0 }),
+        (
+            "modal search",
+            ModalState::Search {
+                query: "auth".to_string(),
+            },
+        ),
+        (
+            "modal send queue",
+            ModalState::ConfirmSendQueue(Box::new(ConfirmSendQueueModal {
+                review_id: "rev_1".to_string(),
+                audit_id: "aud_1".to_string(),
+                finding_ids: vec![1, 2],
+                unverified_count: 1,
+            })),
+        ),
+        (
+            "modal dismiss finding",
+            ModalState::ConfirmDismissFinding(Box::new(ConfirmDismissFindingModal {
+                review_id: "rev_1".to_string(),
+                audit_id: "aud_1".to_string(),
+                finding_id: 11,
+                finding_title: "Missing empty token guard".to_string(),
+            })),
+        ),
+    ];
+    for (label, modal) in modals {
+        let mut state = sample_detail_state();
+        state.modal = Some(modal);
+        assert_no_colors(label, &render_frame(&state, 90, 24).buf);
+    }
+
+    assert_no_colors("tiny notice", &render_frame(&inbox_active, 16, 6).buf);
 }

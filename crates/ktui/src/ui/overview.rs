@@ -3,17 +3,15 @@ use std::hash::{Hash, Hasher};
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Padding, Paragraph};
 
 use crate::state::AppState;
 
 use super::markdown::render_markdown;
-use super::theme::{
-    BG_PANEL, FG_ACCENT, FG_MUTED, FG_WARNING, border_style, muted_style, render_scrolled_lines,
-    render_vertical_scrollbar, sanitize_terminal_text, scroll_title_suffix, truncate_chars,
-    wrap_styled_lines,
+use super::style::{
+    bold_style, border_style, muted_style, render_scrolled_lines, render_vertical_scrollbar,
+    sanitize_terminal_text, scroll_title_suffix, truncate_chars, wrap_styled_lines,
 };
 use super::{COMPACT_MAX_WIDTH, RenderCache};
 
@@ -78,10 +76,7 @@ pub(super) fn render_overview(
         || {
             let mut lines = Vec::new();
             if !detail_state.warnings.is_empty() {
-                lines.push(Line::from(Span::styled(
-                    "Warnings",
-                    Style::new().fg(FG_WARNING).add_modifier(Modifier::BOLD),
-                )));
+                lines.push(Line::from(Span::styled("Warnings", bold_style())));
                 for warning in &detail_state.warnings {
                     let single_line = warning
                         .lines()
@@ -90,25 +85,16 @@ pub(super) fn render_overview(
                         .collect::<Vec<_>>()
                         .join(" ");
                     let clean = sanitize_terminal_text(&single_line);
-                    lines.push(Line::from(Span::styled(
-                        format!("- {clean}"),
-                        Style::new().fg(FG_WARNING),
-                    )));
+                    lines.push(Line::from(format!("- {clean}")));
                 }
                 lines.push(Line::default());
             }
             if !rev.step_summary_md.trim().is_empty() {
-                lines.push(Line::from(Span::styled(
-                    "Step Summary",
-                    Style::new().fg(FG_ACCENT).add_modifier(Modifier::BOLD),
-                )));
+                lines.push(Line::from(Span::styled("Step Summary", bold_style())));
                 lines.extend(render_markdown(&rev.step_summary_md, inner.width));
                 lines.push(Line::default());
             }
-            lines.push(Line::from(Span::styled(
-                "Revision Summary",
-                Style::new().fg(FG_ACCENT).add_modifier(Modifier::BOLD),
-            )));
+            lines.push(Line::from(Span::styled("Revision Summary", bold_style())));
             if rev.summary_md.trim().is_empty() {
                 lines.push(Line::from(Span::styled(
                     "No summary provided.",
@@ -133,7 +119,7 @@ pub(super) fn render_overview(
             " j/k/PgUp/PgDn:Scroll",
             outer[1].width as usize,
         ))
-        .style(Style::new().bg(BG_PANEL).fg(FG_MUTED)),
+        .style(muted_style()),
         outer[1],
     );
 }

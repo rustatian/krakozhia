@@ -4,7 +4,7 @@ use std::hash::{Hash, Hasher};
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, List, ListItem, Padding, Paragraph, Wrap};
 
@@ -17,14 +17,14 @@ use krakozhia_protocol::finding::{
     FindingVerificationStatus, ReviewFinding, ReviewFindingCategory, ReviewFindingHumanDecision,
 };
 
-use super::highlight::{CodeCardSpec, render_code_card};
+use super::code_card::{CodeCardSpec, render_code_card};
 use super::markdown::{markdown_plain_excerpt, render_markdown_with_lang};
-use super::theme::{
-    BG_PANEL, Badge, FG_ACCENT, FG_PURPLE, FG_SUCCESS, FG_TEXT, FG_WARNING, active_pill_style,
-    border_style, compact_decision_badge, compact_severity_badge, compact_verification_badge,
-    decision_badge, focused_border_style, join_fitting_hints, list_scroll_offset, muted_style,
-    render_scrolled_lines, render_vertical_scrollbar, sanitize_terminal_text, scroll_title_suffix,
-    selected_style, severity_badge, truncate_display_width, verification_badge, wrap_styled_lines,
+use super::style::{
+    Badge, active_pill_style, bold_style, border_style, compact_decision_badge,
+    compact_severity_badge, compact_verification_badge, decision_badge, focused_border_style,
+    join_fitting_hints, list_scroll_offset, muted_style, render_scrolled_lines,
+    render_vertical_scrollbar, sanitize_terminal_text, scroll_title_suffix, selected_style,
+    severity_badge, truncate_display_width, verification_badge, wrap_styled_lines,
 };
 use super::{COMPACT_MAX_HEIGHT, COMPACT_MAX_WIDTH, RenderCache, WIDE_MIN_WIDTH};
 
@@ -281,7 +281,7 @@ fn render_summary_strip(
         right_controls.push(Span::styled("[c:clear]", muted_style()));
         right_controls.push(Span::raw(" "));
     }
-    right_controls.push(Span::styled(hidden_label, Style::new().fg(FG_PURPLE)));
+    right_controls.push(Span::styled(hidden_label, muted_style()));
     let right_w: usize = right_controls.iter().map(Span::width).sum();
     let left_budget = max_w.saturating_sub(right_w + usize::from(max_w > right_w));
 
@@ -326,7 +326,7 @@ fn render_summary_strip(
         }
         let span = Span::styled(
             format!(" {}:{count} ", sanitize_terminal_text(node)),
-            Style::new().fg(FG_ACCENT),
+            Style::new(),
         );
         if !try_push(&mut pills, &mut used_w, span, 1) {
             break;
@@ -342,10 +342,7 @@ fn render_summary_strip(
     pills.extend(right_controls);
 
     if area.height == 1 {
-        frame.render_widget(
-            Paragraph::new(Line::from(pills)).style(Style::new().bg(BG_PANEL)),
-            area,
-        );
+        frame.render_widget(Paragraph::new(Line::from(pills)), area);
         return;
     }
 
@@ -355,11 +352,8 @@ fn render_summary_strip(
     } else {
         markdown_plain_excerpt(summary_md, area.width.saturating_sub(2) as usize)
     };
-    let text = vec![
-        Line::from(Span::styled(summary, Style::new().fg(FG_TEXT))),
-        Line::from(pills),
-    ];
-    frame.render_widget(Paragraph::new(text).style(Style::new().bg(BG_PANEL)), area);
+    let text = vec![Line::from(summary), Line::from(pills)];
+    frame.render_widget(Paragraph::new(text), area);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -414,33 +408,37 @@ fn render_findings_list(
         .skip(scroll)
         .take(max_visible.max(1))
         .map(|(idx, finding)| {
-            let style = if idx == selected {
+            let is_selected = idx == selected;
+            let style = if is_selected {
                 selected_style()
             } else {
                 Style::default()
             };
             let mut spans = if use_compact_badges {
                 let mut s = vec![
-                    compact_severity_badge(finding.severity).bold_span(),
-                    compact_verification_badge(finding.verification_status).span(),
+                    compact_severity_badge(finding.severity).selected_bold_span(is_selected),
+                    compact_verification_badge(finding.verification_status)
+                        .selected_span(is_selected),
                 ];
                 if finding.human_decision != ReviewFindingHumanDecision::Pending {
-                    s.push(compact_decision_badge(finding.human_decision).span());
+                    s.push(
+                        compact_decision_badge(finding.human_decision).selected_span(is_selected),
+                    );
                 }
                 s.push(Span::raw(" "));
                 s
             } else {
                 let mut s = vec![
-                    severity_badge(finding.severity).bold_span(),
+                    severity_badge(finding.severity).selected_bold_span(is_selected),
                     Span::raw(" "),
-                    verification_badge(finding.verification_status).span(),
+                    verification_badge(finding.verification_status).selected_span(is_selected),
                     Span::raw(" "),
                 ];
                 if finding.human_decision != ReviewFindingHumanDecision::Pending {
                     let dec = decision_badge(finding.human_decision);
                     s.push(Span::styled(
                         format!("[{}] ", dec.label),
-                        Style::new().fg(dec.color),
+                        dec.style(is_selected),
                     ));
                 }
                 s
@@ -467,38 +465,35 @@ fn render_findings_list(
     frame.render_widget(List::new(items).block(block), area);
 }
 
-fn section_rule(title: &'static str, color: Color, width: u16) -> Line<'static> {
+fn section_rule(title: &'static str, width: u16) -> Line<'static> {
     let prefix_w = 5 + Span::raw(title).width() + 1;
     let fill_w = usize::from(width).saturating_sub(prefix_w);
     Line::from(vec![
         Span::styled("── ", border_style()),
-        Span::styled("▍ ", Style::new().fg(color)),
-        Span::styled(title, Style::new().fg(color).add_modifier(Modifier::BOLD)),
+        Span::styled("▍ ", bold_style()),
+        Span::styled(title, bold_style()),
         Span::styled(format!(" {}", "─".repeat(fill_w)), border_style()),
     ])
 }
 
 const fn readable_verification_badge(status: FindingVerificationStatus) -> Badge {
-    let color = verification_badge(status).color;
-    let label = match status {
-        FindingVerificationStatus::Verified => "VERIFIED",
-        FindingVerificationStatus::Unverified => "UNVERIFIED",
-        FindingVerificationStatus::VerifierDismissed => "VERIFIER DISMISSED",
-        FindingVerificationStatus::HumanDismissed => "HUMAN DISMISSED",
-        FindingVerificationStatus::Pending => "PENDING",
-    };
-    Badge::new(label, color)
+    match status {
+        FindingVerificationStatus::Verified => Badge::new("VERIFIED"),
+        FindingVerificationStatus::Unverified => Badge::new("UNVERIFIED"),
+        FindingVerificationStatus::VerifierDismissed => Badge::muted("VERIFIER DISMISSED"),
+        FindingVerificationStatus::HumanDismissed => Badge::muted("HUMAN DISMISSED"),
+        FindingVerificationStatus::Pending => Badge::new("PENDING"),
+    }
 }
 
 const fn readable_decision_badge(
     decision: ReviewFindingHumanDecision,
     audit_sent: bool,
 ) -> Option<Badge> {
-    let color = decision_badge(decision).color;
     match decision {
-        ReviewFindingHumanDecision::Approved if audit_sent => Some(Badge::new("FIX SENT", color)),
-        ReviewFindingHumanDecision::Approved => Some(Badge::new("FIX QUEUED", color)),
-        ReviewFindingHumanDecision::Rejected => Some(Badge::new("SKIPPED", color)),
+        ReviewFindingHumanDecision::Approved if audit_sent => Some(Badge::new("FIX SENT")),
+        ReviewFindingHumanDecision::Approved => Some(Badge::new("FIX QUEUED")),
+        ReviewFindingHumanDecision::Rejected => Some(Badge::muted("SKIPPED")),
         ReviewFindingHumanDecision::Pending => None,
     }
 }
@@ -549,16 +544,10 @@ fn build_finding_detail_lines(
     };
     let mut loc_spans = vec![
         Span::styled("Location  ", muted_style()),
-        Span::styled(
-            loc.clone(),
-            Style::new().fg(FG_ACCENT).add_modifier(Modifier::BOLD),
-        ),
+        Span::styled(loc.clone(), bold_style()),
     ];
     if finding.anchor_verified == Some(false) {
-        loc_spans.push(Span::styled(
-            " [unverified]",
-            Style::new().fg(FG_WARNING).add_modifier(Modifier::BOLD),
-        ));
+        loc_spans.push(Span::styled(" [unverified]", bold_style()));
     }
 
     let mut found_by = BTreeSet::new();
@@ -576,10 +565,7 @@ fn build_finding_detail_lines(
     }
     let mut prov_spans = vec![
         Span::styled("Found by  ", muted_style()),
-        Span::styled(
-            found_by.into_iter().collect::<Vec<_>>().join(", "),
-            Style::new().fg(FG_TEXT),
-        ),
+        Span::raw(found_by.into_iter().collect::<Vec<_>>().join(", ")),
     ];
     if finding.duplicate_of_id.is_some() {
         prov_spans.push(Span::styled("  [duplicate]", muted_style()));
@@ -587,7 +573,7 @@ fn build_finding_detail_lines(
     if finding.fixed_in_revision > 0 {
         prov_spans.push(Span::styled(
             format!("  fixed:r{}", finding.fixed_in_revision),
-            Style::new().fg(FG_SUCCESS),
+            muted_style(),
         ));
     }
 
@@ -595,7 +581,7 @@ fn build_finding_detail_lines(
     let mut lines = vec![
         Line::from(Span::styled(
             sanitize_terminal_text(&finding.title),
-            Style::new().fg(FG_TEXT).add_modifier(Modifier::BOLD),
+            bold_style(),
         )),
         Line::from(badge_spans),
         Line::from(loc_spans),
@@ -605,14 +591,13 @@ fn build_finding_detail_lines(
 
     let fallback_path =
         (!finding.file_path.trim().is_empty()).then_some(finding.file_path.as_str());
-    let push_md_section =
-        |lines: &mut Vec<Line<'static>>, title: &'static str, color: Color, md: &str| {
-            if !md.trim().is_empty() {
-                lines.push(Line::default());
-                lines.push(section_rule(title, color, width));
-                lines.extend(render_markdown_with_lang(md, width, fallback_path));
-            }
-        };
+    let push_md_section = |lines: &mut Vec<Line<'static>>, title: &'static str, md: &str| {
+        if !md.trim().is_empty() {
+            lines.push(Line::default());
+            lines.push(section_rule(title, width));
+            lines.extend(render_markdown_with_lang(md, width, fallback_path));
+        }
+    };
 
     if !finding.body_md.trim().is_empty() {
         lines.push(Line::default());
@@ -633,22 +618,15 @@ fn build_finding_detail_lines(
         lines.extend(render_code_card(&CodeCardSpec {
             header: &code_header,
             code: &finding.code_snippet,
-            lang_hint: None,
-            file_path: fallback_path,
             start_line,
             width,
         }));
     }
-    push_md_section(&mut lines, "Trigger", FG_WARNING, &finding.trigger_md);
-    push_md_section(
-        &mut lines,
-        "Suggested Fix",
-        FG_SUCCESS,
-        &finding.suggested_fix_md,
-    );
+    push_md_section(&mut lines, "Trigger", &finding.trigger_md);
+    push_md_section(&mut lines, "Suggested Fix", &finding.suggested_fix_md);
     if !finding.references.is_empty() {
         lines.push(Line::default());
-        lines.push(section_rule("References", FG_ACCENT, width));
+        lines.push(section_rule("References", width));
         for r in &finding.references {
             let ref_path = sanitize_terminal_text(&r.file_path);
             let ref_loc = match (r.start_line, r.end_line) {
@@ -664,15 +642,10 @@ fn build_finding_detail_lines(
                     sanitize_terminal_text(r.symbol.trim())
                 )
             };
-            lines.push(Line::from(Span::styled(label, Style::new().fg(FG_ACCENT))));
+            lines.push(Line::from(label));
         }
     }
-    push_md_section(
-        &mut lines,
-        "Verifier Note",
-        FG_PURPLE,
-        &finding.verifier_note,
-    );
+    push_md_section(&mut lines, "Verifier Note", &finding.verifier_note);
 
     wrap_styled_lines(lines, width)
 }
@@ -810,27 +783,21 @@ fn render_queue_bar(
         } else {
             format!(" Actionable: {} ", counts.total)
         },
-        Style::new().fg(FG_TEXT).add_modifier(Modifier::BOLD),
+        bold_style(),
     )];
     if counts.verified > 0 {
-        line1_spans.push(Span::styled(
-            if compact {
-                format!("v:{} ", counts.verified)
-            } else {
-                format!("ver:{} ", counts.verified)
-            },
-            Style::new().fg(FG_SUCCESS),
-        ));
+        line1_spans.push(Span::raw(if compact {
+            format!("v:{} ", counts.verified)
+        } else {
+            format!("ver:{} ", counts.verified)
+        }));
     }
     if counts.unverified > 0 {
-        line1_spans.push(Span::styled(
-            if compact {
-                format!("u:{} ", counts.unverified)
-            } else {
-                format!("unver:{} ", counts.unverified)
-            },
-            Style::new().fg(FG_WARNING),
-        ));
+        line1_spans.push(Span::raw(if compact {
+            format!("u:{} ", counts.unverified)
+        } else {
+            format!("unver:{} ", counts.unverified)
+        }));
     }
     line1_spans.push(Span::styled(format!("({mode_note})"), muted_style()));
     let max_w = usize::from(area.width);
@@ -873,19 +840,13 @@ fn render_queue_bar(
                 bounded_line1.push(Span::styled(joined, muted_style()));
             }
         }
-        frame.render_widget(
-            Paragraph::new(Line::from(bounded_line1)).style(Style::new().bg(BG_PANEL)),
-            area,
-        );
+        frame.render_widget(Paragraph::new(Line::from(bounded_line1)), area);
         return;
     }
 
     let joined_hints = join_fitting_hints(hints, "  ", max_w.saturating_sub(1));
     let line2 = Line::from(Span::styled(format!(" {joined_hints}"), muted_style()));
-    frame.render_widget(
-        Paragraph::new(vec![Line::from(bounded_line1), line2]).style(Style::new().bg(BG_PANEL)),
-        area,
-    );
+    frame.render_widget(Paragraph::new(vec![Line::from(bounded_line1), line2]), area);
 }
 
 #[cfg(test)]

@@ -1,6 +1,6 @@
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::{Modifier, Style};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Padding, Paragraph, Row, Table, Wrap};
 
@@ -10,11 +10,11 @@ use crate::state::{
 use krakozhia_protocol::review::{ReviewStatus, ReviewSummary};
 
 use super::LayoutTier;
-use super::theme::{
-    FG_ACCENT, FG_MUTED, FG_SUCCESS, FG_WARNING, active_pill_style, audit_status_badge, bar_pad,
-    border_style, focused_border_style, list_scroll_offset, muted_style, panel_style,
-    render_vertical_scrollbar, review_status_badge, sanitize_terminal_text, selected_style,
-    truncate_display_width, truncate_sanitized_display_width,
+use super::style::{
+    active_pill_style, audit_status_badge, bar_pad, bold_style, border_style, focused_border_style,
+    list_scroll_offset, muted_style, render_vertical_scrollbar, review_status_badge,
+    sanitize_terminal_text, selected_style, truncate_display_width,
+    truncate_sanitized_display_width,
 };
 
 pub(super) fn render_inbox(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
@@ -51,10 +51,7 @@ fn render_top_bar(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     } else {
         format!("{pad}Krakozhia ")
     };
-    let title_span = Span::styled(
-        truncate_display_width(&title_text, max_w),
-        Style::new().fg(FG_ACCENT).add_modifier(Modifier::BOLD),
-    );
+    let title_span = Span::styled(truncate_display_width(&title_text, max_w), bold_style());
     used_w += title_span.width();
     spans.push(title_span);
 
@@ -90,11 +87,11 @@ fn render_top_bar(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
             if state.inbox.search_query.is_empty() {
                 muted_style()
             } else {
-                Style::new().fg(FG_WARNING).add_modifier(Modifier::BOLD)
+                bold_style()
             },
         ));
     }
-    frame.render_widget(Paragraph::new(Line::from(spans)).style(panel_style()), area);
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
 fn render_status_tabs(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
@@ -109,7 +106,7 @@ fn render_status_tabs(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         let style = if state.inbox.status_filter == *filter {
             active_pill_style()
         } else {
-            Style::new().fg(FG_MUTED)
+            muted_style()
         };
         let raw_label = if use_full {
             filter.label()
@@ -132,9 +129,16 @@ fn render_status_tabs(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     frame.render_widget(Paragraph::new(Line::from(spans)).block(block), area);
 }
 
-fn audit_cell<'a>(summary: &ReviewSummary, state: &AppState) -> Span<'a> {
+fn audit_cell<'a>(summary: &ReviewSummary, state: &AppState, is_selected: bool) -> Span<'a> {
     let Some(audit) = summary.audit_summary.as_ref() else {
-        return Span::styled("-", muted_style());
+        return Span::styled(
+            "-",
+            if is_selected {
+                Style::default()
+            } else {
+                muted_style()
+            },
+        );
     };
     if !summary.review.status.is_closed() && is_blocking_audit_status(audit.status) {
         let progress = if audit.total_reviewers > 0 {
@@ -147,9 +151,56 @@ fn audit_cell<'a>(summary: &ReviewSummary, state: &AppState) -> Span<'a> {
         } else {
             state.anim.spinner_char().to_string()
         };
-        return Span::styled(progress, Style::new().fg(FG_ACCENT));
+        return Span::raw(progress);
     }
-    audit_status_badge(audit.status).span()
+    audit_status_badge(audit.status).selected_span(is_selected)
+}
+
+#[derive(Clone, Copy)]
+enum ReviewRowStyle {
+    Selected,
+    DimApproved,
+    Normal,
+}
+
+impl ReviewRowStyle {
+    const fn new(is_approved: bool, is_selected: bool) -> Self {
+        match (is_selected, is_approved) {
+            (true, _) => Self::Selected,
+            (false, true) => Self::DimApproved,
+            (false, false) => Self::Normal,
+        }
+    }
+
+    const fn row(self) -> Style {
+        match self {
+            Self::Selected => selected_style(),
+            Self::DimApproved => muted_style(),
+            Self::Normal => Style::new(),
+        }
+    }
+
+    const fn secondary(self) -> Style {
+        match self {
+            Self::Selected | Self::DimApproved => Style::new(),
+            Self::Normal => muted_style(),
+        }
+    }
+
+    const fn count(self) -> Style {
+        match self {
+            Self::DimApproved => Style::new(),
+            Self::Selected | Self::Normal => bold_style(),
+        }
+    }
+
+    fn audit_span<'a>(self, summary: &ReviewSummary, state: &AppState) -> Span<'a> {
+        match self {
+            Self::Selected => audit_cell(summary, state, true),
+            Self::DimApproved => Span::raw(audit_cell(summary, state, false).content),
+            Self::Normal => audit_cell(summary, state, false),
+        }
+    }
 }
 
 const STATUS_W: u16 = 4;
@@ -373,9 +424,9 @@ fn build_display_rows<'a>(
 fn render_section_row(label: &str, approved: bool, cols: InboxTableColumns) -> Row<'static> {
     let rule_style = border_style();
     let label_style = if approved {
-        Style::new().fg(FG_SUCCESS).add_modifier(Modifier::DIM)
+        muted_style()
     } else {
-        Style::new().fg(FG_ACCENT).add_modifier(Modifier::BOLD)
+        bold_style()
     };
     let title_max = usize::from(cols.title_w);
     let shown_label = truncate_display_width(label, title_max);
@@ -424,13 +475,8 @@ fn render_review_row<'a>(
     state: &AppState,
 ) -> Row<'a> {
     let is_approved = summary.review.status == ReviewStatus::Approved;
-    let dim_approved = is_approved && !is_selected;
-    let dim_style = muted_style().add_modifier(Modifier::DIM);
-    let secondary_style = if dim_approved {
-        dim_style
-    } else {
-        muted_style()
-    };
+    let row_style = ReviewRowStyle::new(is_approved, is_selected);
+    let secondary_style = row_style.secondary();
 
     let project = truncate_sanitized_display_width(
         &sanitized_project_text(&summary.review.project),
@@ -459,14 +505,9 @@ fn render_review_row<'a>(
     let mut info_parts = Vec::new();
     let mut info_used = 0usize;
     if actionable_count > 0 {
-        let count_style = if dim_approved {
-            dim_style
-        } else {
-            Style::new().fg(FG_ACCENT).add_modifier(Modifier::BOLD)
-        };
         let label = format!("f:{actionable_count}");
         info_used += label.len();
-        info_parts.push(Span::styled(label, count_style));
+        info_parts.push(Span::styled(label, row_style.count()));
     }
     if summary.has_warnings {
         let sep = usize::from(!info_parts.is_empty());
@@ -482,10 +523,7 @@ fn render_review_row<'a>(
                 info_parts.push(Span::raw(" "));
             }
             info_used += sep + label.len();
-            info_parts.push(Span::styled(
-                label,
-                Style::new().fg(FG_WARNING).add_modifier(Modifier::BOLD),
-            ));
+            info_parts.push(Span::styled(label, bold_style()));
         }
     }
     if !cols.wide && (summary.added_lines > 0 || summary.deleted_lines > 0) {
@@ -499,32 +537,13 @@ fn render_review_row<'a>(
         }
     }
 
-    let status_badge = review_status_badge(summary.review.status);
-    let status_span = if dim_approved {
-        Span::styled(
-            status_badge.label,
-            Style::new()
-                .fg(status_badge.color)
-                .add_modifier(Modifier::DIM),
-        )
-    } else {
-        status_badge.span()
-    };
-    let title_span = if dim_approved {
-        Span::styled(title, dim_style)
-    } else {
-        Span::raw(title)
-    };
-    let audit_span = if dim_approved {
-        Span::styled(audit_cell(summary, state).content, dim_style)
-    } else {
-        audit_cell(summary, state)
-    };
+    let status_span = review_status_badge(summary.review.status).span();
+    let audit_span = row_style.audit_span(summary, state);
 
     let mut cells = Vec::with_capacity(cols.col_count());
     cells.push(Line::from(status_span));
     cells.push(Line::from(Span::styled(project, secondary_style)));
-    cells.push(Line::from(title_span));
+    cells.push(Line::from(Span::raw(title)));
     cells.push(Line::from(Span::styled(branch, secondary_style)));
     cells.push(Line::from(audit_span));
     if cols.wide {
@@ -535,14 +554,7 @@ fn render_review_row<'a>(
     }
     cells.push(Line::from(info_parts));
 
-    let style = if is_selected {
-        selected_style()
-    } else if is_approved {
-        dim_style
-    } else {
-        Style::default()
-    };
-    Row::new(cells).style(style)
+    Row::new(cells).style(row_style.row())
 }
 
 fn inbox_section_title(status_filter: InboxStatusFilter, count: usize) -> String {
@@ -682,9 +694,9 @@ fn render_reviews_compact_list(frame: &mut Frame<'_>, area: Rect, state: &AppSta
         match row {
             InboxDisplayRow::Section { label, approved } => {
                 let label_style = if *approved {
-                    Style::new().fg(FG_SUCCESS).add_modifier(Modifier::DIM)
+                    muted_style()
                 } else {
-                    Style::new().fg(FG_ACCENT).add_modifier(Modifier::BOLD)
+                    bold_style()
                 };
                 let shown = truncate_display_width(label, max_w.saturating_sub(3));
                 let used = 3 + Span::raw(shown.as_str()).width();
@@ -706,32 +718,9 @@ fn render_reviews_compact_list(frame: &mut Frame<'_>, area: Rect, state: &AppSta
             } => {
                 let is_selected = *review_idx == selected;
                 let is_approved = summary.review.status == ReviewStatus::Approved;
-                let dim_approved = is_approved && !is_selected;
-                let dim_style = muted_style().add_modifier(Modifier::DIM);
-                let secondary_style = if dim_approved {
-                    dim_style
-                } else {
-                    muted_style()
-                };
-                let row_style = if is_selected {
-                    selected_style()
-                } else if is_approved {
-                    dim_style
-                } else {
-                    Style::default()
-                };
+                let row_style = ReviewRowStyle::new(is_approved, is_selected);
 
-                let status_badge = review_status_badge(summary.review.status);
-                let status_span = if dim_approved {
-                    Span::styled(
-                        status_badge.label,
-                        Style::new()
-                            .fg(status_badge.color)
-                            .add_modifier(Modifier::DIM),
-                    )
-                } else {
-                    status_badge.span()
-                };
+                let status_span = review_status_badge(summary.review.status).span();
                 let title_raw = if summary_awaits_human_action(summary) {
                     format!("✓ {}", summary.review.title)
                 } else {
@@ -739,14 +728,9 @@ fn render_reviews_compact_list(frame: &mut Frame<'_>, area: Rect, state: &AppSta
                 };
                 let prefix_w = status_span.width() + 1;
                 let title_text = truncate_display_width(&title_raw, max_w.saturating_sub(prefix_w));
-                let title_span = if dim_approved {
-                    Span::styled(title_text, dim_style)
-                } else {
-                    Span::raw(title_text)
-                };
-                let line1 = Line::from(vec![status_span, Span::raw(" "), title_span]);
+                let line1 = Line::from(vec![status_span, Span::raw(" "), Span::raw(title_text)]);
                 frame.render_widget(
-                    Paragraph::new(line1).style(row_style),
+                    Paragraph::new(line1).style(row_style.row()),
                     Rect::new(inner.x, y, inner.width, 1),
                 );
                 y = y.saturating_add(1);
@@ -760,22 +744,17 @@ fn render_reviews_compact_list(frame: &mut Frame<'_>, area: Rect, state: &AppSta
                 let proj_cap = max_w.saturating_sub(14).max(6);
                 let proj_shown = truncate_display_width(&project_text, proj_cap);
                 used_w += Span::raw(proj_shown.as_str()).width();
-                line2_spans.push(Span::styled(proj_shown, secondary_style));
+                line2_spans.push(Span::styled(proj_shown, row_style.secondary()));
 
-                let audit_span = audit_cell(summary, state);
+                let audit_span = row_style.audit_span(summary, state);
                 let audit_text = audit_span.content.to_string();
-                let audit_style = if dim_approved {
-                    dim_style
-                } else {
-                    audit_span.style
-                };
                 if audit_text != "-" {
                     push_meta_span(
                         &mut line2_spans,
                         &mut used_w,
                         max_w,
                         audit_text,
-                        audit_style,
+                        audit_span.style,
                     );
                 }
 
@@ -785,17 +764,12 @@ fn render_reviews_compact_list(frame: &mut Frame<'_>, area: Rect, state: &AppSta
                         .saturating_add(a.unverified_count.max(0))
                 });
                 if actionable_count > 0 {
-                    let count_style = if dim_approved {
-                        dim_style
-                    } else {
-                        Style::new().fg(FG_ACCENT).add_modifier(Modifier::BOLD)
-                    };
                     push_meta_span(
                         &mut line2_spans,
                         &mut used_w,
                         max_w,
                         format!("f:{actionable_count}"),
-                        count_style,
+                        row_style.count(),
                     );
                 }
                 if summary.has_warnings {
@@ -804,7 +778,7 @@ fn render_reviews_compact_list(frame: &mut Frame<'_>, area: Rect, state: &AppSta
                         &mut used_w,
                         max_w,
                         "WARN".to_string(),
-                        Style::new().fg(FG_WARNING).add_modifier(Modifier::BOLD),
+                        bold_style(),
                     );
                 }
                 let rem = max_w.saturating_sub(used_w + 1);
@@ -812,11 +786,11 @@ fn render_reviews_compact_list(frame: &mut Frame<'_>, area: Rect, state: &AppSta
                     let branch = truncate_display_width(&summary.review.branch, rem);
                     if !branch.is_empty() {
                         line2_spans.push(Span::raw(" "));
-                        line2_spans.push(Span::styled(branch, secondary_style));
+                        line2_spans.push(Span::styled(branch, row_style.secondary()));
                     }
                 }
                 frame.render_widget(
-                    Paragraph::new(Line::from(line2_spans)).style(row_style),
+                    Paragraph::new(Line::from(line2_spans)).style(row_style.row()),
                     Rect::new(inner.x, y, inner.width, 1),
                 );
                 y = y.saturating_add(1);
@@ -865,7 +839,7 @@ fn render_reviews_table(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     let cols = InboxTableColumns::compute(wide, inner.width, longest_project, longest_branch);
 
     let header = Row::new(cols.header_cells().iter().copied())
-        .style(Style::new().fg(FG_MUTED).add_modifier(Modifier::BOLD))
+        .style(muted_style())
         .bottom_margin(0);
 
     let display_rows = build_display_rows(state.inbox.status_filter, &rows);
