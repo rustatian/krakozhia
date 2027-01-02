@@ -31,13 +31,21 @@ impl Badge {
     }
 
     pub(super) fn span(self) -> Span<'static> {
-        Span::styled(self.label, Style::new().fg(self.color))
+        self.selected_span(false)
     }
 
     pub(super) fn bold_span(self) -> Span<'static> {
+        self.selected_bold_span(false)
+    }
+
+    pub(super) fn selected_span(self, is_selected: bool) -> Span<'static> {
+        Span::styled(self.label, selected_fg_style(self.color, is_selected))
+    }
+
+    pub(super) fn selected_bold_span(self, is_selected: bool) -> Span<'static> {
         Span::styled(
             self.label,
-            Style::new().fg(self.color).add_modifier(Modifier::BOLD),
+            selected_fg_style(self.color, is_selected).add_modifier(Modifier::BOLD),
         )
     }
 }

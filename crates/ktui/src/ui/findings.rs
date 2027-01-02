@@ -416,34 +416,23 @@ fn render_findings_list(
                 Style::default()
             };
             let mut spans = if use_compact_badges {
-                let sev = compact_severity_badge(finding.severity);
-                let ver = compact_verification_badge(finding.verification_status);
                 let mut s = vec![
-                    Span::styled(
-                        sev.label,
-                        selected_fg_style(sev.color, is_selected).add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(ver.label, selected_fg_style(ver.color, is_selected)),
+                    compact_severity_badge(finding.severity).selected_bold_span(is_selected),
+                    compact_verification_badge(finding.verification_status)
+                        .selected_span(is_selected),
                 ];
                 if finding.human_decision != ReviewFindingHumanDecision::Pending {
-                    let dec = compact_decision_badge(finding.human_decision);
-                    s.push(Span::styled(
-                        dec.label,
-                        selected_fg_style(dec.color, is_selected),
-                    ));
+                    s.push(
+                        compact_decision_badge(finding.human_decision).selected_span(is_selected),
+                    );
                 }
                 s.push(Span::raw(" "));
                 s
             } else {
-                let sev = severity_badge(finding.severity);
-                let ver = verification_badge(finding.verification_status);
                 let mut s = vec![
-                    Span::styled(
-                        sev.label,
-                        selected_fg_style(sev.color, is_selected).add_modifier(Modifier::BOLD),
-                    ),
+                    severity_badge(finding.severity).selected_bold_span(is_selected),
                     Span::raw(" "),
-                    Span::styled(ver.label, selected_fg_style(ver.color, is_selected)),
+                    verification_badge(finding.verification_status).selected_span(is_selected),
                     Span::raw(" "),
                 ];
                 if finding.human_decision != ReviewFindingHumanDecision::Pending {

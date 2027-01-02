@@ -966,7 +966,51 @@ fn assert_default_bg_and_ansi_only(label: &str, buf: &Buffer) {
     }
 }
 
-fn assert_no_reversed_dark_gray(label: &str, buf: &Buffer) {
+fn find_text_pos_on_row(buf: &Buffer, y: u16, needle: &str) -> Option<TextPos> {
+    let mut line = String::new();
+    for x in 0..buf.area.width {
+        if let Some(cell) = buf.cell((x, y)) {
+            line.push_str(cell.symbol());
+        }
+    }
+    line.find(needle).map(|byte_col| TextPos {
+        x: line[..byte_col].chars().count() as u16,
+        y,
+    })
+}
+
+fn assert_reversed_not_dark_gray_at(label: &str, buf: &Buffer, pos: TextPos, target: &str) {
+    let width = target.chars().count() as u16;
+    for offset in 0..width {
+        let cell = buf.cell((pos.x + offset, pos.y)).expect("target cell");
+        assert!(
+            cell.modifier.contains(Modifier::REVERSED),
+            "{label}: target {target:?} cell ({},{}) {:?} is not REVERSED",
+            pos.x + offset,
+            pos.y,
+            cell.symbol()
+        );
+        assert_ne!(
+            cell.fg,
+            Color::DarkGray,
+            "{label}: target {target:?} cell ({},{}) {:?} uses reversed DarkGray",
+            pos.x + offset,
+            pos.y,
+            cell.symbol()
+        );
+    }
+}
+
+fn assert_no_reversed_dark_gray(label: &str, buf: &Buffer, row_y: u16, targets: &[&str]) {
+    for target in targets {
+        let pos = find_text_pos_on_row(buf, row_y, target).unwrap_or_else(|| {
+            panic!(
+                "{label}: missing target {target:?} on row {row_y}:\n{}",
+                buffer_text(buf)
+            )
+        });
+        assert_reversed_not_dark_gray_at(label, buf, pos, target);
+    }
     for y in 0..buf.area.height {
         for x in 0..buf.area.width {
             let cell = buf.cell((x, y)).expect("cell in bounds");
@@ -986,7 +1030,27 @@ fn assert_no_reversed_dark_gray(label: &str, buf: &Buffer) {
 fn selected_muted_rows_clear_dark_gray_under_reversed() {
     let mut inbox = sample_inbox_state();
     inbox.inbox.selected_index = 1;
-    assert_no_reversed_dark_gray("inbox no audit", &render_frame(&inbox, 120, 24).buf);
+    let inbox_no_audit = render_frame(&inbox, 120, 24).buf;
+    let rev2_row = find_text_pos(&inbox_no_audit, "Refactor auth middleware")
+        .expect("missing rev_2 row")
+        .y;
+    let audit_col = find_text_pos(&inbox_no_audit, "Audit")
+        .expect("missing Audit header")
+        .x;
+    let dash_cell = inbox_no_audit
+        .cell((audit_col, rev2_row))
+        .expect("audit cell");
+    assert_eq!(dash_cell.symbol(), "-", "expected '-' in Audit column");
+    assert_reversed_not_dark_gray_at(
+        "inbox no audit",
+        &inbox_no_audit,
+        TextPos {
+            x: audit_col,
+            y: rev2_row,
+        },
+        "-",
+    );
+    assert_no_reversed_dark_gray("inbox no audit", &inbox_no_audit, rev2_row, &[]);
 
     inbox.inbox.reviews[1].audit_summary = Some(ReviewAuditSummary {
         audit_id: "aud_2".to_string(),
@@ -994,32 +1058,75 @@ fn selected_muted_rows_clear_dark_gray_under_reversed() {
         status: ReviewAuditStatus::Cancelled,
         ..Default::default()
     });
-    assert_no_reversed_dark_gray("inbox cancelled", &render_frame(&inbox, 120, 24).buf);
-    assert_no_reversed_dark_gray("inbox compact cancelled", &render_frame(&inbox, 36, 18).buf);
+    let inbox_cancelled = render_frame(&inbox, 120, 24).buf;
+    let cancelled_row = find_text_pos(&inbox_cancelled, "Refactor auth middleware")
+        .expect("missing cancelled rev_2 row")
+        .y;
+    assert_no_reversed_dark_gray(
+        "inbox cancelled",
+        &inbox_cancelled,
+        cancelled_row,
+        &["CANCEL"],
+    );
+
+    let inbox_compact = render_frame(&inbox, 36, 18).buf;
+    let compact_line1 = find_text_pos(&inbox_compact, "Refactor auth middleware")
+        .expect("missing compact rev_2 row")
+        .y;
+    assert_no_reversed_dark_gray(
+        "inbox compact cancelled",
+        &inbox_compact,
+        compact_line1 + 1,
+        &["CANCEL"],
+    );
 
     let mut phases = sample_detail_state();
-    if let Some(detail) = phases.detail.as_mut() {
-        detail.selected_phase_node_index = 2;
-    }
-    assert_no_reversed_dark_gray("phases skipped", &render_frame(&phases, 120, 24).buf);
+    phases
+        .detail
+        .as_mut()
+        .expect("phases detail")
+        .selected_phase_node_index = 2;
+    let phases_buf = render_frame(&phases, 120, 24).buf;
+    let perf_row = find_text_pos(&phases_buf, "Perf")
+        .expect("missing skipped Perf row")
+        .y;
+    assert_no_reversed_dark_gray("phases skipped", &phases_buf, perf_row, &["⊘", "Perf"]);
 
     let mut findings = sample_detail_state();
-    if let Some(detail) = findings.detail.as_mut() {
-        detail.select_tab(DetailTab::Findings);
-        detail.show_hidden_findings = true;
-        detail.selected_finding_index = 1;
-        if let Some(audit) = detail.detail.as_mut().and_then(|d| d.latest_audit.as_mut()) {
-            audit.findings[1].severity = ReviewFindingSeverity::Low;
-            audit.findings[1].human_decision = ReviewFindingHumanDecision::Rejected;
-        }
-    }
+    let detail = findings.detail.as_mut().expect("findings detail");
+    detail.select_tab(DetailTab::Findings);
+    detail.show_hidden_findings = true;
+    detail.selected_finding_index = 1;
+    let audit = detail
+        .detail
+        .as_mut()
+        .expect("review detail")
+        .latest_audit
+        .as_mut()
+        .expect("latest audit");
+    audit.findings[1].severity = ReviewFindingSeverity::Low;
+    audit.findings[1].human_decision = ReviewFindingHumanDecision::Rejected;
+
+    let findings_buf = render_frame(&findings, 140, 24).buf;
+    let dup_row = find_text_pos(&findings_buf, "Duplicate token warning [DUP]")
+        .expect("missing finding #12 list row")
+        .y;
     assert_no_reversed_dark_gray(
         "findings low dismissed",
-        &render_frame(&findings, 140, 24).buf,
+        &findings_buf,
+        dup_row,
+        &["LOW", "DISM", "[SKIP]"],
     );
+
+    let findings_compact = render_frame(&findings, 36, 18).buf;
+    let compact_dup_row = find_text_pos(&findings_compact, "Duplicate token warning")
+        .expect("missing compact finding #12 row")
+        .y;
     assert_no_reversed_dark_gray(
         "findings compact low dismissed",
-        &render_frame(&findings, 36, 18).buf,
+        &findings_compact,
+        compact_dup_row,
+        &["L×S"],
     );
 }
 
