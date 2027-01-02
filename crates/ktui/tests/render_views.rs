@@ -1080,6 +1080,23 @@ fn selected_muted_rows_clear_dark_gray_under_reversed() {
         .y;
     assert_no_reversed_dark_gray("phases skipped", &phases_buf, perf_row, &["⊘", "Perf"]);
 
+    phases
+        .detail
+        .as_mut()
+        .expect("phases detail")
+        .selected_phase_node_index = 0;
+    for (label, w, h, targets) in [
+        ("phases planner wide", 120, 24, &["gemini-flash", "7s"][..]),
+        ("phases planner medium", 76, 24, &["7s", "gemini-flash"][..]),
+        ("phases planner narrow", 36, 18, &["7s"][..]),
+    ] {
+        let buf = render_frame(&phases, w, h).buf;
+        let planner_row = find_text_pos(&buf, "✓ Planner")
+            .unwrap_or_else(|| panic!("{label}: missing Planner row:\n{}", buffer_text(&buf)))
+            .y;
+        assert_no_reversed_dark_gray(label, &buf, planner_row, targets);
+    }
+
     let mut findings = sample_detail_state();
     let detail = findings.detail.as_mut().expect("findings detail");
     detail.select_tab(DetailTab::Findings);

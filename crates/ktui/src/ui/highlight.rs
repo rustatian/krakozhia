@@ -607,7 +607,7 @@ mod tests {
 
     #[test]
     fn render_code_card_highlights_rust_expression_snippets_with_multiple_colors() {
-        let code = "state.modal = Some(ModalState::ConfirmSendConfirmed {\n    confirmed_count: counts.confirmed,\n    pending_count: counts.pending,\n});";
+        let code = "state.modal = Some(ModalState::ConfirmSendConfirmed {\n    confirmed_count: 2,\n    label: \"ready\",\n});";
         let lines = render_code_card(&CodeCardSpec {
             header: "Code · crates/ktui/src/runtime/keys.rs:469-472",
             code,
@@ -618,44 +618,39 @@ mod tests {
         });
         assert_no_rgb_or_bg(&lines, "rust expression");
         let mut colors = std::collections::HashSet::new();
-        let fg_for = |token: &str| -> Option<Color> {
-            lines
-                .iter()
-                .skip(1)
-                .take(lines.len().saturating_sub(2))
-                .flat_map(|line| line.spans.iter())
-                .skip_while(|span| span.content.trim() != "│")
-                .find(|span| span.content.trim() == token)
-                .unwrap_or_else(|| panic!("missing span for token {token:?}"))
-                .style
-                .fg
-        };
+        let mut body_spans = Vec::new();
         for line in lines.iter().skip(1).take(lines.len().saturating_sub(2)) {
-            let mut after_gutter = false;
             let mut sep_seen = 0usize;
             for span in &line.spans {
                 if span.content.trim() == "│" {
                     sep_seen += 1;
-                    if sep_seen == 2 {
-                        after_gutter = true;
-                    }
                     continue;
                 }
-                if after_gutter && !span.content.trim().is_empty() {
-                    colors.insert(span.style.fg);
+                if sep_seen == 2 && !span.content.trim().is_empty() {
+                    if let Some(fg) = span.style.fg {
+                        colors.insert(fg);
+                    }
+                    body_spans.push(span);
                 }
             }
         }
+        let fg_for = |token: &str| -> Option<Color> {
+            body_spans
+                .iter()
+                .find(|span| span.content.contains(token))
+                .unwrap_or_else(|| panic!("missing span containing {token:?}"))
+                .style
+                .fg
+        };
         assert!(
-            colors.len() >= 2,
-            "expected at least 2 code-body foreground styles, got {colors:?}"
+            colors.len() >= 3,
+            "expected at least 3 highlighted ANSI foreground colors, got {colors:?}"
         );
-        let some_fg = fg_for("Some(ModalState::ConfirmSendConfirmed {");
-        let eq_fg = fg_for("=");
-        let state_fg = fg_for("state.modal");
-        assert_eq!(eq_fg, Some(Color::Magenta), "eq={eq_fg:?}");
-        assert_eq!(some_fg, None, "some={some_fg:?}");
-        assert_eq!(state_fg, None, "state={state_fg:?}");
+        assert_eq!(fg_for("="), Some(Color::Magenta));
+        assert_eq!(fg_for("2"), Some(Color::Yellow));
+        assert_eq!(fg_for("ready"), Some(Color::Green));
+        assert_eq!(fg_for("Some"), None);
+        assert_eq!(fg_for("state"), None);
     }
 
     #[test]
