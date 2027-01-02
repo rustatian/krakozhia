@@ -957,19 +957,70 @@ fn assert_default_bg_and_ansi_only(label: &str, buf: &Buffer) {
                 cell.bg
             );
             assert!(
-                !matches!(cell.fg, Color::Rgb(..)),
-                "{label}: cell ({x},{y}) {:?} uses RGB fg {:?}",
+                !matches!(cell.fg, Color::Rgb(..) | Color::Indexed(..)),
+                "{label}: cell ({x},{y}) {:?} uses non-ANSI fg {:?}",
                 cell.symbol(),
                 cell.fg
             );
-            assert!(
-                !matches!(cell.bg, Color::Rgb(..)),
-                "{label}: cell ({x},{y}) {:?} uses RGB bg {:?}",
-                cell.symbol(),
-                cell.bg
-            );
         }
     }
+}
+
+fn assert_no_reversed_dark_gray(label: &str, buf: &Buffer) {
+    for y in 0..buf.area.height {
+        for x in 0..buf.area.width {
+            let cell = buf.cell((x, y)).expect("cell in bounds");
+            if cell.modifier.contains(Modifier::REVERSED) {
+                assert_ne!(
+                    cell.fg,
+                    Color::DarkGray,
+                    "{label}: cell ({x},{y}) {:?} uses reversed DarkGray",
+                    cell.symbol()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn selected_muted_rows_clear_dark_gray_under_reversed() {
+    let mut inbox = sample_inbox_state();
+    inbox.inbox.selected_index = 1;
+    assert_no_reversed_dark_gray("inbox no audit", &render_frame(&inbox, 120, 24).buf);
+
+    inbox.inbox.reviews[1].audit_summary = Some(ReviewAuditSummary {
+        audit_id: "aud_2".to_string(),
+        revision: 1,
+        status: ReviewAuditStatus::Cancelled,
+        ..Default::default()
+    });
+    assert_no_reversed_dark_gray("inbox cancelled", &render_frame(&inbox, 120, 24).buf);
+    assert_no_reversed_dark_gray("inbox compact cancelled", &render_frame(&inbox, 36, 18).buf);
+
+    let mut phases = sample_detail_state();
+    if let Some(detail) = phases.detail.as_mut() {
+        detail.selected_phase_node_index = 2;
+    }
+    assert_no_reversed_dark_gray("phases skipped", &render_frame(&phases, 120, 24).buf);
+
+    let mut findings = sample_detail_state();
+    if let Some(detail) = findings.detail.as_mut() {
+        detail.select_tab(DetailTab::Findings);
+        detail.show_hidden_findings = true;
+        detail.selected_finding_index = 1;
+        if let Some(audit) = detail.detail.as_mut().and_then(|d| d.latest_audit.as_mut()) {
+            audit.findings[1].severity = ReviewFindingSeverity::Low;
+            audit.findings[1].human_decision = ReviewFindingHumanDecision::Rejected;
+        }
+    }
+    assert_no_reversed_dark_gray(
+        "findings low dismissed",
+        &render_frame(&findings, 140, 24).buf,
+    );
+    assert_no_reversed_dark_gray(
+        "findings compact low dismissed",
+        &render_frame(&findings, 36, 18).buf,
+    );
 }
 
 #[test]

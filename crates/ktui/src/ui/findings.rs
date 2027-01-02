@@ -24,7 +24,8 @@ use super::style::{
     compact_decision_badge, compact_severity_badge, compact_verification_badge, decision_badge,
     focused_border_style, join_fitting_hints, list_scroll_offset, muted_style,
     render_scrolled_lines, render_vertical_scrollbar, sanitize_terminal_text, scroll_title_suffix,
-    selected_style, severity_badge, truncate_display_width, verification_badge, wrap_styled_lines,
+    selected_fg_style, selected_style, severity_badge, truncate_display_width, verification_badge,
+    wrap_styled_lines,
 };
 use super::{COMPACT_MAX_HEIGHT, COMPACT_MAX_WIDTH, RenderCache, WIDE_MIN_WIDTH};
 
@@ -408,33 +409,48 @@ fn render_findings_list(
         .skip(scroll)
         .take(max_visible.max(1))
         .map(|(idx, finding)| {
-            let style = if idx == selected {
+            let is_selected = idx == selected;
+            let style = if is_selected {
                 selected_style()
             } else {
                 Style::default()
             };
             let mut spans = if use_compact_badges {
+                let sev = compact_severity_badge(finding.severity);
+                let ver = compact_verification_badge(finding.verification_status);
                 let mut s = vec![
-                    compact_severity_badge(finding.severity).bold_span(),
-                    compact_verification_badge(finding.verification_status).span(),
+                    Span::styled(
+                        sev.label,
+                        selected_fg_style(sev.color, is_selected).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(ver.label, selected_fg_style(ver.color, is_selected)),
                 ];
                 if finding.human_decision != ReviewFindingHumanDecision::Pending {
-                    s.push(compact_decision_badge(finding.human_decision).span());
+                    let dec = compact_decision_badge(finding.human_decision);
+                    s.push(Span::styled(
+                        dec.label,
+                        selected_fg_style(dec.color, is_selected),
+                    ));
                 }
                 s.push(Span::raw(" "));
                 s
             } else {
+                let sev = severity_badge(finding.severity);
+                let ver = verification_badge(finding.verification_status);
                 let mut s = vec![
-                    severity_badge(finding.severity).bold_span(),
+                    Span::styled(
+                        sev.label,
+                        selected_fg_style(sev.color, is_selected).add_modifier(Modifier::BOLD),
+                    ),
                     Span::raw(" "),
-                    verification_badge(finding.verification_status).span(),
+                    Span::styled(ver.label, selected_fg_style(ver.color, is_selected)),
                     Span::raw(" "),
                 ];
                 if finding.human_decision != ReviewFindingHumanDecision::Pending {
                     let dec = decision_badge(finding.human_decision);
                     s.push(Span::styled(
                         format!("[{}] ", dec.label),
-                        Style::new().fg(dec.color),
+                        selected_fg_style(dec.color, is_selected),
                     ));
                 }
                 s

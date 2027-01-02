@@ -61,6 +61,14 @@ pub(super) const fn focused_border_style() -> Style {
     Style::new().fg(FG_ACCENT).add_modifier(Modifier::BOLD)
 }
 
+pub(super) const fn selected_fg_style(color: Color, is_selected: bool) -> Style {
+    if is_selected && matches!(color, FG_MUTED) {
+        Style::new()
+    } else {
+        Style::new().fg(color)
+    }
+}
+
 pub(super) const fn selected_style() -> Style {
     Style::new()
         .add_modifier(Modifier::REVERSED)

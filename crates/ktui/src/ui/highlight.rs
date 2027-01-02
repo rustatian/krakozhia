@@ -626,7 +626,9 @@ mod tests {
                 .flat_map(|line| line.spans.iter())
                 .skip_while(|span| span.content.trim() != "│")
                 .find(|span| span.content.trim() == token)
-                .and_then(|span| span.style.fg)
+                .unwrap_or_else(|| panic!("missing span for token {token:?}"))
+                .style
+                .fg
         };
         for line in lines.iter().skip(1).take(lines.len().saturating_sub(2)) {
             let mut after_gutter = false;
@@ -648,13 +650,12 @@ mod tests {
             colors.len() >= 2,
             "expected at least 2 code-body foreground styles, got {colors:?}"
         );
-        let some_fg = fg_for("Some");
+        let some_fg = fg_for("Some(ModalState::ConfirmSendConfirmed {");
         let eq_fg = fg_for("=");
-        let state_fg = fg_for("state");
-        assert!(
-            !(some_fg == eq_fg && eq_fg == state_fg),
-            "expected distinct colors across Some={some_fg:?}, eq={eq_fg:?}, state={state_fg:?}"
-        );
+        let state_fg = fg_for("state.modal");
+        assert_eq!(eq_fg, Some(Color::Magenta), "eq={eq_fg:?}");
+        assert_eq!(some_fg, None, "some={some_fg:?}");
+        assert_eq!(state_fg, None, "state={state_fg:?}");
     }
 
     #[test]
@@ -676,7 +677,9 @@ mod tests {
                 .take(lines.len().saturating_sub(2))
                 .flat_map(|line| line.spans.iter())
                 .find(|span| span.content.trim() == token)
-                .and_then(|span| span.style.fg)
+                .unwrap_or_else(|| panic!("missing span for token {token:?}"))
+                .style
+                .fg
         };
         let fn_fg = fg_for("parseHeader");
         let kw_fg = fg_for("if");

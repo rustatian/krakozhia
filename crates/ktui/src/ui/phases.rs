@@ -12,8 +12,8 @@ use super::COMPACT_MAX_WIDTH;
 use super::style::{
     FG_ACCENT, FG_ERROR, FG_MUTED, FG_SUCCESS, FG_WARNING, audit_status_badge, border_style,
     focused_border_style, list_scroll_offset, muted_style, render_scrolled_lines,
-    render_vertical_scrollbar, run_status_color, sanitize_terminal_text, selected_style,
-    single_line_excerpt, truncate_display_width, wrap_styled_lines,
+    render_vertical_scrollbar, run_status_color, sanitize_terminal_text, selected_fg_style,
+    selected_style, single_line_excerpt, truncate_display_width, wrap_styled_lines,
 };
 
 enum PhaseDisplayRow<'a> {
@@ -511,6 +511,7 @@ fn render_phase_node_row(
 ) -> Line<'static> {
     let max_w = usize::from(width);
     let status_color = run_status_color(node.status);
+    let status_style = selected_fg_style(status_color, is_selected).add_modifier(Modifier::BOLD);
     let meta_style = if is_selected {
         Style::default()
     } else {
@@ -523,10 +524,7 @@ fn render_phase_node_row(
     let show_findings = shows_finding_count(node);
     let elapsed = format_elapsed(node.started_at, node.finished_at, node.status, now_secs);
 
-    let mut spans = vec![Span::styled(
-        lead,
-        Style::new().fg(status_color).add_modifier(Modifier::BOLD),
-    )];
+    let mut spans = vec![Span::styled(lead, status_style)];
 
     if width >= 96 {
         let mut right_parts = Vec::new();
@@ -547,10 +545,7 @@ fn render_phase_node_row(
         let label_cap = content_budget.min(28);
         let label = truncate_display_width(&node.label, label_cap);
         let label_w = Span::raw(label.as_str()).width();
-        spans.push(Span::styled(
-            label,
-            Style::new().fg(status_color).add_modifier(Modifier::BOLD),
-        ));
+        spans.push(Span::styled(label, status_style));
         let mut used = label_w;
         if !badge_text.is_empty() {
             let badge_w = Span::raw(badge_text.as_str()).width();
@@ -602,10 +597,7 @@ fn render_phase_node_row(
         let label_budget = content_budget.saturating_sub(tail_w).min(24);
         let label = truncate_display_width(&node.label, label_budget);
         let label_w = Span::raw(label.as_str()).width();
-        spans.push(Span::styled(
-            label,
-            Style::new().fg(status_color).add_modifier(Modifier::BOLD),
-        ));
+        spans.push(Span::styled(label, status_style));
         let mut used = label_w;
         if !tail.is_empty() {
             spans.push(Span::raw("  "));
@@ -649,10 +641,7 @@ fn render_phase_node_row(
         };
         let label = truncate_display_width(&node.label, label_budget);
         let label_w = Span::raw(label.as_str()).width();
-        spans.push(Span::styled(
-            label,
-            Style::new().fg(status_color).add_modifier(Modifier::BOLD),
-        ));
+        spans.push(Span::styled(label, status_style));
         if !suffix.is_empty() && label_w + suffix_w <= content_budget {
             let badge_style = if show_findings && node.raw_finding_count > 0 {
                 Style::new().fg(FG_WARNING)
