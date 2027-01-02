@@ -6,10 +6,10 @@ mod markdown;
 mod modals;
 mod overview;
 mod phases;
-mod theme;
+mod style;
 
 pub use highlight::warm_engine;
-pub use theme::sanitize_terminal_text;
+pub use style::sanitize_terminal_text;
 
 use chrono::{DateTime, Utc};
 use ratatui::Frame;
@@ -211,24 +211,20 @@ pub fn render_with_cache(
     if area.width == 0 || area.height == 0 {
         return layout;
     }
-    frame.render_widget(
-        ratatui::widgets::Block::default().style(theme::base_style()),
-        area,
-    );
     if area.width < MIN_RENDER_WIDTH || area.height < MIN_RENDER_HEIGHT {
         let lines = if area.height >= 2 {
             vec![
-                Line::from(theme::truncate_display_width(
+                Line::from(style::truncate_display_width(
                     "Terminal too small",
                     usize::from(area.width),
                 )),
-                Line::from(theme::truncate_display_width(
+                Line::from(style::truncate_display_width(
                     "(min 20x8)",
                     usize::from(area.width),
                 )),
             ]
         } else {
-            vec![Line::from(theme::truncate_display_width(
+            vec![Line::from(style::truncate_display_width(
                 "Too small (20x8)",
                 usize::from(area.width),
             ))]
@@ -243,7 +239,7 @@ pub fn render_with_cache(
         );
         frame.render_widget(
             Paragraph::new(lines)
-                .style(theme::muted_style())
+                .style(style::muted_style())
                 .alignment(Alignment::Center),
             notice_area,
         );

@@ -6,9 +6,9 @@ use ratatui::text::{Line, Span};
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::highlight::{CodeCardSpec, infer_lang_label, render_code_card_sanitized};
-use super::theme::{
-    BG_PANEL, FG_ACCENT, FG_MUTED, FG_PURPLE, FG_SUCCESS, FG_TEXT, border_style, muted_style,
-    sanitize_lines, sanitize_terminal_text, single_line_excerpt,
+use super::style::{
+    FG_ACCENT, FG_CODE, FG_MUTED, FG_PURPLE, FG_SUCCESS, border_style, muted_style, sanitize_lines,
+    sanitize_terminal_text, single_line_excerpt,
 };
 
 struct ActiveLink {
@@ -97,12 +97,12 @@ impl TableBuffer {
             .join("─┼─");
         let mut out = Vec::new();
         if !self.headers.is_empty() {
-            let header_style = Style::new().fg(FG_TEXT).add_modifier(Modifier::BOLD);
+            let header_style = Style::new().add_modifier(Modifier::BOLD);
             push_wrapped_table_row(&mut out, &wrapped_headers, &widths, header_style);
             out.push(Line::from(Span::styled(sep.clone(), border_style())));
         }
 
-        let cell_style = Style::new().fg(FG_TEXT);
+        let cell_style = Style::default();
         for (idx, row_cols) in wrapped_rows.iter().enumerate() {
             if any_multiline && idx > 0 {
                 out.push(Line::from(Span::styled(sep.clone(), border_style())));
@@ -114,8 +114,8 @@ impl TableBuffer {
 
     fn render_stacked(self, col_count: usize, max_width: usize) -> Vec<Line<'static>> {
         let mut out = Vec::new();
-        let header_style = Style::new().fg(FG_TEXT).add_modifier(Modifier::BOLD);
-        let cell_style = Style::new().fg(FG_TEXT);
+        let header_style = Style::new().add_modifier(Modifier::BOLD);
+        let cell_style = Style::default();
         let divider_w = max_width.min(40);
         if self.rows.is_empty() {
             for col_idx in 0..col_count {
@@ -415,7 +415,7 @@ impl<'a> MarkdownRenderer<'a> {
             fallback_file_path,
             lines: Vec::new(),
             current: Vec::new(),
-            style_stack: vec![Style::new().fg(FG_TEXT)],
+            style_stack: vec![Style::default()],
             lists: Vec::new(),
             blockquote_depth: 0,
             code_block: None,
@@ -426,10 +426,7 @@ impl<'a> MarkdownRenderer<'a> {
     }
 
     fn current_style(&self) -> Style {
-        self.style_stack
-            .last()
-            .copied()
-            .unwrap_or_else(|| Style::new().fg(FG_TEXT))
+        self.style_stack.last().copied().unwrap_or_default()
     }
 
     fn push_style(&mut self, style: Style) {
@@ -568,11 +565,13 @@ impl<'a> MarkdownRenderer<'a> {
         match tag {
             Tag::Heading { level, .. } => {
                 self.push_blank_line_if_needed();
-                let color = match level {
-                    HeadingLevel::H1 | HeadingLevel::H2 => FG_ACCENT,
-                    _ => FG_TEXT,
+                let style = match level {
+                    HeadingLevel::H1 | HeadingLevel::H2 => {
+                        Style::new().fg(FG_ACCENT).add_modifier(Modifier::BOLD)
+                    }
+                    _ => Style::new().add_modifier(Modifier::BOLD),
                 };
-                self.push_style(Style::new().fg(color).add_modifier(Modifier::BOLD));
+                self.push_style(style);
             }
             Tag::Paragraph => {
                 if !self.lists.is_empty() && !self.pending_list_prefix && !self.current.is_empty() {
@@ -777,7 +776,7 @@ pub(super) fn render_markdown_with_lang(
                 }
             }
             Event::Code(code) => {
-                renderer.push_text_span(&code, Style::new().fg(FG_ACCENT).bg(BG_PANEL));
+                renderer.push_text_span(&code, Style::new().fg(FG_CODE));
             }
             Event::SoftBreak | Event::HardBreak => {
                 if let Some(table) = renderer.table.as_mut() {
@@ -902,7 +901,8 @@ mod tests {
             .flat_map(|l| l.spans.iter())
             .find(|s| s.content.as_ref() == "token")
             .expect("code span");
-        assert_eq!(code_span.style.bg, Some(BG_PANEL));
+        assert_eq!(code_span.style.fg, Some(FG_CODE));
+        assert_eq!(code_span.style.bg, None);
     }
 
     #[test]
@@ -950,21 +950,27 @@ let x = 1;
     fn render_markdown_with_lang_highlights_fenced_and_fallback_blocks() {
         use ratatui::style::Color;
 
-        let body_colors = |lines: &[Line<'_>]| -> std::collections::BTreeSet<(u8, u8, u8)> {
-            lines
+        let body_colors = |lines: &[Line<'_>]| -> std::collections::HashSet<Color> {
+            let mut colors = std::collections::HashSet::new();
+            for span in lines
                 .iter()
                 .skip(1)
                 .take(lines.len().saturating_sub(2))
                 .flat_map(|l| l.spans.iter())
-                .filter_map(|s| match (s.style.fg, s.style.bg) {
-                    (Some(Color::Rgb(r, g, b)), Some(BG_PANEL))
-                        if !s.content.trim().is_empty() && s.content.trim() != "│" =>
-                    {
-                        Some((r, g, b))
-                    }
-                    _ => None,
-                })
-                .collect()
+            {
+                assert_eq!(span.style.bg, None, "unexpected bg on span {span:?}");
+                assert!(
+                    !matches!(span.style.fg, Some(Color::Rgb(..))),
+                    "unexpected RGB fg on span {span:?}"
+                );
+                if let Some(fg) = span.style.fg
+                    && !span.content.trim().is_empty()
+                    && span.content.trim() != "│"
+                {
+                    colors.insert(fg);
+                }
+            }
+            colors
         };
 
         let tagged = render_markdown_with_lang("```go\nfunc f() int { return 1 }\n```", 50, None);
@@ -1128,7 +1134,7 @@ let x = 1;
 | A | B |
 | --- | --- |
 | \u{200b} | ok |";
-        let lines = super::super::theme::wrap_styled_lines(render_markdown(md, 30), 30);
+        let lines = super::super::style::wrap_styled_lines(render_markdown(md, 30), 30);
         let sep_col = |needle: &str| {
             let row = lines
                 .iter()

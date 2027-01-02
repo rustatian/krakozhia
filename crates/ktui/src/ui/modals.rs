@@ -6,10 +6,9 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 
 use crate::state::{AppState, ModalState};
 
-use super::theme::{
-    FG_ACCENT, FG_SUCCESS, FG_WARNING, focused_border_style, muted_style, panel_style,
-    render_scrolled_lines, render_vertical_scrollbar, sanitize_terminal_text, scroll_title_suffix,
-    wrap_styled_lines,
+use super::style::{
+    FG_ACCENT, FG_SUCCESS, FG_WARNING, focused_border_style, muted_style, render_scrolled_lines,
+    render_vertical_scrollbar, sanitize_terminal_text, scroll_title_suffix, wrap_styled_lines,
 };
 
 pub(super) fn render_modal(
@@ -67,7 +66,6 @@ fn render_popup_block(frame: &mut Frame<'_>, popup: Rect, title: &str) -> Rect {
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(focused_border_style())
-        .style(panel_style())
         .title(format!(" {title} "));
     let inner = block.inner(popup);
     frame.render_widget(block, popup);
@@ -110,8 +108,7 @@ fn render_help(
     let popup = centered_rect(96, 92, area);
     let block = Block::default()
         .borders(Borders::ALL)
-        .border_style(focused_border_style())
-        .style(panel_style());
+        .border_style(focused_border_style());
     let inner = block.inner(popup);
     let heading = |title| {
         Line::from(Span::styled(

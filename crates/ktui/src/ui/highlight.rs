@@ -1,18 +1,18 @@
 use std::borrow::Cow;
-use std::io::Cursor;
 use std::sync::OnceLock;
 
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use two_face::re_exports::syntect::easy::HighlightLines;
-use two_face::re_exports::syntect::highlighting::{FontStyle, Theme, ThemeSet};
+use two_face::re_exports::syntect::highlighting::{Color as SyntectColor, FontStyle, Theme};
 use two_face::re_exports::syntect::parsing::{SyntaxReference, SyntaxSet};
 use two_face::re_exports::syntect::util::LinesWithEndings;
+use two_face::theme::EmbeddedThemeName;
 use unicode_segmentation::UnicodeSegmentation;
 
-use super::theme::{
-    BG_PANEL, FG_ACCENT, FG_BORDER, FG_MUTED, FG_TEXT, border_style, sanitize_lines,
-    sanitize_terminal_text, truncate_sanitized_display_width,
+use super::style::{
+    FG_ACCENT, border_style, muted_style, sanitize_lines, sanitize_terminal_text,
+    truncate_sanitized_display_width,
 };
 
 const MAX_HIGHLIGHT_LINE_BYTES: usize = 4096;
@@ -43,17 +43,41 @@ pub fn warm_engine() {
     let _ = engine();
 }
 
-// Upstream extras/sublime/tokyonight_night.tmTheme from folke/tokyonight.nvim@5909510.
-const TOKYO_NIGHT_TM_THEME: &str = include_str!("../../assets/tokyonight_night.tmTheme");
-
 fn engine() -> &'static HighlightEngine {
     static ENGINE: OnceLock<HighlightEngine> = OnceLock::new();
     ENGINE.get_or_init(|| {
         let syntaxes = two_face::syntax::extra_newlines();
-        let theme = ThemeSet::load_from_reader(&mut Cursor::new(TOKYO_NIGHT_TM_THEME.as_bytes()))
-            .expect("embedded Tokyo Night .tmTheme must parse");
+        let theme = two_face::theme::extra()
+            .get(EmbeddedThemeName::Ansi)
+            .clone();
         HighlightEngine { syntaxes, theme }
     })
+}
+
+/// Maps `bat`/`syntect` ANSI theme colors (`a == 0x00` palette index, `a == 0x01` default fg).
+const fn syntect_ansi_color(color: SyntectColor) -> Option<Color> {
+    match color.a {
+        0x00 => Some(match color.r {
+            0x00 => Color::Black,
+            0x01 => Color::Red,
+            0x02 => Color::Green,
+            0x03 => Color::Yellow,
+            0x04 => Color::Blue,
+            0x05 => Color::Magenta,
+            0x06 => Color::Cyan,
+            0x07 => Color::Gray,
+            0x08 => Color::DarkGray,
+            0x09 => Color::LightRed,
+            0x0a => Color::LightGreen,
+            0x0b => Color::LightYellow,
+            0x0c => Color::LightBlue,
+            0x0d => Color::LightMagenta,
+            0x0e => Color::LightCyan,
+            0x0f => Color::White,
+            idx => Color::Indexed(idx),
+        }),
+        _ => None,
+    }
 }
 
 fn lowercase_cow(input: &str) -> Cow<'_, str> {
@@ -186,7 +210,7 @@ fn highlight_code_lines(
 ) -> Vec<Vec<StyledFragment>> {
     let eng = engine();
     let syntax = resolve_syntax(&eng.syntaxes, lang_hint, file_path);
-    let plain_style = Style::new().fg(FG_TEXT).bg(BG_PANEL);
+    let plain_style = Style::default();
     let is_plain = syntax.name.eq_ignore_ascii_case("plain text");
     let line_count = code.split('\n').count();
     let exceeds_block_limit =
@@ -225,8 +249,10 @@ fn highlight_code_lines(
                     if clean.is_empty() {
                         continue;
                     }
-                    let fg = syn_style.foreground;
-                    let mut style = Style::new().fg(Color::Rgb(fg.r, fg.g, fg.b)).bg(BG_PANEL);
+                    let mut style = Style::default();
+                    if let Some(fg) = syntect_ansi_color(syn_style.foreground) {
+                        style = style.fg(fg);
+                    }
                     if syn_style.font_style.contains(FontStyle::BOLD) {
                         style = style.add_modifier(Modifier::BOLD);
                     }
@@ -299,7 +325,7 @@ fn wrap_styled_line(fragments: &[StyledFragment], max_width: usize) -> Vec<Vec<S
 }
 
 fn build_top_border(header: &str, card_w: usize) -> Line<'static> {
-    let card_border = border_style().bg(BG_PANEL);
+    let card_border = border_style();
     let clean_header = sanitize_terminal_text(header);
     let trimmed = clean_header.trim();
     if trimmed.is_empty() || card_w < 6 {
@@ -315,20 +341,16 @@ fn build_top_border(header: &str, card_w: usize) -> Line<'static> {
         Span::styled("╭─ ", card_border),
         Span::styled(
             label,
-            Style::new()
-                .fg(FG_ACCENT)
-                .bg(BG_PANEL)
-                .add_modifier(Modifier::BOLD),
+            Style::new().fg(FG_ACCENT).add_modifier(Modifier::BOLD),
         ),
         Span::styled(format!(" {}╮", "─".repeat(fill_w)), card_border),
     ])
 }
 
 fn plain_code_lines(dedented: &str) -> Vec<Line<'static>> {
-    let style = Style::new().fg(FG_TEXT).bg(BG_PANEL);
     dedented
         .split('\n')
-        .map(|line| Line::from(Span::styled(line.to_string(), style)))
+        .map(|line| Line::from(line.to_string()))
         .collect()
 }
 
@@ -372,10 +394,8 @@ pub(super) fn render_code_card_sanitized(spec: &CodeCardSpec<'_>) -> Vec<Line<'s
     let mut out = Vec::with_capacity(source_lines.len() + 2);
     out.push(build_top_border(spec.header, card_w));
 
-    let card_border = border_style().bg(BG_PANEL);
-    let pad_bg = Style::new().bg(BG_PANEL);
-    let gutter_style = Style::new().fg(FG_MUTED).bg(BG_PANEL);
-    let inner_sep_style = Style::new().fg(FG_BORDER).bg(BG_PANEL);
+    let card_border = border_style();
+    let gutter_style = muted_style();
 
     for (idx, fragments) in source_lines.iter().enumerate() {
         let wrapped = wrap_styled_line(fragments, code_col_w);
@@ -392,12 +412,12 @@ pub(super) fn render_code_card_sanitized(spec: &CodeCardSpec<'_>) -> Vec<Line<'s
                     " ".repeat(gutter_w)
                 };
                 spans.push(Span::styled(gutter_text, gutter_style));
-                spans.push(Span::styled(" │ ", inner_sep_style));
+                spans.push(Span::styled(" │ ", card_border));
             }
             let used_w: usize = content_spans.iter().map(Span::width).sum();
             spans.extend(content_spans);
             if used_w < code_col_w {
-                spans.push(Span::styled(" ".repeat(code_col_w - used_w), pad_bg));
+                spans.push(Span::raw(" ".repeat(code_col_w - used_w)));
             }
             spans.push(Span::styled(" │", card_border));
             out.push(Line::from(spans));
@@ -416,7 +436,18 @@ mod tests {
     use ratatui::style::Color;
 
     use super::*;
-    use crate::ui::theme::{BG_PANEL, FG_TEXT};
+
+    fn assert_no_rgb_or_bg(lines: &[Line<'_>], label: &str) {
+        for line in lines {
+            for span in &line.spans {
+                assert_eq!(span.style.bg, None, "{label}: unexpected bg on {span:?}");
+                assert!(
+                    !matches!(span.style.fg, Some(Color::Rgb(..))),
+                    "{label}: unexpected RGB fg on {span:?}"
+                );
+            }
+        }
+    }
 
     fn lines_text(lines: &[Line<'_>]) -> String {
         lines
@@ -454,24 +485,22 @@ mod tests {
                 start_line: None,
                 width: 60,
             });
-            let mut rgb_colors = Vec::new();
+            assert_no_rgb_or_bg(&lines, lang);
+            let mut ansi_colors = Vec::new();
             for line in lines.iter().skip(1).take(lines.len().saturating_sub(2)) {
                 for span in &line.spans {
-                    if let Some(Color::Rgb(r, g, b)) = span.style.fg
+                    if let Some(c) = span.style.fg
                         && !span.content.trim().is_empty()
                         && span.content.trim() != "│"
+                        && !ansi_colors.contains(&c)
                     {
-                        assert_eq!(span.style.bg, Some(BG_PANEL), "lang={lang} span={span:?}");
-                        let c = (r, g, b);
-                        if !rgb_colors.contains(&c) {
-                            rgb_colors.push(c);
-                        }
+                        ansi_colors.push(c);
                     }
                 }
             }
             assert!(
-                rgb_colors.len() >= 2,
-                "expected multiple RGB colors for {lang}, got {rgb_colors:?}"
+                ansi_colors.len() >= 2,
+                "expected multiple ANSI colors for {lang}, got {ansi_colors:?}"
             );
         }
 
@@ -483,13 +512,14 @@ mod tests {
             start_line: None,
             width: 40,
         });
+        assert_no_rgb_or_bg(&plain, "unknown");
         let text_span = plain[1]
             .spans
             .iter()
             .find(|s| s.content.contains("plain text line"))
             .expect("plain span");
-        assert_eq!(text_span.style.fg, Some(FG_TEXT));
-        assert_eq!(text_span.style.bg, Some(BG_PANEL));
+        assert_eq!(text_span.style.fg, None);
+        assert_eq!(text_span.style.bg, None);
     }
 
     #[test]
@@ -540,7 +570,7 @@ mod tests {
             text.contains("≠") && text.contains("проверка → ок"),
             "{text}"
         );
-        assert!(lines[2].spans.iter().any(|s| s.style.bg == Some(BG_PANEL)));
+        assert_no_rgb_or_bg(&lines, "unicode");
     }
 
     #[test]
@@ -586,7 +616,8 @@ mod tests {
             start_line: Some(469),
             width: 80,
         });
-        let mut colors = std::collections::BTreeSet::new();
+        assert_no_rgb_or_bg(&lines, "rust expression");
+        let mut colors = std::collections::HashSet::new();
         let fg_for = |token: &str| -> Option<Color> {
             lines
                 .iter()
@@ -608,25 +639,18 @@ mod tests {
                     }
                     continue;
                 }
-                if after_gutter
-                    && let Some(Color::Rgb(r, g, b)) = span.style.fg
-                    && !span.content.trim().is_empty()
-                {
-                    colors.insert((r, g, b));
+                if after_gutter && !span.content.trim().is_empty() {
+                    colors.insert(span.style.fg);
                 }
             }
         }
         assert!(
-            colors.len() >= 3,
-            "expected at least 3 code-body RGB colors, got {colors:?}"
+            colors.len() >= 2,
+            "expected at least 2 code-body foreground styles, got {colors:?}"
         );
         let some_fg = fg_for("Some");
         let eq_fg = fg_for("=");
         let state_fg = fg_for("state");
-        assert!(
-            some_fg.is_some() && eq_fg.is_some() && state_fg.is_some(),
-            "missing token colors: Some={some_fg:?} eq={eq_fg:?} state={state_fg:?}"
-        );
         assert!(
             !(some_fg == eq_fg && eq_fg == state_fg),
             "expected distinct colors across Some={some_fg:?}, eq={eq_fg:?}, state={state_fg:?}"
@@ -634,8 +658,8 @@ mod tests {
     }
 
     #[test]
-    fn render_code_card_highlights_go_function_calls_distinct_from_variables() {
-        let code = "header := strings.TrimSpace(cleaned[i : i+openIdx])\nif depth == 0 && header == \"@media\" {\n    inMobileMedia = true\n}";
+    fn render_code_card_highlights_go_tokens_distinct_from_variables() {
+        let code = "func parseHeader(raw string) bool {\n    header := strings.TrimSpace(raw)\n    if len(header) == 0 || header == \"@media\" {\n        return true\n    }\n    return false\n}";
         let lines = render_code_card(&CodeCardSpec {
             header: "go",
             code,
@@ -644,6 +668,7 @@ mod tests {
             start_line: None,
             width: 80,
         });
+        assert_no_rgb_or_bg(&lines, "go tokens");
         let fg_for = |token: &str| -> Option<Color> {
             lines
                 .iter()
@@ -653,20 +678,22 @@ mod tests {
                 .find(|span| span.content.trim() == token)
                 .and_then(|span| span.style.fg)
         };
-        let fn_fg = fg_for("TrimSpace").expect("TrimSpace fg");
-        let pkg_fg = fg_for("strings").expect("strings fg");
-        let var_fg = fg_for("header").expect("header fg");
+        let fn_fg = fg_for("parseHeader");
+        let kw_fg = fg_for("if");
+        let num_fg = fg_for("0");
+        let var_fg = fg_for("header");
         let str_fg = lines
             .iter()
             .skip(1)
             .take(lines.len().saturating_sub(2))
             .flat_map(|line| line.spans.iter())
             .find(|span| span.content.contains("@media"))
-            .and_then(|span| span.style.fg)
-            .expect("@media fg");
-        assert_ne!(fn_fg, pkg_fg, "fn={fn_fg:?} pkg={pkg_fg:?}");
-        assert_ne!(fn_fg, var_fg, "fn={fn_fg:?} var={var_fg:?}");
-        assert_ne!(str_fg, var_fg, "str={str_fg:?} var={var_fg:?}");
+            .and_then(|span| span.style.fg);
+        assert_eq!(fn_fg, Some(Color::Blue), "fn={fn_fg:?}");
+        assert_eq!(kw_fg, Some(Color::Magenta), "kw={kw_fg:?}");
+        assert_eq!(num_fg, Some(Color::Yellow), "num={num_fg:?}");
+        assert_eq!(str_fg, Some(Color::Green), "str={str_fg:?}");
+        assert_eq!(var_fg, None, "var={var_fg:?}");
     }
 
     #[test]
@@ -684,7 +711,7 @@ mod tests {
             .iter()
             .find(|s| s.content.contains("pub fn f()"))
             .expect("plain span");
-        assert_eq!(text_span.style.fg, Some(FG_TEXT));
+        assert_eq!(text_span.style.fg, None);
     }
 
     #[test]
@@ -703,7 +730,7 @@ mod tests {
             .iter()
             .find(|s| s.content.contains("let x"))
             .expect("oversized line span");
-        assert_eq!(code_span.style.fg, Some(FG_TEXT));
+        assert_eq!(code_span.style.fg, None);
 
         let many_lines = vec!["pub fn f() {}"; MAX_HIGHLIGHT_LINES + 1].join("\n");
         let block_lines = render_code_card(&CodeCardSpec {
@@ -719,16 +746,15 @@ mod tests {
             .iter()
             .find(|s| s.content.contains("pub fn f()"))
             .expect("oversized block span");
-        assert_eq!(block_span.style.fg, Some(FG_TEXT));
+        assert_eq!(block_span.style.fg, None);
     }
 
     #[test]
     fn wrap_styled_line_preserves_zwj_emoji_at_boundary() {
-        let style = Style::new().fg(FG_TEXT).bg(BG_PANEL);
         let rows = wrap_styled_line(
             &[StyledFragment {
                 text: "ab👩‍💻z".to_string(),
-                style,
+                style: Style::default(),
             }],
             3,
         );
@@ -740,13 +766,38 @@ mod tests {
     }
 
     #[test]
-    fn highlight_engine_uses_tokyo_night_theme() {
+    fn syntect_ansi_color_maps_palette_default_and_rejects_rgb() {
+        let cases = [
+            (0x00, 0x00, Some(Color::Black)),
+            (0x01, 0x00, Some(Color::Red)),
+            (0x02, 0x00, Some(Color::Green)),
+            (0x03, 0x00, Some(Color::Yellow)),
+            (0x04, 0x00, Some(Color::Blue)),
+            (0x05, 0x00, Some(Color::Magenta)),
+            (0x06, 0x00, Some(Color::Cyan)),
+            (0x07, 0x00, Some(Color::Gray)),
+            (0x08, 0x00, Some(Color::DarkGray)),
+            (0x09, 0x00, Some(Color::LightRed)),
+            (0x0a, 0x00, Some(Color::LightGreen)),
+            (0x0b, 0x00, Some(Color::LightYellow)),
+            (0x0c, 0x00, Some(Color::LightBlue)),
+            (0x0d, 0x00, Some(Color::LightMagenta)),
+            (0x0e, 0x00, Some(Color::LightCyan)),
+            (0x0f, 0x00, Some(Color::White)),
+            (0x10, 0x00, Some(Color::Indexed(16))),
+            (0x00, 0x01, None),
+            (0x9e, 0xff, None),
+        ];
+        for (r, a, expected) in cases {
+            let color = SyntectColor { r, g: 0, b: 0, a };
+            assert_eq!(syntect_ansi_color(color), expected, "r={r:#x} a={a:#x}");
+        }
+    }
+
+    #[test]
+    fn highlight_engine_uses_ansi_theme_without_rgb_or_background_fills() {
         let theme = &engine().theme;
-        assert_eq!(theme.name.as_deref(), Some("TokyoNight"));
-        let bg = theme.settings.background.expect("theme background");
-        assert_eq!((bg.r, bg.g, bg.b, bg.a), (0x1a, 0x1b, 0x26, 0xff));
-        let fg = theme.settings.foreground.expect("theme foreground");
-        assert_eq!((fg.r, fg.g, fg.b, fg.a), (0xc0, 0xca, 0xf5, 0xff));
+        assert_eq!(theme.name.as_deref(), Some("ANSI"));
 
         let lines = render_code_card(&CodeCardSpec {
             header: "go",
@@ -756,12 +807,13 @@ mod tests {
             start_line: None,
             width: 40,
         });
+        assert_no_rgb_or_bg(&lines, "go ansi");
         let str_span = lines
             .iter()
             .flat_map(|line| line.spans.iter())
             .find(|span| span.content.contains("hello"))
             .expect("string literal span");
-        assert_eq!(str_span.style.fg, Some(Color::Rgb(158, 206, 106)));
-        assert_eq!(str_span.style.bg, Some(BG_PANEL));
+        assert_eq!(str_span.style.fg, Some(Color::Green));
+        assert_eq!(str_span.style.bg, None);
     }
 }

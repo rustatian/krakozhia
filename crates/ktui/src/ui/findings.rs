@@ -19,10 +19,10 @@ use krakozhia_protocol::finding::{
 
 use super::highlight::{CodeCardSpec, render_code_card};
 use super::markdown::{markdown_plain_excerpt, render_markdown_with_lang};
-use super::theme::{
-    BG_PANEL, Badge, FG_ACCENT, FG_PURPLE, FG_SUCCESS, FG_TEXT, FG_WARNING, active_pill_style,
-    border_style, compact_decision_badge, compact_severity_badge, compact_verification_badge,
-    decision_badge, focused_border_style, join_fitting_hints, list_scroll_offset, muted_style,
+use super::style::{
+    Badge, FG_ACCENT, FG_PURPLE, FG_SUCCESS, FG_WARNING, active_pill_style, border_style,
+    compact_decision_badge, compact_severity_badge, compact_verification_badge, decision_badge,
+    focused_border_style, join_fitting_hints, list_scroll_offset, muted_style,
     render_scrolled_lines, render_vertical_scrollbar, sanitize_terminal_text, scroll_title_suffix,
     selected_style, severity_badge, truncate_display_width, verification_badge, wrap_styled_lines,
 };
@@ -342,10 +342,7 @@ fn render_summary_strip(
     pills.extend(right_controls);
 
     if area.height == 1 {
-        frame.render_widget(
-            Paragraph::new(Line::from(pills)).style(Style::new().bg(BG_PANEL)),
-            area,
-        );
+        frame.render_widget(Paragraph::new(Line::from(pills)), area);
         return;
     }
 
@@ -355,11 +352,8 @@ fn render_summary_strip(
     } else {
         markdown_plain_excerpt(summary_md, area.width.saturating_sub(2) as usize)
     };
-    let text = vec![
-        Line::from(Span::styled(summary, Style::new().fg(FG_TEXT))),
-        Line::from(pills),
-    ];
-    frame.render_widget(Paragraph::new(text).style(Style::new().bg(BG_PANEL)), area);
+    let text = vec![Line::from(summary), Line::from(pills)];
+    frame.render_widget(Paragraph::new(text), area);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -576,10 +570,7 @@ fn build_finding_detail_lines(
     }
     let mut prov_spans = vec![
         Span::styled("Found by  ", muted_style()),
-        Span::styled(
-            found_by.into_iter().collect::<Vec<_>>().join(", "),
-            Style::new().fg(FG_TEXT),
-        ),
+        Span::raw(found_by.into_iter().collect::<Vec<_>>().join(", ")),
     ];
     if finding.duplicate_of_id.is_some() {
         prov_spans.push(Span::styled("  [duplicate]", muted_style()));
@@ -595,7 +586,7 @@ fn build_finding_detail_lines(
     let mut lines = vec![
         Line::from(Span::styled(
             sanitize_terminal_text(&finding.title),
-            Style::new().fg(FG_TEXT).add_modifier(Modifier::BOLD),
+            Style::new().add_modifier(Modifier::BOLD),
         )),
         Line::from(badge_spans),
         Line::from(loc_spans),
@@ -810,7 +801,7 @@ fn render_queue_bar(
         } else {
             format!(" Actionable: {} ", counts.total)
         },
-        Style::new().fg(FG_TEXT).add_modifier(Modifier::BOLD),
+        Style::new().add_modifier(Modifier::BOLD),
     )];
     if counts.verified > 0 {
         line1_spans.push(Span::styled(
@@ -873,19 +864,13 @@ fn render_queue_bar(
                 bounded_line1.push(Span::styled(joined, muted_style()));
             }
         }
-        frame.render_widget(
-            Paragraph::new(Line::from(bounded_line1)).style(Style::new().bg(BG_PANEL)),
-            area,
-        );
+        frame.render_widget(Paragraph::new(Line::from(bounded_line1)), area);
         return;
     }
 
     let joined_hints = join_fitting_hints(hints, "  ", max_w.saturating_sub(1));
     let line2 = Line::from(Span::styled(format!(" {joined_hints}"), muted_style()));
-    frame.render_widget(
-        Paragraph::new(vec![Line::from(bounded_line1), line2]).style(Style::new().bg(BG_PANEL)),
-        area,
-    );
+    frame.render_widget(Paragraph::new(vec![Line::from(bounded_line1), line2]), area);
 }
 
 #[cfg(test)]

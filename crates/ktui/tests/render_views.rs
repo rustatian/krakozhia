@@ -18,7 +18,7 @@ use ktui::ui::{UiLayout, render};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
-use ratatui::style::Modifier;
+use ratatui::style::{Color, Modifier};
 
 fn ts(secs: i64) -> DateTime<Utc> {
     DateTime::from_timestamp(secs, 0).expect("valid timestamp")
@@ -943,4 +943,94 @@ fn tiny_viewport_renders_resize_notice() {
         text_16x1.contains("Too small"),
         "expected compact resize notice at 16x1:\n{text_16x1}"
     );
+}
+
+fn assert_default_bg_and_ansi_only(label: &str, buf: &Buffer) {
+    for y in 0..buf.area.height {
+        for x in 0..buf.area.width {
+            let cell = buf.cell((x, y)).expect("cell in bounds");
+            assert_eq!(
+                cell.bg,
+                Color::Reset,
+                "{label}: cell ({x},{y}) {:?} has non-default bg {:?}",
+                cell.symbol(),
+                cell.bg
+            );
+            assert!(
+                !matches!(cell.fg, Color::Rgb(..)),
+                "{label}: cell ({x},{y}) {:?} uses RGB fg {:?}",
+                cell.symbol(),
+                cell.fg
+            );
+            assert!(
+                !matches!(cell.bg, Color::Rgb(..)),
+                "{label}: cell ({x},{y}) {:?} uses RGB bg {:?}",
+                cell.symbol(),
+                cell.bg
+            );
+        }
+    }
+}
+
+#[test]
+fn views_use_terminal_default_background_and_ansi_colors_only() {
+    let inbox_active = sample_inbox_state();
+    assert_default_bg_and_ansi_only("inbox active", &render_frame(&inbox_active, 120, 24).buf);
+    assert_default_bg_and_ansi_only("inbox compact", &render_frame(&inbox_active, 36, 18).buf);
+
+    let mut inbox_all = sample_inbox_state();
+    inbox_all.inbox.set_status_filter(InboxStatusFilter::All);
+    assert_default_bg_and_ansi_only("inbox all", &render_frame(&inbox_all, 120, 24).buf);
+
+    let phases = sample_detail_state();
+    assert_default_bg_and_ansi_only("detail phases", &render_frame(&phases, 140, 40).buf);
+
+    let mut findings = sample_detail_state();
+    if let Some(detail) = findings.detail.as_mut() {
+        detail.select_tab(DetailTab::Findings);
+        detail.findings_pane = FindingsPane::Detail;
+        detail.show_hidden_findings = true;
+    }
+    assert_default_bg_and_ansi_only("detail findings", &render_frame(&findings, 140, 40).buf);
+
+    let mut overview = sample_detail_state();
+    if let Some(detail) = overview.detail.as_mut() {
+        detail.select_tab(DetailTab::Overview);
+    }
+    assert_default_bg_and_ansi_only("detail overview", &render_frame(&overview, 120, 24).buf);
+
+    let modals = [
+        ("modal help", ModalState::Help { scroll: 0 }),
+        (
+            "modal search",
+            ModalState::Search {
+                query: "auth".to_string(),
+            },
+        ),
+        (
+            "modal send queue",
+            ModalState::ConfirmSendQueue(Box::new(ConfirmSendQueueModal {
+                review_id: "rev_1".to_string(),
+                audit_id: "aud_1".to_string(),
+                finding_ids: vec![1, 2],
+                unverified_count: 1,
+            })),
+        ),
+        (
+            "modal dismiss finding",
+            ModalState::ConfirmDismissFinding(Box::new(ConfirmDismissFindingModal {
+                review_id: "rev_1".to_string(),
+                audit_id: "aud_1".to_string(),
+                finding_id: 11,
+                finding_title: "Missing empty token guard".to_string(),
+            })),
+        ),
+    ];
+    for (label, modal) in modals {
+        let mut state = sample_detail_state();
+        state.modal = Some(modal);
+        assert_default_bg_and_ansi_only(label, &render_frame(&state, 90, 24).buf);
+    }
+
+    assert_default_bg_and_ansi_only("tiny notice", &render_frame(&inbox_active, 16, 6).buf);
 }

@@ -10,11 +10,11 @@ use crate::state::{
 use krakozhia_protocol::review::{ReviewStatus, ReviewSummary};
 
 use super::LayoutTier;
-use super::theme::{
-    FG_ACCENT, FG_MUTED, FG_SUCCESS, FG_WARNING, active_pill_style, audit_status_badge, bar_pad,
-    border_style, focused_border_style, list_scroll_offset, muted_style, panel_style,
-    render_vertical_scrollbar, review_status_badge, sanitize_terminal_text, selected_style,
-    truncate_display_width, truncate_sanitized_display_width,
+use super::style::{
+    FG_ACCENT, FG_SUCCESS, FG_WARNING, active_pill_style, audit_status_badge, bar_pad,
+    border_style, focused_border_style, list_scroll_offset, muted_style, render_vertical_scrollbar,
+    review_status_badge, sanitize_terminal_text, selected_style, truncate_display_width,
+    truncate_sanitized_display_width,
 };
 
 pub(super) fn render_inbox(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
@@ -94,7 +94,7 @@ fn render_top_bar(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
             },
         ));
     }
-    frame.render_widget(Paragraph::new(Line::from(spans)).style(panel_style()), area);
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
 fn render_status_tabs(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
@@ -109,7 +109,7 @@ fn render_status_tabs(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         let style = if state.inbox.status_filter == *filter {
             active_pill_style()
         } else {
-            Style::new().fg(FG_MUTED)
+            muted_style()
         };
         let raw_label = if use_full {
             filter.label()
@@ -426,7 +426,9 @@ fn render_review_row<'a>(
     let is_approved = summary.review.status == ReviewStatus::Approved;
     let dim_approved = is_approved && !is_selected;
     let dim_style = muted_style().add_modifier(Modifier::DIM);
-    let secondary_style = if dim_approved {
+    let secondary_style = if is_selected {
+        Style::default()
+    } else if dim_approved {
         dim_style
     } else {
         muted_style()
@@ -708,7 +710,9 @@ fn render_reviews_compact_list(frame: &mut Frame<'_>, area: Rect, state: &AppSta
                 let is_approved = summary.review.status == ReviewStatus::Approved;
                 let dim_approved = is_approved && !is_selected;
                 let dim_style = muted_style().add_modifier(Modifier::DIM);
-                let secondary_style = if dim_approved {
+                let secondary_style = if is_selected {
+                    Style::default()
+                } else if dim_approved {
                     dim_style
                 } else {
                     muted_style()
@@ -865,7 +869,7 @@ fn render_reviews_table(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     let cols = InboxTableColumns::compute(wide, inner.width, longest_project, longest_branch);
 
     let header = Row::new(cols.header_cells().iter().copied())
-        .style(Style::new().fg(FG_MUTED).add_modifier(Modifier::BOLD))
+        .style(muted_style().add_modifier(Modifier::BOLD))
         .bottom_margin(0);
 
     let display_rows = build_display_rows(state.inbox.status_filter, &rows);

@@ -9,9 +9,9 @@ use crate::state::{AppState, PhaseListLayout, PhaseNodeView, build_review_phase_
 use krakozhia_protocol::audit::{ReviewAuditNodeKind, ReviewAuditRunStatus, ReviewAuditStatus};
 
 use super::COMPACT_MAX_WIDTH;
-use super::theme::{
-    FG_ACCENT, FG_ERROR, FG_MUTED, FG_SUCCESS, FG_TEXT, FG_WARNING, audit_status_badge,
-    border_style, focused_border_style, list_scroll_offset, muted_style, render_scrolled_lines,
+use super::style::{
+    FG_ACCENT, FG_ERROR, FG_MUTED, FG_SUCCESS, FG_WARNING, audit_status_badge, border_style,
+    focused_border_style, list_scroll_offset, muted_style, render_scrolled_lines,
     render_vertical_scrollbar, run_status_color, sanitize_terminal_text, selected_style,
     single_line_excerpt, truncate_display_width, wrap_styled_lines,
 };
@@ -230,7 +230,7 @@ pub(super) fn render_phases(frame: &mut Frame<'_>, area: Rect, state: &AppState)
             )),
             PhaseDisplayRow::Node { node_idx, node } => {
                 let is_selected = *node_idx == selected_idx;
-                let line = render_phase_node_row(node, inner.width, spinner, now_secs);
+                let line = render_phase_node_row(node, inner.width, spinner, now_secs, is_selected);
                 let style = if is_selected {
                     selected_style()
                 } else {
@@ -351,10 +351,7 @@ fn render_summary_line(
             &mut spans,
             &mut used_w,
             max_w,
-            Span::styled(
-                format!("findings:{} ", layout.raw_findings),
-                Style::new().fg(FG_TEXT),
-            ),
+            Span::raw(format!("findings:{} ", layout.raw_findings)),
         );
     } else {
         let head = Span::styled(
@@ -436,10 +433,7 @@ fn render_summary_line(
                 &mut spans,
                 &mut used_w,
                 max_w,
-                Span::styled(
-                    format!("f:{} ", layout.raw_findings),
-                    Style::new().fg(FG_TEXT),
-                ),
+                Span::raw(format!("f:{} ", layout.raw_findings)),
             );
         }
     }
@@ -513,9 +507,15 @@ fn render_phase_node_row(
     width: u16,
     spinner: char,
     now_secs: i64,
+    is_selected: bool,
 ) -> Line<'static> {
     let max_w = usize::from(width);
     let status_color = run_status_color(node.status);
+    let meta_style = if is_selected {
+        Style::default()
+    } else {
+        muted_style()
+    };
     let glyph = node_status_glyph(node.status, spinner);
     let lead = format!(" {glyph} ");
     let lead_w = Span::raw(lead.as_str()).width();
@@ -572,7 +572,7 @@ fn render_phase_node_row(
             let right_w = Span::raw(right_text.as_str()).width();
             if used + 2 + right_w <= content_budget {
                 spans.push(Span::raw("  "));
-                spans.push(Span::styled(right_text, muted_style()));
+                spans.push(Span::styled(right_text, meta_style));
                 used += 2 + right_w;
             }
         }
@@ -581,7 +581,7 @@ fn render_phase_node_row(
             if avail >= 8 {
                 spans.push(Span::styled(
                     format!(" · {}", single_line_excerpt(note, avail)),
-                    muted_style(),
+                    meta_style,
                 ));
             }
         }
@@ -609,12 +609,12 @@ fn render_phase_node_row(
         let mut used = label_w;
         if !tail.is_empty() {
             spans.push(Span::raw("  "));
-            let badge_color = if show_findings && node.raw_finding_count > 0 {
-                FG_WARNING
+            let badge_style = if show_findings && node.raw_finding_count > 0 {
+                Style::new().fg(FG_WARNING)
             } else {
-                FG_MUTED
+                meta_style
             };
-            spans.push(Span::styled(tail, Style::new().fg(badge_color)));
+            spans.push(Span::styled(tail, badge_style));
             used += tail_w;
         }
         let extra = node
@@ -625,10 +625,7 @@ fn render_phase_node_row(
             let avail = content_budget.saturating_sub(used + 2);
             if avail >= 12 {
                 spans.push(Span::raw("  "));
-                spans.push(Span::styled(
-                    single_line_excerpt(text, avail),
-                    muted_style(),
-                ));
+                spans.push(Span::styled(single_line_excerpt(text, avail), meta_style));
             }
         }
     } else {
@@ -657,13 +654,13 @@ fn render_phase_node_row(
             Style::new().fg(status_color).add_modifier(Modifier::BOLD),
         ));
         if !suffix.is_empty() && label_w + suffix_w <= content_budget {
-            let badge_color = if show_findings && node.raw_finding_count > 0 {
-                FG_WARNING
+            let badge_style = if show_findings && node.raw_finding_count > 0 {
+                Style::new().fg(FG_WARNING)
             } else {
-                FG_MUTED
+                meta_style
             };
             spans.push(Span::raw(" "));
-            spans.push(Span::styled(suffix, Style::new().fg(badge_color)));
+            spans.push(Span::styled(suffix, badge_style));
         }
     }
 
@@ -705,10 +702,7 @@ fn render_selected_bar(
                 inner.width,
             )
         } else {
-            vec![Line::from(Span::styled(
-                "No audit runs to display.",
-                Style::new().fg(FG_TEXT),
-            ))]
+            vec![Line::from("No audit runs to display.")]
         };
         render_scrolled_lines(frame, inner, &lines, 0);
         return;
@@ -753,7 +747,7 @@ fn render_selected_bar(
     let line2 = line2_parts.join(" | ");
     let wrapped_all = wrap_styled_lines(
         vec![
-            Line::from(Span::styled(line1.clone(), Style::new().fg(FG_TEXT))),
+            Line::from(line1.clone()),
             Line::from(Span::styled(line2.clone(), muted_style())),
         ],
         inner.width,
@@ -763,9 +757,9 @@ fn render_selected_bar(
         wrapped_all
     } else {
         let mut split_lines = Vec::with_capacity(inner_h);
-        split_lines.push(Line::from(Span::styled(
-            truncate_display_width(&line1, usize::from(inner.width)),
-            Style::new().fg(FG_TEXT),
+        split_lines.push(Line::from(truncate_display_width(
+            &line1,
+            usize::from(inner.width),
         )));
         split_lines.extend(wrap_styled_lines(
             vec![Line::from(Span::styled(line2, muted_style()))],

@@ -10,8 +10,8 @@ use ratatui::widgets::{Block, Borders, Padding, Paragraph};
 use crate::state::AppState;
 
 use super::markdown::render_markdown;
-use super::theme::{
-    BG_PANEL, FG_ACCENT, FG_MUTED, FG_WARNING, border_style, muted_style, render_scrolled_lines,
+use super::style::{
+    FG_ACCENT, FG_WARNING, border_style, muted_style, render_scrolled_lines,
     render_vertical_scrollbar, sanitize_terminal_text, scroll_title_suffix, truncate_chars,
     wrap_styled_lines,
 };
@@ -133,7 +133,7 @@ pub(super) fn render_overview(
             " j/k/PgUp/PgDn:Scroll",
             outer[1].width as usize,
         ))
-        .style(Style::new().bg(BG_PANEL).fg(FG_MUTED)),
+        .style(muted_style()),
         outer[1],
     );
 }

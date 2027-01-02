@@ -11,18 +11,13 @@ use krakozhia_protocol::finding::{
 };
 use krakozhia_protocol::review::ReviewStatus;
 
-// Tokyo Night (night) palette from folke/tokyonight.nvim.
-const BG_SURFACE: Color = Color::Rgb(26, 27, 38); // bg #1a1b26
-pub(super) const BG_PANEL: Color = Color::Rgb(22, 22, 30); // bg_dark #16161e
-const BG_SELECTED: Color = Color::Rgb(40, 52, 87); // bg_visual #283457
-pub(super) const FG_TEXT: Color = Color::Rgb(192, 202, 245); // fg #c0caf5
-pub(super) const FG_MUTED: Color = Color::Rgb(115, 122, 162); // dark5 #737aa2
-pub(super) const FG_ACCENT: Color = Color::Rgb(122, 162, 247); // blue #7aa2f7
-pub(super) const FG_SUCCESS: Color = Color::Rgb(158, 206, 106); // green #9ece6a
-pub(super) const FG_WARNING: Color = Color::Rgb(224, 175, 104); // yellow #e0af68
-pub(super) const FG_ERROR: Color = Color::Rgb(247, 118, 142); // red #f7768e
-pub(super) const FG_PURPLE: Color = Color::Rgb(187, 154, 247); // magenta #bb9af7
-pub(super) const FG_BORDER: Color = Color::Rgb(65, 72, 104); // terminal_black #414868
+pub(super) const FG_MUTED: Color = Color::DarkGray;
+pub(super) const FG_ACCENT: Color = Color::Blue;
+pub(super) const FG_CODE: Color = Color::Cyan;
+pub(super) const FG_SUCCESS: Color = Color::Green;
+pub(super) const FG_WARNING: Color = Color::Yellow;
+pub(super) const FG_ERROR: Color = Color::Red;
+pub(super) const FG_PURPLE: Color = Color::Magenta;
 
 #[derive(Clone, Copy)]
 pub(super) struct Badge {
@@ -47,18 +42,10 @@ impl Badge {
     }
 }
 
-pub(super) const fn base_style() -> Style {
-    Style::new().fg(FG_TEXT).bg(BG_SURFACE)
-}
-
-pub(super) const fn panel_style() -> Style {
-    Style::new().bg(BG_PANEL).fg(FG_TEXT)
-}
-
 pub(super) const fn active_pill_style() -> Style {
     Style::new()
-        .fg(BG_PANEL)
-        .bg(FG_ACCENT)
+        .fg(FG_ACCENT)
+        .add_modifier(Modifier::REVERSED)
         .add_modifier(Modifier::BOLD)
 }
 
@@ -67,7 +54,7 @@ pub(super) const fn muted_style() -> Style {
 }
 
 pub(super) const fn border_style() -> Style {
-    Style::new().fg(FG_BORDER)
+    Style::new().fg(FG_MUTED)
 }
 
 pub(super) const fn focused_border_style() -> Style {
@@ -76,8 +63,7 @@ pub(super) const fn focused_border_style() -> Style {
 
 pub(super) const fn selected_style() -> Style {
     Style::new()
-        .fg(FG_TEXT)
-        .bg(BG_SELECTED)
+        .add_modifier(Modifier::REVERSED)
         .add_modifier(Modifier::BOLD)
 }
 

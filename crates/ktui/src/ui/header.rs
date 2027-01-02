@@ -6,10 +6,9 @@ use ratatui::widgets::Paragraph;
 
 use crate::state::{AppState, DetailTab, FindingsPane, Route, ToastLevel};
 
-use super::theme::{
-    BG_PANEL, FG_ACCENT, FG_ERROR, FG_MUTED, FG_SUCCESS, FG_TEXT, FG_WARNING, active_pill_style,
-    bar_pad, join_fitting_hints, muted_style, panel_style, review_status_badge,
-    sanitize_terminal_text, truncate_display_width,
+use super::style::{
+    FG_ACCENT, FG_ERROR, FG_SUCCESS, FG_WARNING, active_pill_style, bar_pad, join_fitting_hints,
+    muted_style, review_status_badge, sanitize_terminal_text, truncate_display_width,
 };
 
 pub(super) fn render_detail_header(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
@@ -23,16 +22,12 @@ pub(super) fn render_detail_header(frame: &mut Frame<'_>, area: Rect, state: &Ap
 
     let Some(detail_state) = state.detail.as_ref() else {
         let line = Line::from(Span::styled("Loading review...", muted_style()));
-        frame.render_widget(
-            Paragraph::new(line).style(Style::new().bg(BG_PANEL)),
-            rows[0],
-        );
+        frame.render_widget(Paragraph::new(line), rows[0]);
         return;
     };
 
     let pad = bar_pad(area.width);
     let max_w = usize::from(area.width);
-    let header_bg = panel_style();
     let title_spans = if let Some(detail) = detail_state.detail.as_ref() {
         let badge = review_status_badge(detail.review.status);
         let rev_text = format!("  r{}", detail.revision.revision);
@@ -46,7 +41,7 @@ pub(super) fn render_detail_header(frame: &mut Frame<'_>, area: Rect, state: &Ap
             Span::styled(prefix, muted_style()),
             Span::styled(
                 truncate_display_width(&detail.review.title, title_budget),
-                Style::new().fg(FG_TEXT).add_modifier(Modifier::BOLD),
+                Style::new().add_modifier(Modifier::BOLD),
             ),
             Span::raw("  "),
             badge.bold_span(),
@@ -62,10 +57,7 @@ pub(super) fn render_detail_header(frame: &mut Frame<'_>, area: Rect, state: &Ap
             muted_style(),
         )]
     };
-    frame.render_widget(
-        Paragraph::new(Line::from(title_spans)).style(header_bg),
-        rows[0],
-    );
+    frame.render_widget(Paragraph::new(Line::from(title_spans)), rows[0]);
 
     if rows.len() < 2 || rows[1].height == 0 {
         return;
@@ -95,7 +87,7 @@ pub(super) fn render_detail_header(frame: &mut Frame<'_>, area: Rect, state: &Ap
         let style = if detail_state.active_tab == *tab {
             active_pill_style()
         } else {
-            Style::new().fg(FG_MUTED).bg(BG_PANEL)
+            muted_style()
         };
         tab_spans.push(Span::styled(label, style));
         if idx + 1 < DetailTab::ALL.len() {
@@ -103,10 +95,7 @@ pub(super) fn render_detail_header(frame: &mut Frame<'_>, area: Rect, state: &Ap
         }
     }
 
-    frame.render_widget(
-        Paragraph::new(Line::from(tab_spans)).style(header_bg),
-        rows[1],
-    );
+    frame.render_widget(Paragraph::new(Line::from(tab_spans)), rows[1]);
 }
 
 pub(super) fn render_warning_banner(frame: &mut Frame<'_>, area: Rect, warnings: &[String]) {
@@ -135,7 +124,7 @@ pub(super) fn render_warning_banner(frame: &mut Frame<'_>, area: Rect, warnings:
             Style::new().fg(FG_WARNING).add_modifier(Modifier::BOLD),
         ),
     ]);
-    frame.render_widget(Paragraph::new(line).style(panel_style()), area);
+    frame.render_widget(Paragraph::new(line), area);
 }
 
 pub(super) fn render_footer(
@@ -211,8 +200,5 @@ pub(super) fn render_footer(
         Span::styled(join_fitting_hints(hints, "  ", msg_max), muted_style())
     };
 
-    frame.render_widget(
-        Paragraph::new(Line::from(vec![conn_span, msg_span])).style(panel_style()),
-        area,
-    );
+    frame.render_widget(Paragraph::new(Line::from(vec![conn_span, msg_span])), area);
 }
