@@ -79,7 +79,7 @@ For full copy-paste commands, verification checks, and migrating an existing ins
 ## Usage
 
 1. Commit your branch changes and run `krakozhia push [--base REF] [--summary TEXT]`. The CLI auto-detects any open review on the branch, uploads a snapshot to RustFS, prints `review_id=<id> revision=<n>` to stderr, and waits for `fixes_approved`, `approved`, or `failed`.
-2. Open `ktui [review_id]` to inspect the 4-stage graph, verified findings, verifier proof notes, and severities. Press `d` to dismiss a finding, `S` to send actionable findings to the Fix Queue, or `a` to approve.
+2. Open `ktui [review_id]` to inspect the 4-stage graph, verified findings, verifier proof notes, and severities. In the Findings tab (`2`), press `d` to dismiss a finding or `S` to send actionable findings to the Fix Queue; return to the Inbox (`Esc`) and press `a` to approve.
 3. Apply valid fixes, commit, push the branch, and run `krakozhia push [--summary TEXT]` again for Revision 2+.
 
 CLI commands:
