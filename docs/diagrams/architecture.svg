@@ -149,7 +149,7 @@
   <text x="1062" y="550" text-anchor="end" class="sans" font-size="10.2" fill="#185c56">Fedora 45 :8090 (1 rep)</text>
   <text x="446" y="578" class="mono code">POST /internal/workspaces/prepare | DELETE /internal/workspaces/{id}</text>
   <text x="446" y="595" class="mono code">/mcp/{workspace_id} (9 stateless rmcp LSP and AST tools)</text>
-  <text x="446" y="613" class="sans muted">Rust 1.101, Go 1.27, TS 7, Clang/LLVM 23 + PHP ZTS, Swift 6.3, 8 linters</text>
+  <text x="446" y="613" class="sans muted">Rust 1.101, Go 1.27, TS 7, Clang/LLVM 23 + PHP ZTS, Swift 6.3, 11 static checks</text>
   <text x="1062" y="578" text-anchor="end" class="sans muted">Docker volume lsp-cache</text>
   <text x="1062" y="595" text-anchor="end" class="sans muted">KRAKOZHIA_LSP_MAX_JOBS=12</text>
   <text x="1062" y="613" text-anchor="end" class="sans muted">Single container; LRU eviction</text>
